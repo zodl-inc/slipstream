@@ -97,21 +97,14 @@ const TOR_CONNECT_ATTEMPTS: u32 = 3;
 /// the cache read-only and takes ownership when the old task lets go — a delay, not a failure.
 pub(crate) const TOR_BOOTSTRAP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 
-/// Runs `fut` with a `deadline`; an overrun is a transient [`SlipstreamError::Transport`] naming
-/// `what`, and the future is dropped.
+/// Runs `fut` within [`TOR_BOOTSTRAP_TIMEOUT`]; an overrun drops it and is a transient
+/// [`SlipstreamError::Transport`].
 pub(crate) async fn with_deadline<T>(
-    deadline: std::time::Duration,
-    what: &str,
-    fut: impl std::future::Future<Output = Result<T, SlipstreamError>>,
+    fut: impl std::future::Future<Output = T>,
 ) -> Result<T, SlipstreamError> {
-    tokio::time::timeout(deadline, fut)
+    tokio::time::timeout(TOR_BOOTSTRAP_TIMEOUT, fut)
         .await
-        .unwrap_or_else(|_| {
-            Err(SlipstreamError::Transport(format!(
-                "{what}: exceeded {}s",
-                deadline.as_secs()
-            )))
-        })
+        .map_err(|_| SlipstreamError::Transport("tor bootstrap: deadline exceeded".into()))
 }
 
 /// A bootstrapped arti Tor client, owned by the engine and driven on its own runtime.
@@ -128,16 +121,13 @@ impl TorConn {
         tor_dir: &Path,
         dangerously_trust_everyone: bool,
     ) -> Result<Self, SlipstreamError> {
-        let create = async {
-            TorClient::create(tor_dir, |permissions| {
-                if dangerously_trust_everyone {
-                    permissions.dangerously_trust_everyone();
-                }
-            })
-            .await
-            .map_err(|e| SlipstreamError::Transport(format!("tor bootstrap: {e}")))
-        };
-        let client = with_deadline(TOR_BOOTSTRAP_TIMEOUT, "tor bootstrap", create).await?;
+        let client = with_deadline(TorClient::create(tor_dir, |permissions| {
+            if dangerously_trust_everyone {
+                permissions.dangerously_trust_everyone();
+            }
+        }))
+        .await?
+        .map_err(|e| SlipstreamError::Transport(format!("tor bootstrap: {e}")))?;
         Ok(Self { client })
     }
 
@@ -354,28 +344,12 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn with_deadline_cuts_a_stuck_bootstrap_with_a_transient_error() {
         let started = tokio::time::Instant::now();
-        let err = with_deadline(
-            TOR_BOOTSTRAP_TIMEOUT,
-            "tor bootstrap",
-            std::future::pending::<Result<(), SlipstreamError>>(),
-        )
-        .await
-        .expect_err("a stuck bootstrap must time out");
+        let err = with_deadline(std::future::pending::<()>())
+            .await
+            .expect_err("a stuck bootstrap must time out");
         assert_eq!(started.elapsed(), TOR_BOOTSTRAP_TIMEOUT);
         assert!(matches!(err, SlipstreamError::Transport(_)), "got: {err}");
         assert!(err.is_transient());
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn with_deadline_passes_through_a_result_in_time() {
-        let ok = with_deadline(TOR_BOOTSTRAP_TIMEOUT, "tor bootstrap", async { Ok(7u8) }).await;
-        assert_eq!(ok.expect("in time"), 7);
-        let err = with_deadline(TOR_BOOTSTRAP_TIMEOUT, "tor bootstrap", async {
-            Err::<u8, _>(SlipstreamError::Config("bad dir".into()))
-        })
-        .await
-        .expect_err("an inner error passes through");
-        assert!(matches!(err, SlipstreamError::Config(_)));
     }
 
     #[tokio::test]

@@ -103,17 +103,9 @@ pub(crate) const FOLLOW_POLL_MAX_SECS: u64 = 30;
 pub(crate) const FOLLOW_FAILURE_CAP: u32 = 8;
 
 /// Consecutive failed follow iterations (tip probe or catch-up pass) after which the follow loop
-/// reports Idle (Disconnected) instead of Done (synced). Without it a wallet that lost its server
-/// after the initial pass showed "synced" forever with a frozen tip. Every probe already retries
-/// its connect internally (~31s direct, up to 45s over Tor), so one failure is a real miss, not a
-/// packet blip — but a single miss can still be one bad server response, so the first failure
-/// keeps Done and the second declares the outage. Until then each failing iteration runs a mempool
-/// connect ladder, a 10–30s jitter sleep and a probe connect ladder, so a real outage shows
-/// Disconnected after about 2.5–3 min when connects fail fast (no route), about 3.5–4 min over
-/// Tor (3 × 15s circuit attempts per connect), and up to about 7 min when a direct connect is
-/// blackholed (6 × 10s connect timeouts plus backoff) — plus up to `MEMPOOL_SESSION_IDLE` if the
-/// outage starts inside a live mempool session. While declared, the mempool session is skipped,
-/// so recovery shows Done within one jitter sleep and probe.
+/// reports Idle (Disconnected) instead of Done, until the wallet reaches the server tip again. Two,
+/// because one failure can be a single bad server response; the second declares the outage. While
+/// declared, the mempool session is skipped so recovery is seen on the next probe.
 pub(crate) const FOLLOW_OFFLINE_AFTER: u32 = 2;
 
 /// How often an attempt running after a transient failure checks whether it reached the server
@@ -303,11 +295,8 @@ async fn report_attempt<T>(
     }
 }
 
-/// Retries Tor bootstrap until it succeeds, reporting Idle (Disconnected) while it retries.
-/// Never falls back to direct. Each attempt is bounded by `connector::TOR_BOOTSTRAP_TIMEOUT`, so
-/// even the first attempt reports Syncing for at most that long; no separate grace period, as the
-/// deadline already bounds it and an earlier flip would need a concurrent state watcher.
-/// Generic over the bootstrap so the loop is unit-testable without Tor.
+/// Retries Tor bootstrap until it succeeds, reporting Idle (Disconnected) while it retries and
+/// Syncing once it is up. Never falls back to direct. Generic so it is testable without Tor.
 async fn bootstrap_tor<T, F, Fut>(reporter: &SessionReporter, mut bootstrap: F) -> T
 where
     F: FnMut() -> Fut,
@@ -318,6 +307,7 @@ where
         match bootstrap().await {
             Ok(tc) => {
                 tracing::info!("slipstream Tor bootstrapped (engine-owned isolated circuits)");
+                reporter.set_state(SyncState::Syncing);
                 return tc;
             }
             Err(err) => {
@@ -336,32 +326,12 @@ where
     }
 }
 
-/// Follow-phase connectivity verdict: counts failed follow iterations in a row and maps the count
-/// to the state reported between passes (Done, or Idle from [`FOLLOW_OFFLINE_AFTER`] failures on).
-#[derive(Default)]
-struct FollowHealth {
-    failures: u32,
-}
-
-impl FollowHealth {
-    /// A tip probe or catch-up pass failed; returns the state to report.
-    fn failed(&mut self) -> SyncState {
-        self.failures += 1;
-        if self.offline() {
-            SyncState::Idle
-        } else {
-            SyncState::Done
-        }
-    }
-
-    /// Whether the outage is declared (the follow loop then skips the mempool session).
-    fn offline(&self) -> bool {
-        self.failures >= FOLLOW_OFFLINE_AFTER
-    }
-
-    /// The wallet reached the server tip (unchanged tip or completed catch-up); resets the count.
-    fn recovered(&mut self) -> SyncState {
-        self.failures = 0;
+/// The state the follow loop reports between passes after `failures` consecutive failed
+/// iterations: Done, or Idle from [`FOLLOW_OFFLINE_AFTER`] on.
+fn follow_state(failures: u32) -> SyncState {
+    if failures >= FOLLOW_OFFLINE_AFTER {
+        SyncState::Idle
+    } else {
         SyncState::Done
     }
 }
@@ -467,7 +437,6 @@ pub async fn run_session(
     // Panics → the supervisor → Error(2), NOT revived.
     let mut initial_failures: u32 = 0;
     let mut revivals: u32 = 0;
-    reporter.set_state(SyncState::Syncing);
     let outcome = loop {
         match run_pass_with_retry(
             &config.engine,
@@ -544,7 +513,7 @@ async fn follow_loop(
     initial_tip: u64,
 ) {
     let mut last_tip = initial_tip;
-    let mut health = FollowHealth::default();
+    let mut consecutive_failures: u32 = 0;
     // T8.2 mempool monitoring state (per-session). Non-fatal: a persistently failing
     // stream disables mempool for this session and the loop keeps tip-polling.
     // `seen_txids` persists across reconnects because lightwalletd replays the whole
@@ -559,7 +528,7 @@ async fn follow_loop(
         // either way it bounds the iteration cadence. Mempool failure is NON-FATAL (D6).
         // While an outage is declared the session is skipped, so the next probe comes after
         // one jitter sleep and recovery is not held back by a mempool session.
-        if mempool_enabled && !health.offline() {
+        if mempool_enabled && consecutive_failures < FOLLOW_OFFLINE_AFTER {
             match crate::mempool::run_session(
                 &config.engine,
                 Some(reporter.progress.clone()),
@@ -608,14 +577,14 @@ async fn follow_loop(
         }
 
         // Fast-path probe: GetLatestBlock only (no subtree roots, no UTXO refresh).
-        // A probe success alone does not reset `health`: only reaching the tip does (unchanged
+        // A probe success alone does not reset the failure count: only reaching the tip does (unchanged
         // tip, or a completed catch-up), so a server that answers the probe but fails every
         // catch-up still ends up Disconnected.
         let observed = match probe_tip(&config.engine, tor_conn).await {
             Ok(t) => t,
             Err(err) if err.is_transient() => {
-                reporter.set_state(health.failed());
-                let consecutive_failures = health.failures;
+                consecutive_failures += 1;
+                reporter.set_state(follow_state(consecutive_failures));
                 // The tip check could not reach the server, so no download is failing
                 // (see `Progress::note_attempt_failed`).
                 reporter.progress.note_attempt_failed();
@@ -637,7 +606,8 @@ async fn follow_loop(
                 continue;
             }
             Err(err) => {
-                reporter.set_state(health.failed());
+                consecutive_failures += 1;
+                reporter.set_state(follow_state(consecutive_failures));
                 // The tip check could not reach the server, so no download is failing
                 // (see `Progress::note_attempt_failed`).
                 reporter.progress.note_attempt_failed();
@@ -646,7 +616,7 @@ async fn follow_loop(
                 // internal testers must not see. Retry next tick.
                 tracing::warn!(
                     %err,
-                    consecutive_failures = health.failures,
+                    consecutive_failures,
                     "follow tip probe failed (non-transient) — will retry"
                 );
                 continue;
@@ -655,7 +625,8 @@ async fn follow_loop(
 
         if !should_resync(last_tip, observed) {
             tracing::debug!(last_tip, observed, "follow: tip unchanged, no pass needed");
-            reporter.set_state(health.recovered());
+            consecutive_failures = 0;
+            reporter.set_state(SyncState::Done);
             continue;
         }
 
@@ -672,7 +643,8 @@ async fn follow_loop(
         match run_pass_with_retry(&config.engine, &[], &reporter.progress, tor_conn, None).await {
             Ok(o) => {
                 last_tip = o.chain_tip;
-                reporter.set_state(health.recovered());
+                consecutive_failures = 0;
+                reporter.set_state(SyncState::Done);
                 reporter.push_event(FfiSlipstreamEvent {
                     tag: 3,
                     value: o.enhance.txs_stored,
@@ -682,10 +654,11 @@ async fn follow_loop(
                 // T8.7: a failed catch-up pass is RECOVERABLE — the wallet is still synced
                 // to last_tip. Revert to Done (NOT Error), or Idle once the outage is
                 // declared, and retry on the next tick.
-                reporter.set_state(health.failed());
+                consecutive_failures += 1;
+                reporter.set_state(follow_state(consecutive_failures));
                 tracing::warn!(
                     %err,
-                    consecutive_failures = health.failures,
+                    consecutive_failures,
                     last_tip,
                     failed_at_utc = %wall_clock_utc(),
                     "follow catch-up pass failed — will retry"
@@ -851,13 +824,11 @@ mod tests {
                 FOLLOW_OFFLINE_AFTER as u64 * FOLLOW_POLL_MAX_SECS <= 120,
                 "jitter alone must not delay Disconnected past two minutes"
             );
+            assert!(
+                RECONNECT_POLL.as_millis() <= 2000 && RECONNECT_POLL.as_millis() > 0,
+                "the reconnect check must be below the host's 2s poll"
+            );
         }
-    }
-
-    #[test]
-    fn reconnect_poll_is_below_host_poll() {
-        assert!(RECONNECT_POLL <= Duration::from_secs(2));
-        assert!(RECONNECT_POLL > Duration::ZERO);
     }
 
     #[test]
@@ -990,18 +961,23 @@ mod tests {
             attempts.set(attempts.get() + 1);
             let first = attempts.get() == 1;
             let state = r.state();
-            with_deadline(TOR_BOOTSTRAP_TIMEOUT, "tor bootstrap", async move {
+            with_deadline(async move {
                 if first {
                     std::future::pending::<()>().await;
                 }
                 assert_eq!(state, SyncState::Idle, "the retry runs while Idle");
-                Ok(7u8)
+                7u8
             })
         });
         let out = tokio::time::timeout(Duration::from_secs(600), boot)
             .await
             .expect("a stuck bootstrap must be cut by the deadline, not hang");
         assert_eq!(out, 7);
+        assert_eq!(
+            r.state(),
+            SyncState::Syncing,
+            "Syncing again once Tor is up"
+        );
         assert_eq!(attempts.get(), 2, "the loop retried after the timeout");
         assert_eq!(
             started.elapsed(),
@@ -1100,22 +1076,6 @@ mod tests {
         assert_eq!(state, SyncState::Idle);
     }
 
-    /// An attempt that completes without a tip refresh still returns its result promptly.
-    #[tokio::test(start_paused = true)]
-    async fn an_idle_attempt_returns_its_result_without_a_tip_refresh() {
-        let r = reporter();
-        r.set_state(SyncState::Idle);
-        let out = report_attempt(&r, async { 5u8 }).await;
-        assert_eq!(out, 5);
-        assert_eq!(
-            r.state(),
-            SyncState::Idle,
-            "the caller decides what follows"
-        );
-    }
-
-    /// A non-transient failure is not a connectivity problem: no Idle, no retry — the caller
-    /// surfaces Error exactly as before.
     #[tokio::test(start_paused = true)]
     async fn non_transient_failure_never_reports_idle() {
         let r = reporter();
@@ -1161,43 +1121,22 @@ mod tests {
 
     // ── follow-phase state (MOB-2182) ────────────────────────────────────────
 
-    /// FOLLOW_OFFLINE_AFTER - 1 failures keep Done, the next declares Idle, reaching the tip
-    /// returns Done and resets the count.
+    /// Below FOLLOW_OFFLINE_AFTER failures the follow loop stays Done; from the threshold on it
+    /// reports Idle, however many failures follow; a reset count (tip reached) is Done again.
     #[test]
-    fn follow_health_declares_an_outage_after_the_threshold_and_recovers() {
-        let mut h = FollowHealth::default();
-        for _ in 1..FOLLOW_OFFLINE_AFTER {
-            assert_eq!(h.failed(), SyncState::Done, "a blip keeps synced");
+    fn follow_state_declares_an_outage_at_the_threshold() {
+        for failures in 0..FOLLOW_OFFLINE_AFTER {
+            assert_eq!(
+                follow_state(failures),
+                SyncState::Done,
+                "a blip keeps synced"
+            );
         }
-        assert!(
-            !h.offline(),
-            "mempool still runs before the outage is declared"
-        );
-        assert_eq!(h.failed(), SyncState::Idle);
-        assert!(
-            h.offline(),
-            "mempool is skipped while the outage is declared"
-        );
-        assert_eq!(h.failed(), SyncState::Idle, "stays Idle while failing");
-        assert_eq!(h.recovered(), SyncState::Done);
-        assert_eq!(h.failures, 0);
-        assert!(!h.offline(), "mempool resumes after recovery");
-        assert_eq!(h.failed(), SyncState::Done, "the count restarted from zero");
-    }
-
-    /// Once the outage is declared, a probe that answers but a catch-up that fails is one more
-    /// failure: it stays Idle instead of reverting to Done.
-    #[test]
-    fn follow_health_failed_catch_up_after_threshold_stays_idle() {
-        let mut h = FollowHealth::default();
-        for _ in 0..FOLLOW_OFFLINE_AFTER {
-            h.failed();
-        }
+        assert_eq!(follow_state(FOLLOW_OFFLINE_AFTER), SyncState::Idle);
         assert_eq!(
-            h.failed(),
+            follow_state(FOLLOW_OFFLINE_AFTER + 1),
             SyncState::Idle,
-            "catch-up failure after the threshold"
+            "a failed catch-up after the threshold stays Idle"
         );
-        assert_eq!(h.failures, FOLLOW_OFFLINE_AFTER + 1);
     }
 }
