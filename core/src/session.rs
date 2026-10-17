@@ -577,9 +577,9 @@ async fn follow_loop(
         }
 
         // Fast-path probe: GetLatestBlock only (no subtree roots, no UTXO refresh).
-        // A probe success alone does not reset the failure count: only reaching the tip does (unchanged
-        // tip, or a completed catch-up), so a server that answers the probe but fails every
-        // catch-up still ends up Disconnected.
+        // A probe success alone does not reset the failure count: only reaching the tip does
+        // (unchanged tip, or a completed catch-up), so a server that answers the probe but
+        // fails every catch-up still ends up Disconnected.
         let observed = match probe_tip(&config.engine, tor_conn).await {
             Ok(t) => t,
             Err(err) if err.is_transient() => {
@@ -1076,6 +1076,8 @@ mod tests {
         assert_eq!(state, SyncState::Idle);
     }
 
+    /// A wallet-class failure is not a connectivity problem: no Idle, no retry — the state is
+    /// left to the caller's Error path, exactly as before.
     #[tokio::test(start_paused = true)]
     async fn non_transient_failure_never_reports_idle() {
         let r = reporter();
