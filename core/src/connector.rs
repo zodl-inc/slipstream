@@ -338,7 +338,7 @@ mod tests {
     }
 
     /// The bootstrap deadline gives a cold bootstrap on a slow link room, surfaces a blocked
-    /// network within a couple of minutes, and is longer than a single circuit connect.
+    /// network within at most two minutes, and is longer than a single circuit connect.
     #[test]
     fn tor_bootstrap_timeout_is_sane() {
         let secs = TOR_BOOTSTRAP_TIMEOUT.as_secs();

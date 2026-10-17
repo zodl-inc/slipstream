@@ -147,10 +147,13 @@ let abort = spawn_supervised(
 transient-failure retries → then it **stays live**, following the chain tip (jittered
 10–30 s probes) and watching the mempool, until you `abort()` it. You never re-poke it.
 While it cannot reach the server it reports `Idle` (show Disconnected): during Tor bootstrap
-retries (each attempt is cut at 60 s), from the first transient initial-pass failure until an
-attempt refreshes the chain tip again, and in the follow phase after two consecutive failed
-tip probes or catch-up passes until the wallet is back at the server tip. `Idle` mid-session
-is not a stopped session — do not restart on it.
+retries (each attempt is cut at 60 s), from the first transient initial-pass failure of an
+attempt that never reached the server until an attempt refreshes the chain tip again, and in
+the follow phase after two consecutive failed tip probes or catch-up passes until the wallet
+is back at the server tip. A follow-phase outage shows after about 2.5–3 min when connects
+fail fast, 3.5–4 min over Tor, and up to about 7 min when direct connects are blackholed;
+recovery shows `Done` within one 10–30 s poll. `Idle` mid-session is not a stopped session —
+do not restart on it.
 
 ### 3.3 The poll loop (this is your entire integration)
 

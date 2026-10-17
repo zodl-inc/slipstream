@@ -107,8 +107,13 @@ pub(crate) const FOLLOW_FAILURE_CAP: u32 = 8;
 /// after the initial pass showed "synced" forever with a frozen tip. Every probe already retries
 /// its connect internally (~31s direct, up to 45s over Tor), so one failure is a real miss, not a
 /// packet blip — but a single miss can still be one bad server response, so the first failure
-/// keeps Done and the second declares the outage. With the 10–30s poll jitter between iterations
-/// a real outage shows Disconnected within about one to three minutes.
+/// keeps Done and the second declares the outage. Until then each failing iteration runs a mempool
+/// connect ladder, a 10–30s jitter sleep and a probe connect ladder, so a real outage shows
+/// Disconnected after about 2.5–3 min when connects fail fast (no route), about 3.5–4 min over
+/// Tor (3 × 15s circuit attempts per connect), and up to about 7 min when a direct connect is
+/// blackholed (6 × 10s connect timeouts plus backoff) — plus up to `MEMPOOL_SESSION_IDLE` if the
+/// outage starts inside a live mempool session. While declared, the mempool session is skipped,
+/// so recovery shows Done within one jitter sleep and probe.
 pub(crate) const FOLLOW_OFFLINE_AFTER: u32 = 2;
 
 /// How often an attempt running after a transient failure checks whether it reached the server
@@ -198,8 +203,9 @@ pub(crate) fn should_retry(err: &SlipstreamError, attempt: u32) -> Option<Durati
 ///
 /// With `reporter = None` (follow catch-up passes) `SyncState` is NOT modified — the caller
 /// sets Syncing before calling and transitions on the result. With `Some` (the initial pass)
-/// each attempt runs under [`report_attempt`] and a transient failure reports Idle before the
-/// retry sleep, so a host shows Disconnected while the server is unreachable instead of Syncing.
+/// each attempt runs under [`report_attempt`] and a transient failure of an attempt that never
+/// reached the server reports Idle before the retry sleep, so a host shows Disconnected while the
+/// server is unreachable instead of Syncing.
 /// A non-transient failure leaves the state alone for the caller (Error path unchanged).
 /// SyncStarted is NOT emitted here — it is the caller's responsibility (emitted once per session).
 pub(crate) async fn run_pass_with_retry(
@@ -233,6 +239,7 @@ where
 {
     let mut attempt: u32 = 0;
     loop {
+        let tip_refreshes = progress.tip_refreshes();
         let result = match reporter {
             Some(r) => report_attempt(r, pass()).await,
             None => pass().await,
@@ -240,6 +247,9 @@ where
         match result {
             Ok(outcome) => return Ok(outcome),
             Err(err) => {
+                // An attempt that refreshed the tip reached the server: a later blip keeps
+                // Syncing through the retry sleep instead of flickering Disconnected.
+                let reached_server = progress.tip_refreshes() != tip_refreshes;
                 // A failed attempt that did not give up its download ends every
                 // download-failure run (see `Progress::note_attempt_failed`).
                 progress.note_attempt_failed();
@@ -252,7 +262,7 @@ where
                             sleep_secs = sleep_dur.as_secs(),
                             "slipstream sync failed (transient) — retrying pass"
                         );
-                        if let Some(r) = reporter {
+                        if let Some(r) = reporter.filter(|_| !reached_server) {
                             r.set_state(SyncState::Idle);
                         }
                         tokio::time::sleep(sleep_dur).await;
@@ -337,11 +347,16 @@ impl FollowHealth {
     /// A tip probe or catch-up pass failed; returns the state to report.
     fn failed(&mut self) -> SyncState {
         self.failures += 1;
-        if self.failures >= FOLLOW_OFFLINE_AFTER {
+        if self.offline() {
             SyncState::Idle
         } else {
             SyncState::Done
         }
+    }
+
+    /// Whether the outage is declared (the follow loop then skips the mempool session).
+    fn offline(&self) -> bool {
+        self.failures >= FOLLOW_OFFLINE_AFTER
     }
 
     /// The wallet reached the server tip (unchanged tip or completed catch-up); resets the count.
@@ -417,6 +432,10 @@ pub async fn run_session(
     // A new session gets a fresh block-download failure count: a host start or restart is a
     // new attempt (see `Progress::begin_session`).
     reporter.progress.begin_session();
+
+    // A host stop() leaves the state Idle; a (re)started session is syncing until it learns
+    // otherwise, so a healthy Tor bootstrap never shows Disconnected.
+    reporter.set_state(SyncState::Syncing);
 
     // Notify SyncStarted (tag=1) — emitted exactly ONCE, before any retry or follow pass.
     reporter.push_event(FfiSlipstreamEvent { tag: 1, value: 0 });
@@ -538,7 +557,9 @@ async fn follow_loop(
         // if mempool is disabled. A live session blocks until the server closes the stream
         // on a new block (then we probe immediately) or MEMPOOL_SESSION_IDLE elapses;
         // either way it bounds the iteration cadence. Mempool failure is NON-FATAL (D6).
-        if mempool_enabled {
+        // While an outage is declared the session is skipped, so the next probe comes after
+        // one jitter sleep and recovery is not held back by a mempool session.
+        if mempool_enabled && !health.offline() {
             match crate::mempool::run_session(
                 &config.engine,
                 Some(reporter.progress.clone()),
@@ -965,7 +986,7 @@ mod tests {
         r.set_state(SyncState::Syncing);
         let attempts = std::cell::Cell::new(0u32);
         let started = tokio::time::Instant::now();
-        let out = bootstrap_tor(&r, || {
+        let boot = bootstrap_tor(&r, || {
             attempts.set(attempts.get() + 1);
             let first = attempts.get() == 1;
             let state = r.state();
@@ -976,8 +997,10 @@ mod tests {
                 assert_eq!(state, SyncState::Idle, "the retry runs while Idle");
                 Ok(7u8)
             })
-        })
-        .await;
+        });
+        let out = tokio::time::timeout(Duration::from_secs(600), boot)
+            .await
+            .expect("a stuck bootstrap must be cut by the deadline, not hang");
         assert_eq!(out, 7);
         assert_eq!(attempts.get(), 2, "the loop retried after the timeout");
         assert_eq!(
@@ -1034,6 +1057,47 @@ mod tests {
         .await;
         assert_eq!(out.expect("third attempt succeeds"), 3);
         assert_eq!(r.state(), SyncState::Syncing);
+    }
+
+    /// An attempt that reached the server (refreshed the tip) and then failed transiently keeps
+    /// Syncing through the retry sleep — a momentary blip does not flicker Disconnected.
+    #[tokio::test(start_paused = true)]
+    async fn an_attempt_that_reached_the_server_keeps_syncing_through_the_retry() {
+        let r = reporter();
+        r.set_state(SyncState::Syncing);
+        let attempts = std::cell::Cell::new(0u32);
+        let out = retry_pass(&r.progress, Some(&r), || {
+            attempts.set(attempts.get() + 1);
+            let n = attempts.get();
+            let r = r.clone();
+            async move {
+                if n == 1 {
+                    r.progress.note_tip_refreshed();
+                    return Err(transient());
+                }
+                assert_eq!(r.state(), SyncState::Syncing, "no Idle during the sleep");
+                Ok(n)
+            }
+        })
+        .await;
+        assert_eq!(out.expect("second attempt succeeds"), 2);
+    }
+
+    /// The reconnect check compares against the count at the attempt start, so a tip refreshed
+    /// by an earlier pass does not end Disconnected.
+    #[tokio::test(start_paused = true)]
+    async fn report_attempt_ignores_tip_refreshes_from_earlier_passes() {
+        let r = reporter();
+        for _ in 0..5 {
+            r.progress.note_tip_refreshed();
+        }
+        r.set_state(SyncState::Idle);
+        let state = report_attempt(&r, async {
+            tokio::time::sleep(RECONNECT_POLL * 10).await;
+            r.state()
+        })
+        .await;
+        assert_eq!(state, SyncState::Idle);
     }
 
     /// An attempt that completes without a tip refresh still returns its result promptly.
@@ -1105,10 +1169,19 @@ mod tests {
         for _ in 1..FOLLOW_OFFLINE_AFTER {
             assert_eq!(h.failed(), SyncState::Done, "a blip keeps synced");
         }
+        assert!(
+            !h.offline(),
+            "mempool still runs before the outage is declared"
+        );
         assert_eq!(h.failed(), SyncState::Idle);
+        assert!(
+            h.offline(),
+            "mempool is skipped while the outage is declared"
+        );
         assert_eq!(h.failed(), SyncState::Idle, "stays Idle while failing");
         assert_eq!(h.recovered(), SyncState::Done);
         assert_eq!(h.failures, 0);
+        assert!(!h.offline(), "mempool resumes after recovery");
         assert_eq!(h.failed(), SyncState::Done, "the count restarted from zero");
     }
 
