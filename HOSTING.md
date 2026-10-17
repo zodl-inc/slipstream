@@ -146,6 +146,11 @@ let abort = spawn_supervised(
 `run_session` is the whole lifecycle: (optional Tor bootstrap →) initial sync pass with
 transient-failure retries → then it **stays live**, following the chain tip (jittered
 10–30 s probes) and watching the mempool, until you `abort()` it. You never re-poke it.
+While it cannot reach the server it reports `Idle` (show Disconnected): during Tor bootstrap
+retries (each attempt is cut at 60 s), from the first transient initial-pass failure until an
+attempt refreshes the chain tip again, and in the follow phase after two consecutive failed
+tip probes or catch-up passes until the wallet is back at the server tip. `Idle` mid-session
+is not a stopped session — do not restart on it.
 
 ### 3.3 The poll loop (this is your entire integration)
 

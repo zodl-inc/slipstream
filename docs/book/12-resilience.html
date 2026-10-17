@@ -95,7 +95,7 @@
       <!-- Outer box: pass-level retry -->
       <rect x="10" y="10" width="640" height="360" rx="12" fill="none" stroke="#6e7781" stroke-width="1.5" stroke-dasharray="6,3"/>
       <text x="20" y="28" fill="#6e7781" font-size="11" font-weight="600">Layer 3 — Pass-level bounded retry (lib.rs)</text>
-      <text x="20" y="43" fill="#6e7781" font-size="10">Catches: Transport (is_transient) escaping scan_chunks. Max 2 retries (3 total). Sleeps 5s/15s. State stays Syncing.</text>
+      <text x="20" y="43" fill="#6e7781" font-size="10">Catches: Transport (is_transient) escaping scan_chunks. Max 2 retries (3 total). Sleeps 5s/15s. Initial pass: Idle until reconnected.</text>
 
       <!-- Middle box: treestate retry -->
       <rect x="25" y="55" width="610" height="210" rx="10" fill="none" stroke="#b54708" stroke-width="1.5" stroke-dasharray="5,3"/>
@@ -167,7 +167,7 @@
     <li><code>PASS_RETRY_MAX = 2</code> (3 total attempts)</li>
     <li>Sleep 5 seconds before attempt 2, 15 seconds before attempt 3</li>
     <li>Only <code>is_transient() == true</code> errors retry</li>
-    <li><code>SyncState</code> stays <code>Syncing</code> during retries — the UI does not see a flicker to error state for a transient condition</li>
+    <li>A transient condition never surfaces <code>Error</code>. During the initial pass the state turns <code>Idle</code> (Disconnected) at the first transient failure and returns to <code>Syncing</code> once an attempt refreshes the chain tip; follow catch-up passes stay <code>Syncing</code> during retries</li>
     <li><code>SyncStarted</code> (tag=1) is emitted exactly once before the loop, not on each retry</li>
   </ul>
 
