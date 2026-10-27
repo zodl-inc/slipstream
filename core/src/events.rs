@@ -195,8 +195,9 @@ pub struct Progress {
     pub tip_refreshes: AtomicU64,
     /// [API v2.1 E-4] Monotonic version of the wallet's STORED transaction set. Bumped exactly
     /// when the set changes: a transaction stored/updated by enhancement or the mempool
-    /// monitor, a reconcile-linkage transition detected at a range boundary (the scheduler's
-    /// `(tx_count, unreconciled_count)` signature moved), or a host submit-poke
+    /// monitor, a reconcile-linkage or mined/un-mined transition detected at a range boundary
+    /// (the scheduler's `(tx_count, unreconciled_count, mined_count)` signature moved), or a
+    /// host submit-poke
     /// (`zcashlc_slipstream_notify_tx_change`). The HOST rule is one line: version moved →
     /// re-fetch + publish `foundTransactions` (replaces the SDK's counter-watch + SyncDone
     /// fallback + count-dedup strategy). The host's own reconcile-FILTER edge (`is_recovering`
