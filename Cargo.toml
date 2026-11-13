@@ -76,22 +76,22 @@ group = "0.14"
 pasta_curves = "0.6"
 ff = "0.14"
 
-# Temporary: zcash/librustzcash#2333 (spendability redesign, merged upstream
-# 2026-11-04) is not on crates.io yet. Until a release carries it, every
-# librustzcash workspace crate in our graph comes from the private mirror at
-# its `main` (the merge of upstream 6aa20e1297, 2026-11-09), which carries
-# the put_blocks checkpoint-planning and anchor-retention seams the lane calls.
+# Temporary: zcash/librustzcash#2333 (spendability redesign) and #3273 (the
+# put_blocks checkpoint-planning and anchor-retention seams the lane calls) are
+# merged upstream but not on crates.io yet. Until a release carries them, every
+# librustzcash workspace crate in our graph comes from public zcash/librustzcash
+# at the merge of #3273 (2026-11-10).
 # All of them must move together: the git crates depend on each other by path,
 # so leaving one on crates.io would put two copies of it in the graph.
 [patch.crates-io]
-zcash_client_backend = { git = "https://github.com/zodl-inc/librustzcash-private.git", rev = "e70f2a8e34d127e5041043cf3a71193ef29908af" }
-zcash_client_sqlite = { git = "https://github.com/zodl-inc/librustzcash-private.git", rev = "e70f2a8e34d127e5041043cf3a71193ef29908af" }
-zcash_keys = { git = "https://github.com/zodl-inc/librustzcash-private.git", rev = "e70f2a8e34d127e5041043cf3a71193ef29908af" }
-zcash_primitives = { git = "https://github.com/zodl-inc/librustzcash-private.git", rev = "e70f2a8e34d127e5041043cf3a71193ef29908af" }
-zcash_protocol = { git = "https://github.com/zodl-inc/librustzcash-private.git", rev = "e70f2a8e34d127e5041043cf3a71193ef29908af" }
-zcash_address = { git = "https://github.com/zodl-inc/librustzcash-private.git", rev = "e70f2a8e34d127e5041043cf3a71193ef29908af" }
-zcash_encoding = { git = "https://github.com/zodl-inc/librustzcash-private.git", rev = "e70f2a8e34d127e5041043cf3a71193ef29908af" }
-zcash_transparent = { git = "https://github.com/zodl-inc/librustzcash-private.git", rev = "e70f2a8e34d127e5041043cf3a71193ef29908af" }
-zcash_pool_migration = { git = "https://github.com/zodl-inc/librustzcash-private.git", rev = "e70f2a8e34d127e5041043cf3a71193ef29908af" }
-pczt = { git = "https://github.com/zodl-inc/librustzcash-private.git", rev = "e70f2a8e34d127e5041043cf3a71193ef29908af" }
-zip321 = { git = "https://github.com/zodl-inc/librustzcash-private.git", rev = "e70f2a8e34d127e5041043cf3a71193ef29908af" }
+zcash_client_backend = { git = "https://github.com/zcash/librustzcash.git", rev = "0495aa63f430813a36d2ea6dd4e81c29c00a8ffa" }
+zcash_client_sqlite = { git = "https://github.com/zcash/librustzcash.git", rev = "0495aa63f430813a36d2ea6dd4e81c29c00a8ffa" }
+zcash_keys = { git = "https://github.com/zcash/librustzcash.git", rev = "0495aa63f430813a36d2ea6dd4e81c29c00a8ffa" }
+zcash_primitives = { git = "https://github.com/zcash/librustzcash.git", rev = "0495aa63f430813a36d2ea6dd4e81c29c00a8ffa" }
+zcash_protocol = { git = "https://github.com/zcash/librustzcash.git", rev = "0495aa63f430813a36d2ea6dd4e81c29c00a8ffa" }
+zcash_address = { git = "https://github.com/zcash/librustzcash.git", rev = "0495aa63f430813a36d2ea6dd4e81c29c00a8ffa" }
+zcash_encoding = { git = "https://github.com/zcash/librustzcash.git", rev = "0495aa63f430813a36d2ea6dd4e81c29c00a8ffa" }
+zcash_transparent = { git = "https://github.com/zcash/librustzcash.git", rev = "0495aa63f430813a36d2ea6dd4e81c29c00a8ffa" }
+zcash_pool_migration = { git = "https://github.com/zcash/librustzcash.git", rev = "0495aa63f430813a36d2ea6dd4e81c29c00a8ffa" }
+pczt = { git = "https://github.com/zcash/librustzcash.git", rev = "0495aa63f430813a36d2ea6dd4e81c29c00a8ffa" }
+zip321 = { git = "https://github.com/zcash/librustzcash.git", rev = "0495aa63f430813a36d2ea6dd4e81c29c00a8ffa" }
