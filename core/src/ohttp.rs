@@ -7303,8 +7303,12 @@ pub(crate) mod tests {
         )
         .expect_err("testnet must reject a mainnet envelope before checking its signature");
         assert!(
-            err.contains("signed for mainnet, not testnet"),
+            err.contains("signed for another network, not testnet"),
             "got: {err}"
+        );
+        assert!(
+            !err.contains("mainnet"),
+            "names the envelope's network: {err}"
         );
     }
 
@@ -10504,7 +10508,14 @@ pub(crate) mod tests {
         let error =
             open_fixture_signed_keys(&SLIPSTREAM, &parsed, mainnet_gateway(), 1_700_000_060)
                 .expect_err("testnet envelope cannot authenticate mainnet");
-        assert!(error.contains("signed for testnet"), "{error}");
+        assert!(
+            error.contains("signed for another network, not mainnet"),
+            "{error}"
+        );
+        assert!(
+            !error.contains("testnet"),
+            "names the envelope's network: {error}"
+        );
     }
 
     // Each client owns its resolver pool; only its unique relay URL shares backoff.
