@@ -2021,7 +2021,7 @@ mod tests {
 
     /// A relay on the gateway host is refused whatever spelling of its address either side uses.
     #[test]
-    fn load_ohttp_config_refuses_a_relay_on_a_numeric_alias_of_the_gateway() {
+    fn load_ohttp_config_refuses_a_relay_on_another_spelling_of_the_gateway_address() {
         let cases = [
             // Numeric IPv4 alias of the gateway host.
             ("0xc0000201", "https://192.0.2.1/relay"),
@@ -2033,17 +2033,22 @@ mod tests {
                 .replace("ohttp-gateway.example", gateway_host)
                 .replace("https://relay-mainnet.example/relay", relay_url);
             let (_dir, path) = ohttp_config_file(&format!(r#"{{"mainnet": {config}}}"#));
-            let error = load_ohttp_config(Some(&path)).expect_err("relay on the gateway host");
-            assert!(error.contains("mainnet"), "{error}");
+            let Err(error) = load_ohttp_config(Some(&path)) else {
+                panic!("accepted gateway_host {gateway_host} with relay_url {relay_url}")
+            };
+            assert!(
+                error.contains("mainnet"),
+                "{gateway_host} / {relay_url}: {error}"
+            );
             assert!(
                 error.contains("relay_url must not be on a gateway host"),
-                "{error}"
+                "{gateway_host} / {relay_url}: {error}"
             );
             assert!(
                 !error.contains("192.0.2.1")
                     && !error.contains("0xc0000201")
                     && !error.contains("c000:201"),
-                "{error}"
+                "{gateway_host} / {relay_url}: {error}"
             );
         }
     }
