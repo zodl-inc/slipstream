@@ -86,9 +86,8 @@ use zodl_ohttp_client::CONTENT_TYPE_CHUNKED_RES;
 use zodl_ohttp_client::{
     BhttpRequest, BhttpResponse, ChunkedResponseDecoder, ClientProfile, DOH_RESOLVERS,
     GATEWAY_MAX_ENCAPSULATED_REQUEST_BYTES, GATEWAY_MAX_SEALED_RESPONSE_BYTES, KeyConfig, Network,
-    NetworkRule, RelayBackoff, ResponseEvent, SignedKeys, SizeGuard, check_size,
-    doh_query_url, encapsulate_chunked_request, envelope_from_doh_json, signed_config_url,
-    verify_signed_config,
+    NetworkRule, RelayBackoff, ResponseEvent, SignedKeys, SizeGuard, check_size, doh_query_url,
+    encapsulate_chunked_request, envelope_from_doh_json, signed_config_url, verify_signed_config,
 };
 /// The OHTTP configuration the application passes in: [`OhttpNetworks`] holds an
 /// [`OhttpConfig`] (gateway host, relay URL, keys DNS name, signing key) for each network that
