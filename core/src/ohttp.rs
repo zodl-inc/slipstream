@@ -86,7 +86,7 @@ use zodl_ohttp_client::CONTENT_TYPE_CHUNKED_RES;
 use zodl_ohttp_client::{
     BhttpRequest, BhttpResponse, ChunkedResponseDecoder, ClientProfile, DOH_RESOLVERS,
     GATEWAY_MAX_ENCAPSULATED_REQUEST_BYTES, GATEWAY_MAX_SEALED_RESPONSE_BYTES, KeyConfig, Network,
-    NetworkRule, OuterHeaders, RelayBackoff, ResponseEvent, SignedKeys, SizeGuard, check_size,
+    NetworkRule, RelayBackoff, ResponseEvent, SignedKeys, SizeGuard, check_size,
     doh_query_url, encapsulate_chunked_request, envelope_from_doh_json, signed_config_url,
     verify_signed_config,
 };
@@ -100,25 +100,13 @@ pub use zodl_ohttp_client::{
 #[cfg(feature = "client-trace")]
 use zodl_ohttp_client::ClientTrace;
 
-/// The `User-Agent` of every request to the OHTTP relays (the key-configuration fetch and the
-/// encapsulated post): one fixed value for all Zodl clients, so that the relays, which see the
-/// client address, cannot tell the clients apart by it.
-const RELAY_USER_AGENT: &str = "zodl-ohttp/1";
-
-/// The shared crate's `SLIPSTREAM` profile, with the relay `User-Agent` of every Zodl client.
-const SLIPSTREAM: ClientProfile = ClientProfile {
-    headers: OuterHeaders {
-        user_agent: Some(RELAY_USER_AGENT),
-        ..OuterHeaders::SLIPSTREAM
-    },
-    ..ClientProfile::SLIPSTREAM
-};
+/// The shared crate's `SLIPSTREAM` profile. Its outer headers are the set every Zodl client
+/// sends the relays (the fixed `User-Agent` and `Accept-Language` included), so that the relays,
+/// which see the client address, cannot tell the clients apart by them.
+const SLIPSTREAM: ClientProfile = ClientProfile::SLIPSTREAM;
 
 /// [`SLIPSTREAM`] for non-gRPC requests ([`http_round_trip`]).
-const SLIPSTREAM_HTTP: ClientProfile = ClientProfile {
-    encode: ClientProfile::SLIPSTREAM_HTTP.encode,
-    ..SLIPSTREAM
-};
+const SLIPSTREAM_HTTP: ClientProfile = ClientProfile::SLIPSTREAM_HTTP;
 
 /// In-memory pipe capacity between tonic and the in-process h2 server.
 const DUPLEX_BUF: usize = 4 << 20;
@@ -1151,14 +1139,14 @@ fn relay_failure_has_dns_fallback(err: &RoundTripError) -> bool {
 }
 
 /// The headers of a DoH query: the client's fixed key-fetch headers (`Accept-Encoding`,
-/// `User-Agent`), with the DoH JSON `Accept` in place of the relay fetch's, so that the resolver
+/// `Accept-Language`, `User-Agent`), with the DoH JSON `Accept` in place of the relay fetch's, so that the resolver
 /// sees the same fixed headers as the relay does.
 fn doh_headers(profile: &ClientProfile) -> Vec<(&'static str, String)> {
     let mut headers = vec![(header::ACCEPT.as_str(), "application/dns-json".to_string())];
     headers.extend(
         profile
             .headers
-            .key_fetch(None)
+            .key_fetch_signed(None)
             .into_iter()
             .filter(|(name, _)| !name.eq_ignore_ascii_case("accept")),
     );
@@ -2922,7 +2910,7 @@ impl OhttpClient {
             parse_https(&signed_config_url_str).map_err(RoundTripError::Transport)?;
 
         let relay_fetch_and_verify = async {
-            let headers = self.profile.headers.key_fetch(None);
+            let headers = self.profile.headers.key_fetch_signed(None);
 
             // A key config GET is idempotent: a failure before anything was sent is tried once more.
             let mut resent = false;
@@ -10387,7 +10375,8 @@ pub(crate) mod tests {
     }
 
     /// A DoH query carries the relay fetch's fixed headers, with the DoH `Accept` in place of the
-    /// relay's: `Accept-Encoding` and the fixed `User-Agent`, nothing of the platform.
+    /// relay's: `Accept-Encoding` and the fixed `Accept-Language` and `User-Agent`, nothing of the
+    /// platform.
     #[test]
     fn a_doh_query_carries_the_relay_fetch_headers_with_the_dns_accept() {
         assert_eq!(
@@ -10395,10 +10384,11 @@ pub(crate) mod tests {
             vec![
                 ("accept", "application/dns-json".to_string()),
                 ("Accept-Encoding", "identity".to_string()),
+                ("Accept-Language", "en".to_string()),
                 ("User-Agent", "zodl-ohttp/1".to_string()),
             ]
         );
-        let relay_fetch = SLIPSTREAM.headers.key_fetch(None);
+        let relay_fetch = SLIPSTREAM.headers.key_fetch_signed(None);
         assert!(relay_fetch.contains(&("Accept-Encoding", "identity".to_string())));
         assert!(relay_fetch.contains(&("User-Agent", "zodl-ohttp/1".to_string())));
     }
@@ -10412,7 +10402,7 @@ pub(crate) mod tests {
             for headers in [
                 profile.headers.relay_post(None),
                 profile.headers.relay_post(Some("trace")),
-                profile.headers.key_fetch(None),
+                profile.headers.key_fetch_signed(None),
             ] {
                 let agents: Vec<_> = headers
                     .iter()
