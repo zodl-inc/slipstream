@@ -5274,6 +5274,15 @@ pub(crate) mod tests {
                         .collect::<Vec<_>>(),
                     vec!["zodl-ohttp/1"]
                 );
+                // The relay sees one fixed `Accept-Language` too.
+                assert_eq!(
+                    request
+                        .headers()
+                        .get_all(header::ACCEPT_LANGUAGE)
+                        .iter()
+                        .collect::<Vec<_>>(),
+                    vec!["en"]
+                );
                 if outer != 200 {
                     let mut response = Response::new(Full::new(Bytes::new()).boxed());
                     *response.status_mut() = StatusCode::from_u16(outer).unwrap();
