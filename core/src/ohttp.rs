@@ -10396,11 +10396,13 @@ pub(crate) mod tests {
         assert!(relay_fetch.contains(&("User-Agent", "zodl-ohttp/1".to_string())));
     }
 
-    /// Every request to the relay carries the one fixed `User-Agent` of all Zodl clients: the
-    /// post, the key-configuration fetch, and both profiles.
+    /// Every request to the relay carries the two fixed headers of all Zodl clients, each exactly
+    /// once: the one `User-Agent` and the `Accept-Language`. This covers the post, the
+    /// key-configuration fetch, and both profiles.
     #[test]
-    fn relay_requests_carry_the_fixed_user_agent() {
+    fn relay_requests_carry_the_fixed_user_agent_and_language() {
         let agent = ("User-Agent", "zodl-ohttp/1".to_string());
+        let language = ("Accept-Language", "en".to_string());
         for profile in [SLIPSTREAM, SLIPSTREAM_HTTP] {
             for headers in [
                 profile.headers.relay_post(None),
@@ -10412,6 +10414,11 @@ pub(crate) mod tests {
                     .filter(|(name, _)| name.eq_ignore_ascii_case("user-agent"))
                     .collect();
                 assert_eq!(agents, vec![&agent], "{headers:?}");
+                let languages: Vec<_> = headers
+                    .iter()
+                    .filter(|(name, _)| name.eq_ignore_ascii_case("accept-language"))
+                    .collect();
+                assert_eq!(languages, vec![&language], "{headers:?}");
             }
         }
     }
