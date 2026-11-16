@@ -79,9 +79,11 @@ with `OhttpConfig`, `OhttpConfigParams`, `ConfigError` and `ConfigField`) to
 `mainnet` and `testnet` objects, each holding `gateway_host`, `relay_url`,
 `keys_dns_name` and `signing_pubkey`. A network has all four values or none, and
 mainnet and testnet share no value (ignoring ASCII case). A relay URL must not be on
-either network's gateway host, in any spelling of its address, and relay URLs are
-compared in their canonical form (`OhttpConfig::relay_url()`), so one relay written
-two ways counts as shared. Gateway matching ignores DNS letter case.
+either network's gateway host; the check reads a numeric IPv4 alias and an IPv6 literal
+embedding an IPv4 address (IPv4-mapped, IPv4-compatible, NAT64 `64:ff9b::/96`) as that
+address, and resolves no names. Relay URLs are compared by canonical host, port and path
+(the path ignoring ASCII case), so one relay written two ways counts as shared. Gateway
+matching ignores DNS letter case.
 
 Tests build their configuration from public example hosts and public test signing
 keys (`*.example`, RFC 8032 test keys), so plain `cargo test --workspace` needs no setup. Live network
