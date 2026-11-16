@@ -12,16 +12,19 @@ workspace.
 
 ### Changed
 
-- **Breaking:** `zodl-ohttp-client` is updated to 2.0.0 (see its changelog, section "2.0.0").
+- **Breaking:** `zodl-ohttp-client` is updated to 2.0.2 (see its changelog, sections "2.0.0"
+  to "2.0.2").
   The re-exported `ohttp::{OhttpConfig, OhttpConfigParams, OhttpNetworks, ConfigError,
-  ConfigField}` are now the 2.0.0 types, so `EngineConfig::new` and the other functions that
+  ConfigField}` are now the 2.0 types, so `EngineConfig::new` and the other functions that
   take an `OhttpNetworks` need a configuration built with `zodl-ohttp-client` 2.x (or through
   these re-exports). Callers that build the configuration with `zodl-ohttp-client` 1.x must
   move to 2.x with this release.
 - OHTTP configurations are checked more strictly by `OhttpConfig::new` and
   `OhttpNetworks::new`: a relay URL on the gateway host, a relay URL with non-ASCII text, an
   encoded `/` or `\`, an empty path segment or a malformed percent-escape, and two networks
-  sharing one relay under different spellings are refused. Requests go to the canonical form
+  sharing one relay under different spellings are refused. So are a gateway host written as a
+  numeric alias of an IPv4 address, and a relay URL whose host is an IPv6 literal embedding
+  the gateway's IPv4 address. Requests go to the canonical form
   of the relay URL (`OhttpConfig::relay_url()`: one trailing `/` removed, host in lower case,
   no `:443`, dot segments resolved).
 - Every request to an OHTTP relay (the encapsulated post and the key-configuration fetch)
