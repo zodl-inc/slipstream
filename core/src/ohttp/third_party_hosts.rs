@@ -19,11 +19,55 @@
 //! A host that is not carried by the list of its network is refused: it is never reached by
 //! another route (not directly, not through another network's list).
 
+use std::future::Future;
 use std::sync::Arc;
+use std::time::Duration;
 
-use zodl_ohttp_client::{Network, OhttpNetworks, ThirdPartyHosts};
+use zodl_ohttp_client::{
+    HostListRefresh, Network, NoHostList, OhttpNetworks, RefreshOutcome, Request, Response,
+    ThirdPartyHosts,
+};
 
 use super::NetworkType;
+
+/// The longest one refresh exchange may take. Well under the library's five-minute abandonment
+/// bound.
+pub const HOST_LIST_REFRESH_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Why a refresh exchange produced no answer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(not(test), allow(dead_code))]
+enum ExchangeFailure {
+    /// The answer went past the size ceiling.
+    TooLarge,
+    /// Any other failure, or a give-up.
+    Other,
+}
+
+/// Fails a begun refresh when dropped while it is still held, so a refresh that is dropped
+/// mid-exchange frees its list at once and counts as a failure.
+struct FailOnDrop<'a> {
+    hosts: &'a ThirdPartyHosts,
+    refresh: Option<HostListRefresh>,
+}
+
+impl Drop for FailOnDrop<'_> {
+    fn drop(&mut self) {
+        if let Some(refresh) = self.refresh.take() {
+            let _ = self.hosts.fail_refresh(refresh, None);
+        }
+    }
+}
+
+/// `https://<authority><path>` and the headers of `request`, as `http_round_trip_with_dispatch`
+/// takes them.
+#[cfg_attr(not(test), allow(dead_code))]
+fn round_trip_parts(request: &Request) -> (String, Vec<(String, String)>) {
+    (
+        format!("https://{}{}", request.authority, request.path),
+        request.headers.clone(),
+    )
+}
 
 /// The third-party host lists of the configured networks: one [`ThirdPartyHosts`] for each
 /// network that has an OHTTP configuration, each built from the same bootstrap list and kept
@@ -88,6 +132,44 @@ impl ThirdPartyHostLists {
             .get(ohttp_network(network)?)
             .map(|config| config.gateway_host())
     }
+
+    /// Refreshes the list of `network` through `exchange`, which sends the inner request and
+    /// returns the gateway's answer. Nothing is held across the `await`; if the returned future
+    /// is dropped mid-exchange, the refresh fails at once.
+    #[cfg_attr(not(test), allow(dead_code))]
+    async fn refresh_with<F, Fut>(&self, network: NetworkType, exchange: F) -> RefreshOutcome
+    where
+        F: FnOnce(Request) -> Fut,
+        Fut: Future<Output = Result<Response, ExchangeFailure>>,
+    {
+        let (Some(hosts), Some(gateway_host)) = (self.hosts(network), self.gateway_host(network))
+        else {
+            return RefreshOutcome::NotDue;
+        };
+        let Some(refresh) = hosts.begin_refresh() else {
+            return if hosts.is_refreshing() {
+                RefreshOutcome::Running
+            } else {
+                RefreshOutcome::NotDue
+            };
+        };
+        let request = refresh.request(gateway_host);
+        let mut guard = FailOnDrop {
+            hosts,
+            refresh: Some(refresh),
+        };
+        let answer = exchange(request).await;
+        let Some(refresh) = guard.refresh.take() else {
+            return RefreshOutcome::Superseded;
+        };
+        match answer {
+            Ok(response) => hosts.finish_refresh(refresh, Some(&response)),
+            Err(ExchangeFailure::TooLarge) => {
+                hosts.fail_refresh(refresh, Some(NoHostList::TooLarge))
+            }
+            Err(ExchangeFailure::Other) => hosts.fail_refresh(refresh, None),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -149,5 +231,206 @@ mod tests {
         let shown = format!("{lists:?}");
         assert!(!shown.contains("vote.example.org"));
         assert!(!shown.contains(mainnet_gateway()));
+    }
+
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    use zodl_ohttp_client::{NoHostList, RefreshOutcome, Request, Response};
+
+    fn lists() -> ThirdPartyHostLists {
+        ThirdPartyHostLists::new(Arc::new(example_networks()), &["bootstrap.example.org"])
+    }
+
+    fn list_body(hosts: &[&str]) -> Vec<u8> {
+        let entries: Vec<String> = hosts
+            .iter()
+            .map(|host| format!(r#"{{"host":"{host}","routes":["* /*"]}}"#))
+            .collect();
+        format!(
+            r#"{{"version":1,"revision":"r1","scope":"all","max_age_secs":300,"hosts":[{}]}}"#,
+            entries.join(",")
+        )
+        .into_bytes()
+    }
+
+    type Answer = Result<Response, ExchangeFailure>;
+
+    fn answer(status: u16, body: Vec<u8>) -> Answer {
+        Ok(Response {
+            status,
+            headers: Vec::new(),
+            body,
+        })
+    }
+
+    /// An exchange that counts its calls and answers `result`.
+    fn counting(
+        calls: &Arc<AtomicUsize>,
+        result: Answer,
+    ) -> impl FnOnce(Request) -> std::future::Ready<Answer> {
+        let calls = Arc::clone(calls);
+        move |_| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            std::future::ready(result)
+        }
+    }
+
+    #[tokio::test]
+    async fn a_refresh_asks_its_own_gateway_and_installs_the_list() {
+        let lists = lists();
+        let outcome = lists
+            .refresh_with(NetworkType::Test, |request| {
+                assert_eq!(request.method, "GET");
+                assert_eq!(request.authority, testnet_gateway());
+                assert_eq!(request.path, "/ohttp-gateway/v1/third-party-hosts");
+                assert!(request.headers.is_empty());
+                assert!(request.body.is_empty());
+                std::future::ready(answer(200, list_body(&["vote.example.org"])))
+            })
+            .await;
+        assert_eq!(outcome, RefreshOutcome::Updated);
+        let testnet = lists.hosts(NetworkType::Test).expect("testnet");
+        assert!(testnet.is_carried("vote.example.org"));
+        assert!(!testnet.is_carried("bootstrap.example.org"));
+        let mainnet = lists.hosts(NetworkType::Main).expect("mainnet");
+        assert!(mainnet.held().is_none());
+        assert!(mainnet.is_carried("bootstrap.example.org"));
+    }
+
+    #[tokio::test]
+    async fn a_fresh_list_is_not_fetched_again() {
+        let lists = lists();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let first = counting(&calls, answer(200, list_body(&["vote.example.org"])));
+        assert_eq!(
+            lists.refresh_with(NetworkType::Test, first).await,
+            RefreshOutcome::Updated
+        );
+        let second = counting(&calls, answer(200, list_body(&[])));
+        assert_eq!(
+            lists.refresh_with(NetworkType::Test, second).await,
+            RefreshOutcome::NotDue
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn a_failed_exchange_keeps_the_list_and_backs_off() {
+        let lists = lists();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let failed = counting(&calls, Err(ExchangeFailure::Other));
+        assert_eq!(
+            lists.refresh_with(NetworkType::Test, failed).await,
+            RefreshOutcome::Kept(None)
+        );
+        assert!(
+            lists
+                .hosts(NetworkType::Test)
+                .expect("testnet")
+                .is_carried("bootstrap.example.org")
+        );
+        let again = counting(&calls, answer(200, list_body(&[])));
+        assert_eq!(
+            lists.refresh_with(NetworkType::Test, again).await,
+            RefreshOutcome::NotDue
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn an_answer_past_the_ceiling_is_no_list() {
+        let lists = lists();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let too_large = counting(&calls, Err(ExchangeFailure::TooLarge));
+        assert_eq!(
+            lists.refresh_with(NetworkType::Test, too_large).await,
+            RefreshOutcome::Kept(Some(NoHostList::TooLarge))
+        );
+    }
+
+    #[tokio::test]
+    async fn a_gateway_that_publishes_no_list_keeps_the_bootstrap() {
+        let lists = lists();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let not_found = counting(&calls, answer(404, Vec::new()));
+        assert_eq!(
+            lists.refresh_with(NetworkType::Test, not_found).await,
+            RefreshOutcome::Kept(Some(NoHostList::Status(404)))
+        );
+        assert!(
+            lists
+                .hosts(NetworkType::Test)
+                .expect("testnet")
+                .is_carried("bootstrap.example.org")
+        );
+    }
+
+    #[tokio::test]
+    async fn a_network_without_ohttp_never_refreshes() {
+        let lists = ThirdPartyHostLists::new(
+            Arc::new(example_testnet_with_another_signer()),
+            &["bootstrap.example.org"],
+        );
+        let calls = Arc::new(AtomicUsize::new(0));
+        let never = counting(&calls, answer(200, list_body(&[])));
+        assert_eq!(
+            lists.refresh_with(NetworkType::Main, never).await,
+            RefreshOutcome::NotDue
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn while_one_refresh_runs_another_reports_running() {
+        let lists = lists();
+        let hosts = lists.hosts(NetworkType::Test).expect("testnet");
+        let running = hosts.begin_refresh().expect("due");
+        let calls = Arc::new(AtomicUsize::new(0));
+        let second = counting(&calls, answer(200, list_body(&[])));
+        assert_eq!(
+            lists.refresh_with(NetworkType::Test, second).await,
+            RefreshOutcome::Running
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        let _ = hosts.fail_refresh(running, None);
+    }
+
+    #[tokio::test]
+    async fn a_refresh_dropped_mid_exchange_fails_at_once() {
+        let lists = lists();
+        let stalled = lists.refresh_with(NetworkType::Test, |_| std::future::pending::<Answer>());
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), stalled)
+                .await
+                .is_err()
+        );
+        let hosts = lists.hosts(NetworkType::Test).expect("testnet");
+        assert!(!hosts.is_refreshing());
+        // The drop counted as a failure: the backoff holds the next refresh back.
+        let calls = Arc::new(AtomicUsize::new(0));
+        let next = counting(&calls, answer(200, list_body(&[])));
+        assert_eq!(
+            lists.refresh_with(NetworkType::Test, next).await,
+            RefreshOutcome::NotDue
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn the_round_trip_takes_the_request_as_a_url_and_its_headers() {
+        let request = zodl_ohttp_client::third_party_hosts_request("gw.example", Some("r1"));
+        let (url, headers) = round_trip_parts(&request);
+        assert_eq!(url, "https://gw.example/ohttp-gateway/v1/third-party-hosts");
+        assert_eq!(
+            headers,
+            vec![("if-none-match".to_string(), "\"r1\"".to_string())]
+        );
+    }
+
+    #[test]
+    fn the_refresh_timeout_stays_far_below_the_abandonment_bound() {
+        assert_eq!(HOST_LIST_REFRESH_TIMEOUT, Duration::from_secs(30));
+        assert!(HOST_LIST_REFRESH_TIMEOUT * 4 < zodl_ohttp_client::REFRESH_ABANDONED_AFTER);
     }
 }

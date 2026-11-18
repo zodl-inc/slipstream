@@ -97,7 +97,7 @@ pub use zodl_ohttp_client::{
     ConfigError, ConfigField, OhttpConfig, OhttpConfigParams, OhttpNetworks,
 };
 
-pub use third_party_hosts::ThirdPartyHostLists;
+pub use third_party_hosts::{HOST_LIST_REFRESH_TIMEOUT, ThirdPartyHostLists};
 /// The third-party host lists: [`ThirdPartyHosts`] carries the hosts a network may reach, and a
 /// host it does not carry is refused, never reached another way.
 pub use zodl_ohttp_client::{
