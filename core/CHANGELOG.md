@@ -17,12 +17,12 @@ workspace.
   the Tor transport variant in `ohttp`) are now the 0.44 types, so a caller that builds or
   passes them must depend on `arti-client 0.44` too.
 - MSRV is now 1.91.
-- **Breaking:** `zodl-ohttp-client` is updated to 2.0.2 (see its changelog, sections "2.0.0"
-  to "2.0.2"). The re-exported `ohttp::{OhttpConfig, OhttpConfigParams, OhttpNetworks,
+- **Breaking:** `zodl-ohttp-client` is updated to 2.1.0 (see its changelog, sections "2.0.0"
+  to "2.1.0"). The re-exported `ohttp::{OhttpConfig, OhttpConfigParams, OhttpNetworks,
   ConfigError, ConfigField}` are now the 2.0 types, so `EngineConfig::new` and the other
   functions that take an `OhttpNetworks` need a configuration built with `zodl-ohttp-client`
-  2.0.2 or later (or through these re-exports). Callers that build the configuration with
-  `zodl-ohttp-client` 1.x must move to 2.0.2 or later with this release.
+  2.1.0 or later (or through these re-exports). Callers that build the configuration with
+  `zodl-ohttp-client` 1.x must move to 2.1.0 or later with this release.
 - OHTTP configurations are checked more strictly by `OhttpConfig::new` and
   `OhttpNetworks::new`. Refused: a relay URL on either network's gateway host; a relay URL
   with non-ASCII text, an encoded `/` or `\`, an empty path segment or a malformed
