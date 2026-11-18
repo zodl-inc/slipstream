@@ -38,9 +38,9 @@ raise "old dependency URL" if [manifest, lock].any? { |text| text.include?("http
 # From crates.io, slipstream stays publishable there (cargo publish refuses git dependencies).
 raise "zodl-ohttp-client still comes from git" if [manifest, lock].any? { |text| text.include?("github.com/zodl-inc/zodl-ohttp") }
 dependency = manifest[/^zodl-ohttp-client = .*$/]
-raise "zodl-ohttp-client is not the crates.io 1.0.1 release" unless dependency&.include?('version = "1.0.1"')
+raise "zodl-ohttp-client is not the crates.io 2.0.2 release" unless dependency&.include?('version = "2.0.2"')
 locked = lock[/^\[\[package\]\]\nname = "zodl-ohttp-client"\n.*?\n\n/m]
-unless locked&.include?('version = "1.0.1"') && locked.include?('source = "registry+https://github.com/rust-lang/crates.io-index"')
-  raise "Cargo.lock does not resolve zodl-ohttp-client 1.0.1 from crates.io"
+unless locked&.include?('version = "2.0.2"') && locked.include?('source = "registry+https://github.com/rust-lang/crates.io-index"')
+  raise "Cargo.lock does not resolve zodl-ohttp-client 2.0.2 from crates.io"
 end
-puts "OHTTP workflow contract: #{cargo_jobs.length} Cargo jobs need no private token; zodl-ohttp-client 1.0.1 comes from crates.io"
+puts "OHTTP workflow contract: #{cargo_jobs.length} Cargo jobs need no private token; zodl-ohttp-client 2.0.2 comes from crates.io"

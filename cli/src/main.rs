@@ -2019,6 +2019,77 @@ mod tests {
         assert!(!error.contains("ohttp-gateway.example"), "{error}");
     }
 
+    /// A relay on the gateway host is refused whatever spelling of its address either side uses.
+    #[test]
+    fn load_ohttp_config_refuses_a_relay_on_another_spelling_of_the_gateway_address() {
+        let cases = [
+            // Numeric IPv4 alias of the gateway host.
+            ("0xc0000201", "https://192.0.2.1/relay"),
+            // NAT64 form of the gateway's IPv4 address.
+            ("192.0.2.1", "https://[64:ff9b::c000:201]/relay"),
+        ];
+        for (gateway_host, relay_url) in cases {
+            let config = MAINNET_JSON
+                .replace("ohttp-gateway.example", gateway_host)
+                .replace("https://relay-mainnet.example/relay", relay_url);
+            let (_dir, path) = ohttp_config_file(&format!(r#"{{"mainnet": {config}}}"#));
+            let Err(error) = load_ohttp_config(Some(&path)) else {
+                panic!("accepted gateway_host {gateway_host} with relay_url {relay_url}")
+            };
+            assert!(
+                error.contains("mainnet"),
+                "{gateway_host} / {relay_url}: {error}"
+            );
+            assert!(
+                error.contains("relay_url must not be on a gateway host"),
+                "{gateway_host} / {relay_url}: {error}"
+            );
+            assert!(
+                !error.contains("192.0.2.1")
+                    && !error.contains("0xc0000201")
+                    && !error.contains("c000:201"),
+                "{gateway_host} / {relay_url}: {error}"
+            );
+        }
+    }
+
+    /// The relay is used in its canonical form: one trailing `/` is dropped.
+    #[test]
+    fn load_ohttp_config_keeps_the_canonical_relay_url() {
+        let config = MAINNET_JSON.replace(
+            "https://relay-mainnet.example/relay",
+            "https://relay-mainnet.example/relay/",
+        );
+        let (_dir, path) = ohttp_config_file(&format!(r#"{{"mainnet": {config}}}"#));
+        let networks = load_ohttp_config(Some(&path)).expect("canonical relay");
+        assert_eq!(
+            example_relays(&networks),
+            (Some("https://relay-mainnet.example/relay"), None)
+        );
+    }
+
+    /// One relay written two ways is shared across networks, and refused as such.
+    #[test]
+    fn load_ohttp_config_refuses_one_relay_under_two_spellings() {
+        let mainnet = MAINNET_JSON.replace(
+            "https://relay-mainnet.example/relay",
+            "https://relay.example/relay",
+        );
+        let testnet = TESTNET_JSON.replace(
+            "https://relay-testnet.example/relay",
+            "https://RELAY.example:443/relay/",
+        );
+        let (_dir, path) = ohttp_config_file(&format!(
+            r#"{{"mainnet": {mainnet}, "testnet": {testnet}}}"#
+        ));
+        let error = load_ohttp_config(Some(&path)).expect_err("shared relay");
+        assert!(error.contains("must not share the relay_url"), "{error}");
+        assert!(
+            !error.contains("relay.example") && !error.contains("RELAY.example"),
+            "{error}"
+        );
+    }
+
     #[test]
     fn ohttp_config_is_a_global_option() {
         let cli = Cli::try_parse_from([

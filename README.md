@@ -68,8 +68,8 @@ ruby scripts/tests/ohttp_workflow_test.rb  # CI workflow contract
 cargo build --workspace  # full workspace incl. the parked gpuhash
 ```
 
-Edition 2024, Rust 1.90+. The OHTTP core is pinned to a private Git dependency;
-Cargo needs read access to `zodl-inc/zodl-ohttp`.
+Edition 2024, Rust 1.90+. The OHTTP core, `zodl-ohttp-client`, comes from crates.io;
+the build needs no access to private repositories.
 
 OHTTP configuration is a runtime argument, not a build input: nothing is read from
 the environment at compile time and no endpoint or signing-key default is bundled.
@@ -78,8 +78,12 @@ with `OhttpConfig`, `OhttpConfigParams`, `ConfigError` and `ConfigField`) to
 `EngineConfig::new`. The CLI takes `--ohttp-config <file>`, a JSON file with optional
 `mainnet` and `testnet` objects, each holding `gateway_host`, `relay_url`,
 `keys_dns_name` and `signing_pubkey`. A network has all four values or none, and
-mainnet and testnet share no value (ignoring ASCII case). Gateway matching ignores
-DNS letter case.
+mainnet and testnet share no value (ignoring ASCII case). A relay URL must not be on
+either network's gateway host; the check reads a numeric IPv4 alias and an IPv6 literal
+embedding an IPv4 address (IPv4-mapped, IPv4-compatible, NAT64 `64:ff9b::/96`) as that
+address, and resolves no names. Relay URLs are compared by canonical host, port and path
+(the path ignoring ASCII case), so one relay written two ways counts as shared. Gateway
+matching ignores DNS letter case.
 
 Tests build their configuration from public example hosts and public test signing
 keys (`*.example`, RFC 8032 test keys), so plain `cargo test --workspace` needs no setup. Live network
