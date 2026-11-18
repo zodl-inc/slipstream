@@ -10,6 +10,25 @@ workspace.
 
 ## [Unreleased]
 
+### Added
+- `events::Progress::note_tx_set_signature` folds a tx-set signature into `tx_set_version`:
+  it bumps the version when the signature differs from the last one noted on the handle.
+
+### Changed
+- **Breaking:** `wallet_session::WalletSession::tx_set_signature` returns
+  `(u64, u64, u64, u64)` (was `(u64, u64)`): the transaction count and the unreconciled
+  count are followed by the count of mined transactions and the sum of their mined heights.
+
+### Fixed
+- `tx_set_version` now moves when a stored transaction is mined, or un-mined by a reorg or
+  truncate. Before, scanning the block that mines the wallet's own stored send only set the
+  mined height on the existing row, the version stayed put, and a host that re-reads
+  transactions only when the version moves kept the row unmined and showed it as expired
+  once the tip passed its expiry height. The last signature published is kept for the life
+  of the handle and checked at the start of every sync attempt as well as at each range
+  boundary, so a change committed by an attempt that ended early (a scan or fetch error, a
+  failover, a failed pass, a host or wallet-change stop) is published by the next one.
+
 ## [0.6.0] - 2026-11-13
 
 ### Fixed
