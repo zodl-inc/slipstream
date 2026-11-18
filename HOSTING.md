@@ -100,14 +100,28 @@ use std::sync::{Arc, Mutex};
 use zodl_slipstream::{
     EngineConfig, Endpoint, Network, Progress, SessionConfig, SessionReporter,
     ffi_handle::{self, SyncState, FfiSlipstreamEvent, derive_snapshot, spawn_supervised},
+    ohttp::{OhttpConfig, OhttpConfigParams, OhttpNetworks},
     session::run_session,
 };
+
+// OHTTP is configured per network. A network has all four values or none; this builds a
+// mainnet-only configuration (use your own deployment's values, these are examples).
+let mainnet = OhttpConfig::new(OhttpConfigParams {
+    gateway_host: "ohttp-gateway.example",
+    relay_url: "https://relay-mainnet.example/relay",
+    keys_dns_name: "mainnet.ohttp-keys.example",
+    signing_pubkey: "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a",
+})?;
+let ohttp = OhttpNetworks::new(Some(mainnet), None)?; // (mainnet, testnet)
+// A server host that is not the gateway of a configured network (here: any host on
+// testnet, which has no configuration) is dialled as a plain server, not over OHTTP.
 
 let config = SessionConfig {
     engine: EngineConfig::new(
         Network::MainNetwork,
         "/path/to/data.db".into(),
         Endpoint { host: "zec.rocks".into(), port: 443, tls: true },
+        ohttp, // or OhttpNetworks::default() for OHTTP off
     ),
     // .scaled_for_device_memory(total_bytes)  // derates budgets on <3 GiB devices
     account: Some((ufvk_string, 2_400_000)),   // or None if you created the account
@@ -149,11 +163,39 @@ transient-failure retries → then it **stays live**, following the chain tip (j
 While it cannot reach the server it reports `Idle` (show Disconnected): during Tor bootstrap
 retries (each attempt is cut at 60 s), from the first transient initial-pass failure of an
 attempt that never reached the server until an attempt refreshes the chain tip again, and in
-the follow phase after two consecutive failed tip probes or catch-up passes until the wallet
-is back at the server tip. A follow-phase outage shows after about 2.5–3 min when connects
-fail fast, 3.5–4 min over Tor, and up to about 7 min when direct connects are blackholed;
+the follow phase from two outstanding tip-probe or catch-up transport failures (the count that
+raises `Error(3)` at five) until the wallet is back at the server tip. A follow-phase outage
+shows after about 2.5–3 min when connects fail fast, 3.5–4 min over Tor, and up to about 7 min when direct connects are blackholed;
 recovery shows `Done` within one 10–30 s poll. `Idle` mid-session is not a stopped session —
 do not restart on it.
+
+It returns by itself in one case only: you stopped it for a wallet change. An abort alone
+cannot reach a scan call until the call returns, by default after its whole chunk, so right
+before you add or remove an account, rewind or wipe, call
+`reporter.progress.request_stop_for_wallet_change()` and then abort. The scan ends at its
+next block, without writing anything for the scan call it interrupted (earlier sub-batches
+of a chunk stay committed). Only the abort ends the session promptly, at its next
+`.await`. Without one, it returns at the next block it scans, which between ranges or
+passes (the mempool session, the tip-probe sleep) can be much later, in follow mode after
+the next mined block, and until then it can still write to the wallet. Either way it ends
+`Idle` (it sets that itself when it returns; after an abort you set it, as with any
+stop). The next scan anywhere in the process, whichever reporter or handle it runs under
+(a handle you reopen on the same wallet too), first waits until rayon has taken the trial
+decryption the stopped scan left queued on its global pool, so a stop that follows
+quickly is again seen at the next block. The next session scans the interrupted blocks
+again.
+Before you write, prove the wallet file idle: wait for the aborted task and the engine's
+writers with `ffi_handle::settle_passes` and `ffi_handle::drain_wallet_writers`, or keep an
+`ffi_handle::SlipstreamHandle` and call its `stop_for_wallet_change`, which does all of it
+(§9).
+
+Ordinary stop for backgrounding or shutdown (`SlipstreamHandle::stop`) makes the same
+next-block request before aborting. This keeps an abort from scanning already-fetched
+chunks for minutes before it can reach an `.await`. The tradeoff is a rescan on resume:
+earlier commits remain, but the interrupted scan call and any write-behind unit not yet
+submitted are discarded. It is not instantaneous: the current block's computation,
+queued trial decryption and in-flight database writes may still take time. Inspect the
+stop report; a next-block request alone does not prove the wallet file is quiet.
 
 ### 3.3 The poll loop (this is your entire integration)
 
@@ -186,19 +228,27 @@ transactions with **zero wallet math of its own**; treat it as executable docume
 
 ## 4. Any-language host — the C ABI
 
-Nine functions. `SlipstreamHandle` is opaque; snapshot is returned **by value**.
+Ten functions. `SlipstreamHandle` is opaque; snapshot and stop report are returned **by value**.
 
 | Function | What it does |
 |---|---|
 | `zcashlc_slipstream_open(db_path, path_len, host, host_len, port, use_tls, network_id, total_memory_bytes) → *Handle` | Allocates the handle (its own tokio runtime + atomics + event ring), runs DB schema migrations, installs the read views, and **seeds the snapshot from persisted wallet state** (truthful from open, §5). `network_id`: 1 = mainnet, 0 = testnet. `total_memory_bytes`: pass physical RAM or 0. Null on failure. |
-| `zcashlc_slipstream_start(handle, ufvk, ufvk_len, birthday, tor_dir, tor_dir_len) → bool` | Spawns the session (initial pass → follow + mempool). `ufvk` null/0 = keyless (account already exists); non-null = view-only import on first pass. `tor_dir` non-empty = engine-owned Tor for the identifying calls. Call again after `stop` to restart (aborts any in-flight pass first, safely). |
-| `zcashlc_slipstream_stop(handle) → bool` | Cancels the sync task. Handle stays usable (snapshot/drain still work). |
+| `zcashlc_slipstream_start(handle, ufvk, ufvk_len, birthday, tor_dir, tor_dir_len) → bool` | Spawns the session (initial pass → follow + mempool). `ufvk` null/0 = keyless (account already exists); non-null = view-only import on first pass. `tor_dir` non-empty = engine-owned Tor for all lightwalletd traffic, including bulk downloads (a circuit per connection). Metadata uses its purpose's isolated, default or shared circuit. OHTTP gateways remain OHTTP-encapsulated, with the relay leg through Tor when enabled. Call again after `stop` to restart (aborts any in-flight pass first, safely). |
+| `zcashlc_slipstream_stop(handle) → FfiSlipstreamStopReport` | Cancels the sync task, then waits (≤ 10 s each) for the aborted pass and for the engine's background wallet commit to finish. The `FfiSlipstreamStopReport` says whether each wait finished (`settled`, `drained`: `uint8_t`, 1 = finished) and how long it took (`settle_ms`, `drain_ms`: `uint64_t` milliseconds); the wallet file is proved quiet only when both finished. Before the abort it asks the scan to end at its next block, as `stop_for_wallet_change` does: an abort alone cannot reach a scan call until it returns, and on a slow link a scan fed by already-fetched chunks can run for minutes. Handle stays usable (snapshot/drain still work). |
+| `zcashlc_slipstream_stop_for_wallet_change(handle) → FfiSlipstreamStopReport` | The stop to use right before you change the wallet (add or remove an account, rewind, wipe, or reopen a handle on the same wallet): it asks the scan to end at its next block and stops exactly like `stop` (which asks the same) and returns the same `FfiSlipstreamStopReport` (`settled`, `drained`, `settle_ms`, `drain_ms`). Refuse the change unless both waits finished, `settled` and `drained` both 1 (§9). |
 | `zcashlc_slipstream_snapshot(handle) → FfiSlipstreamSnapshot` | The poll read (§5). By value, cheap, call every tick. |
 | `zcashlc_slipstream_drain_events(handle, buf, buf_len) → usize` | Atomically drains up to `buf_len` events (§6) into your buffer. Drain every tick (even if you ignore the contents) so the 64-slot ring never warns. |
 | `zcashlc_slipstream_wallet_summary(handle, confirmations_policy) → *FfiWalletSummary` | **Phase-resolving balances** (§7.2): recovery-safe values while restoring, upstream summary otherwise. Internally cost-rationed — safe to call every tick. Free with `zcashlc_free_wallet_summary`. |
 | `zcashlc_slipstream_notify_tx_change(handle) → bool` | Host poke after YOU stored a transaction (post-broadcast): bumps `tx_set_version` (+ a tag-5 event) so your own poll loop picks it up uniformly. |
 | `zcashlc_slipstream_restore_anchor(host, host_len, port, tls, network_id, intent, birthday, fallback_checkpoint_height, tor_dir, tor_dir_len) → *FfiRestoreAnchor` | Handle-less wallet-provisioning facts (§8). Free with `zcashlc_slipstream_free_restore_anchor`. |
 | `zcashlc_slipstream_free(handle)` | Drops the handle (cancels everything, drops the runtime). |
+
+The stop report and `zcashlc_slipstream_stop_for_wallet_change` are the C ABI wrappers
+adopt with this release: today's wrappers still return `bool` from
+`zcashlc_slipstream_stop` and have no `zcashlc_slipstream_stop_for_wallet_change`. A
+wrapper re-declares `FfiSlipstreamStopReport` for cbindgen, as it does the snapshot, and
+the re-declaration must keep the engine's field order (`settled`, `drained`, `settle_ms`,
+`drain_ms`): a `#[repr(C)]` struct is laid out in the order its fields are declared.
 
 Threading rules: **never pass one handle to two FFI calls concurrently** (serialize on
 your side — an actor, a mutex, a single dispatch queue). All calls are synchronous;
@@ -305,7 +355,7 @@ while `is_recovering` = 1, where balances are recovery-safe by construction, §7
 | 1 | SyncStarted | 0 |
 | 2 | SyncProgress (pacing) | scanned blocks |
 | 3 | SyncDone (one pass finished) | transactions stored |
-| 4 | SyncError | 1 = pass failed (after internal transient retries) · 2 = task panicked (supervisor-converted) |
+| 4 | SyncError | 1 = pass failed (after internal transient retries) · 2 = task panicked (supervisor-converted) · 3 = endpoint unreachable (five combined probe/catch-up transport failures; each counter resets on its own operation's success) |
 | 5 | FoundTransactions | 0 |
 
 The ring holds 64 events; on overflow it evicts the oldest *droppable* (tags 1–2) first —
@@ -370,6 +420,9 @@ owns the policy so every host provisions identically (`intent`: 1 = restore, 0 =
   activation) as `{height, treestate protobuf bytes}` to create the account from; offline
   ⇒ height 0/no treestate, keep your bundled checkpoint.
 
+A server that reports a tip or tree-state height above `i32::MAX` counts as unreachable,
+so the returned `height` never exceeds `i32::MAX` unless your own inputs do.
+
 Pass the same `tor_dir` you give `start` when your user enabled Tor — these fetches are
 identifying (they reveal birthday interest). A requested-but-failed Tor bootstrap
 resolves **offline**, never via a silent direct connection. Rust hosts call
@@ -384,6 +437,11 @@ Feed the result into account creation (your `zcash_client_sqlite` calls, or
 - Poll snapshot + drain events on a steady tick (1–2 s) while the UI is visible.
 - Serialize all calls on one handle; `stop()` on background, `start()` on foreground
   (position is durable — restarts are cheap and resume).
+- Right before you change the wallet (add or remove an account, rewind, wipe, or reopen a
+  handle on the same wallet), stop with `stop_for_wallet_change`, refuse the change unless
+  both of its waits finished, and start again afterwards. A plain `stop` also ends the scan
+  at its next block, but only `stop_for_wallet_change` marks the stop as one for a wallet
+  change in the engine's log (`for_wallet_change`).
 - Apply the two documented rules verbatim: visibility (§7.1) and the tx re-query rule
   (§5.4); use `busy_timeout` on your DB connections (§7.3).
 - Treat `state == 2` as "offer retry" (call `start` again). Transient network trouble

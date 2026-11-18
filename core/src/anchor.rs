@@ -26,6 +26,10 @@
 //!     activation), so funds sent to the brand-new wallet can't be missed if the tip
 //!     reorganizes; offline ⇒ no anchor (the host keeps its bundled checkpoint).
 //!
+//! A server whose tip or tree-state height is above `i32::MAX` counts as unreachable for
+//! both: no real chain gets there, and a host bounding server heights there could not
+//! store the answer.
+//!
 //! This POLICY used to live per host (the Swift SDK's `Initializer.initialize` +
 //! `importAccount`); moving it here gives every host the same provisioning semantics
 //! through one primitive. Keys never cross this boundary — the host keeps its
@@ -42,8 +46,9 @@ use zcash_protocol::consensus::{NetworkUpgrade, Parameters};
 
 use crate::{
     config::Endpoint,
-    connector::{ConnPurpose, TorConn, connect_via},
+    connector::{ConnPurpose, TorConn, connect_via_tracked as connect_via},
     grpc,
+    ohttp::OhttpNetworks,
 };
 
 /// Reorg-safety margin for a NEW wallet's anchor: the tree state is fetched this many
@@ -76,14 +81,17 @@ pub struct Anchor {
 /// Resolve the provisioning anchor for `intent`. NEVER errors — the offline policy is the
 /// whole point: a restore always gets a valid recover_until, a new wallet degrades to the
 /// host's bundled checkpoint. `tor`: `Some` ⇒ identifying calls ride an isolated circuit.
+/// `networks`: the OHTTP configuration; an `endpoint` that is the gateway of a configured
+/// network is reached through OHTTP.
 pub async fn restore_anchor(
+    networks: &OhttpNetworks,
     endpoint: &Endpoint,
     network: crate::network::SlipstreamNetwork,
     intent: AnchorIntent,
     tor: Option<&TorConn>,
 ) -> Anchor {
     match intent {
-        AnchorIntent::Restore { .. } => match tip_via(endpoint, tor).await {
+        AnchorIntent::Restore { .. } => match tip_via(networks, endpoint, tor).await {
             Some(tip) => {
                 info!(tip, "restore anchor: recover_until = live tip");
                 Anchor {
@@ -99,16 +107,31 @@ pub async fn restore_anchor(
                 .map(|h| u64::from(u32::from(h)))
                 .unwrap_or(0);
             let fetched = async {
-                let mut client = client_via(endpoint, tor).await?;
-                let tip = grpc::get_latest_block_height(&mut client).await.ok()?;
+                let client = client_via(networks, endpoint, tor).await?;
+                let tip = usable_height(
+                    grpc::with_ohttp_endpoint(
+                        networks,
+                        endpoint,
+                        tor.is_some(),
+                        client.call(async |client| grpc::get_latest_block_height(client).await),
+                    )
+                    .await
+                    .ok()?,
+                )?;
                 let anchor_height = tip
                     .saturating_sub(ANCHOR_MAX_REORG_BLOCKS)
                     .max(sapling_activation);
-                let ts = grpc::get_tree_state(&mut client, anchor_height)
-                    .await
-                    .ok()?;
-                // Trust the SERVER's height for consistency (it equals anchor_height in
-                // practice; on any discrepancy the treestate's own height wins).
+                let ts = grpc::with_ohttp_endpoint(
+                    networks,
+                    endpoint,
+                    tor.is_some(),
+                    client.call(async |client| grpc::get_tree_state(client, anchor_height).await),
+                )
+                .await
+                .ok()?;
+                if usable_height(ts.height)? != anchor_height {
+                    return None;
+                }
                 Some(Anchor {
                     height: ts.height,
                     treestate: Some(ts),
@@ -163,28 +186,333 @@ pub fn offline_anchor(intent: AnchorIntent) -> Anchor {
     }
 }
 
-/// Fetch the advertised tip over the given transport; `None` on any failure.
-async fn tip_via(endpoint: &Endpoint, tor: Option<&TorConn>) -> Option<u64> {
-    let mut client = client_via(endpoint, tor).await?;
-    grpc::get_latest_block_height(&mut client).await.ok()
+/// Fetch the advertised tip over the given transport; `None` on any failure, an unusable
+/// tip included.
+async fn tip_via(
+    networks: &OhttpNetworks,
+    endpoint: &Endpoint,
+    tor: Option<&TorConn>,
+) -> Option<u64> {
+    let client = client_via(networks, endpoint, tor).await?;
+    usable_height(
+        grpc::with_ohttp_endpoint(
+            networks,
+            endpoint,
+            tor.is_some(),
+            client.call(async |client| grpc::get_latest_block_height(client).await),
+        )
+        .await
+        .ok()?,
+    )
+}
+
+/// `height` if a host can use it; `None`, the unreachable-server answer, above `i32::MAX`.
+/// That is the Swift SDK's bound for server-reported heights, and about 1,700 years of
+/// 25-second blocks away, so only a broken or hostile server reports more. Passed on, such
+/// a height would cost a restore its recover_until in a host that rejects it.
+fn usable_height(height: u64) -> Option<u64> {
+    if height <= i32::MAX as u64 {
+        Some(height)
+    } else {
+        warn!(
+            height,
+            "anchor: server height above i32::MAX — treated as unreachable"
+        );
+        None
+    }
 }
 
 /// Anchor connect policy: Tor rides the connector's bounded fresh-circuit retries (never
 /// falls back to direct); DIRECT is a SINGLE attempt — old-SDK parity (`try?` + offline
 /// fallback IS the retry policy here, and a user is waiting on the restore spinner, so
 /// the multi-attempt backoff window the sync pass uses would be pure added latency).
-async fn client_via(endpoint: &Endpoint, tor: Option<&TorConn>) -> Option<crate::grpc::LwdClient> {
+async fn client_via(
+    networks: &OhttpNetworks,
+    endpoint: &Endpoint,
+    tor: Option<&TorConn>,
+) -> Option<crate::grpc::TrackedConnection> {
     match tor {
-        Some(_) => connect_via(endpoint, tor, ConnPurpose::MetadataUnique)
+        Some(_) => connect_via(networks, endpoint, tor, ConnPurpose::MetadataUnique)
             .await
             .ok(),
-        None => grpc::connect(endpoint).await.ok(),
+        None => grpc::connect_tracked(networks, endpoint, true).await.ok(),
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::{
+        convert::Infallible,
+        task::{Context, Poll},
+    };
+
+    use tonic::{
+        body::Body,
+        codegen::{BoxFuture, Service, http},
+        server::{Grpc, NamedService, UnaryService},
+        transport::{Server, server::TcpIncoming},
+    };
+    use tonic_prost::ProstCodec;
+    use zcash_client_backend::proto::service::{BlockId, ChainSpec};
+
     use super::*;
+
+    /// Server heights no host can use: just above `i32::MAX`, `u32::MAX` and `u64::MAX`.
+    const UNUSABLE_HEIGHTS: [u64; 3] = [i32::MAX as u64 + 1, u32::MAX as u64, u64::MAX];
+
+    /// A stand-in lightwalletd: `GetLatestBlock` reports `tip`, and `GetTreeState` a tree
+    /// state at `tree_state_height` (the height asked for when `None`). Other RPCs are
+    /// unimplemented.
+    #[derive(Clone, Copy)]
+    struct FakeLightwalletd {
+        tip: u64,
+        tree_state_height: Option<u64>,
+    }
+
+    impl NamedService for FakeLightwalletd {
+        const NAME: &'static str = "cash.z.wallet.sdk.rpc.CompactTxStreamer";
+    }
+
+    impl Service<http::Request<Body>> for FakeLightwalletd {
+        type Response = http::Response<Body>;
+        type Error = Infallible;
+        type Future = BoxFuture<Self::Response, Self::Error>;
+
+        fn poll_ready(&mut self, _: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn call(&mut self, request: http::Request<Body>) -> Self::Future {
+            let Self {
+                tip,
+                tree_state_height,
+            } = *self;
+            Box::pin(async move {
+                Ok(match request.uri().path() {
+                    "/cash.z.wallet.sdk.rpc.CompactTxStreamer/GetLatestBlock" => {
+                        unary(request, move |_: ChainSpec| BlockId {
+                            height: tip,
+                            hash: vec![],
+                        })
+                        .await
+                    }
+                    "/cash.z.wallet.sdk.rpc.CompactTxStreamer/GetTreeState" => {
+                        unary(request, move |at: BlockId| TreeState {
+                            height: tree_state_height.unwrap_or(at.height),
+                            ..TreeState::default()
+                        })
+                        .await
+                    }
+                    _ => tonic::Status::unimplemented("not faked").into_http(),
+                })
+            })
+        }
+    }
+
+    /// Answer the unary RPC `request` with `reply` to its message.
+    async fn unary<Req, Resp>(
+        request: http::Request<Body>,
+        reply: impl Fn(Req) -> Resp,
+    ) -> http::Response<Body>
+    where
+        Req: prost::Message + Default + Send + 'static,
+        Resp: prost::Message + Send + 'static,
+    {
+        struct Reply<F>(F);
+
+        impl<Req, Resp, F: Fn(Req) -> Resp> UnaryService<Req> for Reply<F> {
+            type Response = Resp;
+            type Future = std::future::Ready<Result<tonic::Response<Resp>, tonic::Status>>;
+
+            fn call(&mut self, request: tonic::Request<Req>) -> Self::Future {
+                std::future::ready(Ok(tonic::Response::new((self.0)(request.into_inner()))))
+            }
+        }
+
+        Grpc::new(ProstCodec::<Resp, Req>::default())
+            .unary(Reply(reply), request)
+            .await
+    }
+
+    /// `restore_anchor` for `intent` against `server`, served on a free loopback port.
+    async fn anchor_from(server: FakeLightwalletd, intent: AnchorIntent) -> Anchor {
+        let incoming = TcpIncoming::bind(([127, 0, 0, 1], 0).into()).expect("bind loopback");
+        let port = incoming.local_addr().expect("bound address").port();
+        tokio::spawn(
+            Server::builder()
+                .add_service(server)
+                .serve_with_incoming(incoming),
+        );
+        let endpoint = Endpoint {
+            host: "127.0.0.1".into(),
+            port,
+            tls: false,
+        };
+        restore_anchor(
+            &OhttpNetworks::default(),
+            &endpoint,
+            crate::network::SlipstreamNetwork::MAIN,
+            intent,
+            None,
+        )
+        .await
+    }
+
+    /// A tip above `i32::MAX` is an unusable server answer: the restore takes the offline
+    /// recover_until fallback, exactly as for an unreachable server, so a host that bounds
+    /// server heights at `i32::MAX` still provisions a recovery.
+    #[tokio::test]
+    async fn restore_with_tip_above_i32_max_falls_back_offline() {
+        for tip in UNUSABLE_HEIGHTS {
+            let anchor = anchor_from(
+                FakeLightwalletd {
+                    tip,
+                    tree_state_height: None,
+                },
+                AnchorIntent::Restore {
+                    birthday: 2_000_000,
+                    fallback_checkpoint: 2_500_000,
+                },
+            )
+            .await;
+            assert_eq!(
+                anchor.height, 2_500_000,
+                "tip {tip}: max(checkpoint, birthday+1), not the tip"
+            );
+            assert!(anchor.treestate.is_none());
+        }
+    }
+
+    /// Control: a usable tip, up to and including `i32::MAX`, is the restore's
+    /// recover_until.
+    #[tokio::test]
+    async fn restore_takes_a_usable_tip() {
+        for tip in [3_100_000, i32::MAX as u64] {
+            let anchor = anchor_from(
+                FakeLightwalletd {
+                    tip,
+                    tree_state_height: None,
+                },
+                AnchorIntent::Restore {
+                    birthday: 2_000_000,
+                    fallback_checkpoint: 2_500_000,
+                },
+            )
+            .await;
+            assert_eq!(anchor.height, tip);
+            assert!(anchor.treestate.is_none());
+        }
+    }
+
+    /// A new wallet facing a tip above `i32::MAX` gets no anchor (the host keeps its
+    /// bundled checkpoint), as when the server is unreachable.
+    #[tokio::test]
+    async fn new_wallet_with_tip_above_i32_max_yields_no_anchor() {
+        for tip in UNUSABLE_HEIGHTS {
+            let anchor = anchor_from(
+                FakeLightwalletd {
+                    tip,
+                    tree_state_height: None,
+                },
+                AnchorIntent::New,
+            )
+            .await;
+            assert_eq!(anchor.height, 0, "tip {tip}");
+            assert!(anchor.treestate.is_none(), "tip {tip}");
+        }
+    }
+
+    /// A tree state above `i32::MAX` is as unusable as such a tip: no anchor.
+    #[tokio::test]
+    async fn new_wallet_with_tree_state_above_i32_max_yields_no_anchor() {
+        for height in UNUSABLE_HEIGHTS {
+            let anchor = anchor_from(
+                FakeLightwalletd {
+                    tip: 3_100_000,
+                    tree_state_height: Some(height),
+                },
+                AnchorIntent::New,
+            )
+            .await;
+            assert_eq!(anchor.height, 0, "tree state {height}");
+            assert!(anchor.treestate.is_none(), "tree state {height}");
+        }
+    }
+
+    /// Control: below a usable tip, up to and including `i32::MAX`, a new wallet anchors
+    /// at the reorg-safe tree state.
+    #[tokio::test]
+    async fn new_wallet_takes_a_usable_tree_state() {
+        for tip in [3_100_000, i32::MAX as u64] {
+            let anchor = anchor_from(
+                FakeLightwalletd {
+                    tip,
+                    tree_state_height: None,
+                },
+                AnchorIntent::New,
+            )
+            .await;
+            let expected = tip - ANCHOR_MAX_REORG_BLOCKS;
+            assert_eq!(anchor.height, expected);
+            assert_eq!(anchor.treestate.map(|ts| ts.height), Some(expected));
+        }
+    }
+
+    /// A new wallet must reject a tree state returned at any height other than the
+    /// requested reorg-safe height, even when the server reports a usable height.
+    #[tokio::test]
+    async fn new_wallet_rejects_a_mismatched_tree_state() {
+        for height in [3_099_899, 3_099_901, 3_100_000] {
+            let anchor = anchor_from(
+                FakeLightwalletd {
+                    tip: 3_100_000,
+                    tree_state_height: Some(height),
+                },
+                AnchorIntent::New,
+            )
+            .await;
+            assert_eq!(anchor.height, 0, "tree state {height}");
+            assert!(anchor.treestate.is_none(), "tree state {height}");
+        }
+    }
+
+    /// The Sapling activation floor is itself the requested anchor; only an exact-height
+    /// tree state is usable there too.
+    #[tokio::test]
+    async fn new_wallet_accepts_the_requested_sapling_floor() {
+        let network = crate::network::SlipstreamNetwork::MAIN;
+        let sapling_activation = u64::from(u32::from(
+            network
+                .activation_height(NetworkUpgrade::Sapling)
+                .expect("Sapling activates on mainnet"),
+        ));
+        let tip = sapling_activation + 50;
+
+        for height in [
+            sapling_activation - 1,
+            sapling_activation,
+            sapling_activation + 1,
+        ] {
+            let anchor = anchor_from(
+                FakeLightwalletd {
+                    tip,
+                    tree_state_height: Some(height),
+                },
+                AnchorIntent::New,
+            )
+            .await;
+            if height == sapling_activation {
+                assert_eq!(anchor.height, sapling_activation);
+                assert_eq!(
+                    anchor.treestate.map(|treestate| treestate.height),
+                    Some(sapling_activation)
+                );
+            } else {
+                assert_eq!(anchor.height, 0, "tree state {height}");
+                assert!(anchor.treestate.is_none(), "tree state {height}");
+            }
+        }
+    }
 
     /// Offline restore: the recover_until fallback is max(checkpoint, birthday+1) — a
     /// restore NEVER provisions recover_until = NULL (the syncLogsMac9 class).
@@ -199,6 +527,7 @@ mod tests {
             tls: false,
         };
         let anchor = restore_anchor(
+            &OhttpNetworks::default(),
             &endpoint,
             crate::network::SlipstreamNetwork::MAIN,
             AnchorIntent::Restore {
@@ -218,6 +547,7 @@ mod tests {
         );
 
         let anchor = restore_anchor(
+            &OhttpNetworks::default(),
             &endpoint,
             crate::network::SlipstreamNetwork::MAIN,
             AnchorIntent::Restore {
@@ -243,6 +573,7 @@ mod tests {
             tls: false,
         };
         let anchor = restore_anchor(
+            &OhttpNetworks::default(),
             &endpoint,
             crate::network::SlipstreamNetwork::MAIN,
             AnchorIntent::New,

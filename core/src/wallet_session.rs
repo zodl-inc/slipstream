@@ -22,17 +22,21 @@
 use std::path::{Path, PathBuf};
 
 use rusqlite::Connection;
+use shardtree::{error::ShardTreeError, store::ShardStore};
 use tracing::info;
 use zcash_client_backend::data_api::{
     AccountBirthday, AccountPurpose, WalletCommitmentTrees, WalletRead, WalletWrite,
-    scanning::ScanRange,
+    scanning::{ScanPriority, ScanRange},
 };
 use zcash_client_backend::proto::service::TreeState;
-use zcash_client_sqlite::WalletDb;
+use zcash_client_sqlite::{WalletDb, error::SqliteClientError};
 use zcash_keys::keys::UnifiedFullViewingKey;
-use zcash_protocol::consensus::BlockHeight;
+use zcash_protocol::{ShieldedPool, consensus::BlockHeight};
 
-use crate::{error::SlipstreamError, grpc::SubtreeRoots};
+use crate::{
+    error::SlipstreamError,
+    grpc::{SubtreeRootStart, SubtreeRoots},
+};
 
 use crate::network::SlipstreamNetwork;
 
@@ -46,6 +50,48 @@ pub(crate) type Db = WalletDb<
     rand::rand_core::UnwrapErr<rand::rngs::SysRng>,
 >;
 
+/// Pages the WAL may hold before a committing engine connection checkpoints it (SQLite's
+/// default is 1000, ~4 MiB).
+///
+/// Measured 2026-10-26 (EC2 Graviton, the 231k-block normal-era ChainTip range in 2000-block
+/// units, as over OHTTP): every unit inserts thousands of random-key rows (nullifier map, tx
+/// locators), which dirties most of those indexes' leaf pages, so each commit wrote ~60 MB and
+/// then checkpointed the same pages back into the database file. With the checkpoint every
+/// ~40 MiB instead, a page dirtied by several consecutive commits is copied back once: the pass
+/// took 127 s instead of 148 s (116 s together with [`SCAN_WRITER_CACHE_BYTES`]). The threshold
+/// changes when pages are copied, never what a commit makes durable: `synchronous` and the
+/// atomicity of each transaction are untouched.
+const WAL_AUTOCHECKPOINT_PAGES: i64 = 10_000;
+
+/// Size the WAL file is truncated back to after a checkpoint resets it, so that one large
+/// commit does not leave a file of that size behind.
+const WAL_JOURNAL_SIZE_LIMIT_BYTES: i64 = 64 * 1024 * 1024;
+
+/// Page cache of the connections that write scan results: the persist lane's (block rows,
+/// nullifier map, commitment tree) and the graft buffer's. SQLite's default is 2 MiB; with 64
+/// MiB the row stage of the range above went from 32 s to 16 s. Memory is taken as pages are
+/// read, up to this bound. Two connections use it, so phones get half (32 MiB each, 64 MiB at
+/// most in total) to keep a restore clear of the low-memory killer.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+pub(crate) const SCAN_WRITER_CACHE_BYTES: i64 = 64 * 1024 * 1024;
+/// Mobile value of the page cache bound above (see the desktop/server definition).
+#[cfg(any(target_os = "android", target_os = "ios"))]
+pub(crate) const SCAN_WRITER_CACHE_BYTES: i64 = 32 * 1024 * 1024;
+
+/// Applies the engine's checkpoint and WAL size settings to a connection to the wallet file,
+/// and, when `cache_bytes` is set, its page cache size. Both are per connection (never stored
+/// in the file), so every engine connection that writes calls this right after opening: a
+/// connection left at the default would checkpoint for all of them whenever it commits.
+pub(crate) fn tune_connection(conn: &Connection, cache_bytes: Option<i64>) -> rusqlite::Result<()> {
+    conn.pragma_update(None, "wal_autocheckpoint", WAL_AUTOCHECKPOINT_PAGES)?;
+    conn.pragma_update(None, "journal_size_limit", WAL_JOURNAL_SIZE_LIMIT_BYTES)?;
+    if let Some(bytes) = cache_bytes {
+        // A negative cache_size is a size in KiB rather than a page count.
+        conn.pragma_update(None, "cache_size", -(bytes / 1024))?;
+    }
+    Ok(())
+}
+
 pub struct WalletSession {
     pub network: SlipstreamNetwork,
     db: Db,
@@ -56,6 +102,35 @@ pub struct WalletSession {
 
 fn wallet_err(context: &str, e: impl std::fmt::Display) -> SlipstreamError {
     SlipstreamError::Wallet(format!("{context}: {e}"))
+}
+
+/// The first subtree index to request for a pool whose store holds shards at `stored`
+/// (ascending, as `ShardStore::get_shard_roots` lists them).
+///
+/// Mirrors upstream's `next_subtree_index` (zcash_client_sqlite): the last stored shard is
+/// usually the incomplete one at the tip, so the request restarts at the second-to-last and
+/// overlaps the last complete shard — the only one whose root can still change. Unlike
+/// upstream, the stored indices must also be the complete range `0..=last`. A pool seeded
+/// only near the tip, or with a gap, starts at 0 instead, and the full download makes its
+/// indices a complete range again: an older-birthday scan crossing Ironwood activation relies
+/// on that (0.3.0, Fixed).
+pub(crate) fn next_subtree_root_index(stored: &[u64]) -> u64 {
+    let complete_from_zero = stored.iter().copied().eq(0..stored.len() as u64);
+    if complete_from_zero {
+        stored.len().saturating_sub(2) as u64
+    } else {
+        0
+    }
+}
+
+/// The indices of the shards `store` holds, ascending.
+fn shard_indices<S: ShardStore>(store: &S) -> Result<Vec<u64>, ShardTreeError<S::Error>> {
+    Ok(store
+        .get_shard_roots()
+        .map_err(ShardTreeError::Storage)?
+        .iter()
+        .map(|addr| addr.index())
+        .collect())
 }
 
 impl WalletSession {
@@ -100,6 +175,7 @@ impl WalletSession {
         wallet_conn
             .busy_timeout(std::time::Duration::from_secs(15))
             .map_err(|e| wallet_err("set busy_timeout (wallet)", e))?;
+        tune_connection(&wallet_conn, None).map_err(|e| wallet_err("tune wallet connection", e))?;
         rusqlite::vtab::array::load_module(&wallet_conn)
             .map_err(|e| wallet_err("load array vtab", e))?;
         let mut db = WalletDb::from_connection(
@@ -218,16 +294,113 @@ impl WalletSession {
             };
             SlipstreamError::Wallet(format!("invalid birthday treestate: {detail}"))
         })?;
+        self.import_account_with_birthday(ufvk, &birthday)
+    }
+
+    /// Imports `ufvk` as a view-only account with `birthday`
+    /// ([`import_account`](Self::import_account) once the treestate is decoded).
+    ///
+    /// A new account rewinds the wallet to the chain state below its birthday and queues
+    /// every later block again (upstream `add_account` → `rewind_to_chain_state`), so the
+    /// graft-buffer rows of those blocks, every row at or above the birthday's tree sizes,
+    /// are dropped: the rescan scans them again, and a range must only resume rows of
+    /// blocks that stay scanned. An import that upgrades an existing account's viewing key
+    /// adds no account and rewinds nothing, so it leaves the buffer alone.
+    pub(crate) fn import_account_with_birthday(
+        &mut self,
+        ufvk: &UnifiedFullViewingKey,
+        birthday: &AccountBirthday,
+    ) -> Result<(), SlipstreamError> {
+        let accounts = self
+            .db
+            .get_account_ids()
+            .map_err(|e| wallet_err("get_account_ids", e))?
+            .len();
         self.db
-            .import_account_ufvk(
-                "slipstream",
-                ufvk,
-                &birthday,
-                AccountPurpose::ViewOnly,
-                None,
-            )
+            .import_account_ufvk("slipstream", ufvk, birthday, AccountPurpose::ViewOnly, None)
             .map_err(|e| wallet_err("import_account_ufvk", e))?;
         info!("account imported (view-only)");
+        let added = self
+            .db
+            .get_account_ids()
+            .map_err(|e| wallet_err("get_account_ids", e))?
+            .len()
+            > accounts;
+        if added {
+            self.drop_graft_rows_from(
+                Some(birthday.sapling_frontier().tree_size()),
+                Some(birthday.orchard_frontier().tree_size()),
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Truncates the wallet to at most `height` (upstream
+    /// [`WalletWrite::truncate_to_height`]; the scheduler's reorg recovery), and drops the
+    /// graft-buffer rows of the blocks the truncation removed: every row at or above the
+    /// tree sizes at the end of the highest block the wallet still holds. Those blocks are
+    /// queued again and may come back from another chain, so a range must not resume rows
+    /// scanned from the one the wallet left. Both run in upstream's truncation transaction
+    /// ([`WalletDb::transactionally_with_extension`]): a crash or an error undoes both, so
+    /// the wallet is never left truncated with those rows buffered. A pool whose tree size
+    /// the highest remaining block does not record keeps its rows, with a warning: no other
+    /// size bounds them (a lower block's would also drop rows of blocks the wallet keeps).
+    /// Returns the height the wallet was truncated to.
+    pub fn truncate_to_height(
+        &mut self,
+        height: BlockHeight,
+    ) -> Result<BlockHeight, SlipstreamError> {
+        self.db
+            .transactionally_with_extension(|wdb, ext| {
+                let truncated_to = wdb.truncate_to_height(height)?;
+                let (sapling, orchard) = match wdb.block_max_scanned()? {
+                    Some(highest) => (
+                        highest.sapling_tree_size().map(u64::from),
+                        highest.orchard_tree_size().map(u64::from),
+                    ),
+                    // No block left: every buffered row is a removed block's.
+                    None => (Some(0), Some(0)),
+                };
+                for (pool, from) in [
+                    (ShieldedPool::Sapling, sapling),
+                    (ShieldedPool::Orchard, orchard),
+                ] {
+                    match from {
+                        Some(from) => crate::graft::delete_from_position_in(ext, pool, from)?,
+                        None => tracing::warn!(
+                            ?pool,
+                            %truncated_to,
+                            "truncation: the highest remaining block records no tree size for this pool; its graft-buffer rows stay"
+                        ),
+                    }
+                }
+                Ok::<_, zcash_client_sqlite::error::SqliteClientError>(truncated_to)
+            })
+            .map_err(|e| wallet_err("truncate_to_height", e))
+    }
+
+    /// Drops every graft-buffer row at or above these tree sizes (Sapling, Orchard;
+    /// `None` leaves that pool's rows), over a side connection: upstream `WalletDb` never
+    /// exposes its own. An account import's rewind uses it, after the import commits.
+    fn drop_graft_rows_from(
+        &self,
+        sapling: Option<u64>,
+        orchard: Option<u64>,
+    ) -> Result<(), SlipstreamError> {
+        let conn =
+            Connection::open(&self.db_path).map_err(|e| wallet_err("graft buffer open", e))?;
+        conn.busy_timeout(std::time::Duration::from_secs(15))
+            .map_err(|e| wallet_err("graft buffer busy_timeout", e))?;
+        tune_connection(&conn, None).map_err(|e| wallet_err("graft buffer tune", e))?;
+        for (pool, from) in [
+            (ShieldedPool::Sapling, sapling),
+            (ShieldedPool::Orchard, orchard),
+        ] {
+            if let Some(from) = from {
+                crate::graft::delete_from_position(&conn, pool, from)
+                    .map_err(|e| wallet_err("graft buffer cleanup", e))?;
+            }
+        }
         Ok(())
     }
 
@@ -257,17 +430,67 @@ impl WalletSession {
         self.import_account(&ufvk, birthday_treestate)
     }
 
-    pub fn put_subtree_roots(&mut self, roots: &SubtreeRoots) -> Result<(), SlipstreamError> {
+    /// Where an incremental pass's subtree-root requests start, per pool (see
+    /// `next_subtree_root_index`). A pass with `Historic` work starts at 0 instead
+    /// (`engine::sync_once`).
+    pub fn next_subtree_root_start(&mut self) -> Result<SubtreeRootStart, SlipstreamError> {
+        let (sapling, orchard, ironwood) = self.stored_shard_indices()?;
+        Ok(SubtreeRootStart {
+            sapling: next_subtree_root_index(&sapling),
+            orchard: next_subtree_root_index(&orchard),
+            ironwood: next_subtree_root_index(&ironwood),
+        })
+    }
+
+    /// The shard indices each pool's note commitment tree stores, ascending:
+    /// `(sapling, orchard, ironwood)`. Read through `WalletCommitmentTrees`, with no SQL
+    /// against upstream tables (Issue #4).
+    #[allow(clippy::type_complexity)]
+    fn stored_shard_indices(&mut self) -> Result<(Vec<u64>, Vec<u64>, Vec<u64>), SlipstreamError> {
+        let sapling = self
+            .db
+            .with_sapling_tree_mut::<_, _, SqliteClientError>(|tree| {
+                shard_indices(tree.store()).map_err(SqliteClientError::CommitmentTree)
+            })
+            .map_err(|e| wallet_err("sapling shard indices", e))?;
+        let orchard = self
+            .db
+            .with_orchard_tree_mut::<_, _, SqliteClientError>(|tree| {
+                shard_indices(tree.store()).map_err(SqliteClientError::CommitmentTree)
+            })
+            .map_err(|e| wallet_err("orchard shard indices", e))?;
+        let ironwood = self
+            .db
+            .with_ironwood_tree_mut::<_, _, SqliteClientError>(|tree| {
+                shard_indices(tree.store()).map_err(SqliteClientError::CommitmentTree)
+            })
+            .map_err(|e| wallet_err("ironwood shard indices", e))?
+            .unwrap_or_default();
+        Ok((sapling, orchard, ironwood))
+    }
+
+    /// Stores `roots`, each pool's first root at its index in `start` — the `start` they were
+    /// requested from (`grpc::get_subtree_roots_from`).
+    pub fn put_subtree_roots_at(
+        &mut self,
+        start: SubtreeRootStart,
+        roots: &SubtreeRoots,
+    ) -> Result<(), SlipstreamError> {
         self.db
-            .put_sapling_subtree_roots(0, &roots.sapling)
+            .put_sapling_subtree_roots(start.sapling, &roots.sapling)
             .map_err(|e| wallet_err("put_sapling_subtree_roots", e))?;
         self.db
-            .put_orchard_subtree_roots(0, &roots.orchard)
+            .put_orchard_subtree_roots(start.orchard, &roots.orchard)
             .map_err(|e| wallet_err("put_orchard_subtree_roots", e))?;
         self.db
-            .put_ironwood_subtree_roots(0, &roots.ironwood)
+            .put_ironwood_subtree_roots(start.ironwood, &roots.ironwood)
             .map_err(|e| wallet_err("put_ironwood_subtree_roots", e))?;
         Ok(())
+    }
+
+    /// Stores `roots` downloaded from index 0 (`grpc::get_subtree_roots`).
+    pub fn put_subtree_roots(&mut self, roots: &SubtreeRoots) -> Result<(), SlipstreamError> {
+        self.put_subtree_roots_at(SubtreeRootStart::default(), roots)
     }
 
     pub fn update_chain_tip(&mut self, height: u64) -> Result<(), SlipstreamError> {
@@ -282,6 +505,18 @@ impl WalletSession {
         self.db
             .suggest_scan_ranges()
             .map_err(|e| wallet_err("suggest_scan_ranges", e))
+    }
+
+    /// Whether the scan queue holds a `Historic` range: a restore under way, or the rescan an
+    /// account import below the tip queues. Only such a range grafts note-free shards against
+    /// the stored subtree roots, and a graft install or a fully pruned note-free shard leaves
+    /// its row without a stored root, which a download restores only for the shards it reaches.
+    /// So a pass with `Historic` work fetches every root again (`engine::sync_once`).
+    pub fn has_historic_scan_ranges(&self) -> Result<bool, SlipstreamError> {
+        Ok(self
+            .suggest_scan_ranges()?
+            .iter()
+            .any(|range| range.priority() == ScanPriority::Historic))
     }
 
     /// [API v2.1 E-3] The wallet's PERSISTED view of the chain tip (`WalletRead::chain_height`,
@@ -380,6 +615,98 @@ impl WalletSession {
         .map_err(|e| wallet_err("seed_block_metadata insert", e))?;
         Ok(())
     }
+
+    /// Builds the output-weighted progress estimator from upstream's own completed-subtree rows
+    /// (`{sapling,orchard,ironwood}_tree_shards.subtree_end_height`), read-only. No table of
+    /// ours is involved, so a wallet upgraded from an older engine is covered the same way.
+    ///
+    /// Progress is presentation state: any error is logged and yields `None`, and the caller
+    /// then reports progress in blocks. This never fails a pass.
+    ///
+    /// Returns `None` when no pool has subtree data (the scheduler then reports progress in
+    /// blocks). On a read error it logs and returns `None` as well.
+    pub fn build_work_estimator(&self) -> Option<crate::work::WorkEstimator> {
+        match self.read_work_estimator() {
+            Ok(est) => est,
+            Err(e) => {
+                tracing::warn!(%e, "work estimator read failed; progress falls back to blocks");
+                None
+            }
+        }
+    }
+
+    fn read_work_estimator(&self) -> Result<Option<crate::work::WorkEstimator>, SlipstreamError> {
+        // Wrap blocking sqlite operations in block_in_place so they don't block the runtime.
+        // Same runtime_flavor guard as the graft sweep in `scheduler::run_to_completion`.
+        if tokio::runtime::Handle::try_current().ok().is_some_and(|h| {
+            matches!(
+                h.runtime_flavor(),
+                tokio::runtime::RuntimeFlavor::MultiThread
+            )
+        }) {
+            tokio::task::block_in_place(|| self.read_work_estimator_blocking())
+        } else {
+            self.read_work_estimator_blocking()
+        }
+    }
+
+    fn read_work_estimator_blocking(
+        &self,
+    ) -> Result<Option<crate::work::WorkEstimator>, SlipstreamError> {
+        let conn = Connection::open_with_flags(
+            &self.db_path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .map_err(|e| wallet_err("work estimator open", e))?;
+        conn.busy_timeout(std::time::Duration::from_secs(5))
+            .map_err(|e| wallet_err("work estimator busy_timeout", e))?;
+        crate::work::estimator_from_shards(&self.network, |label| read_subtree_ends(&conn, label))
+    }
+}
+
+/// `(shard_index, subtree_end_height)` of every completed subtree of `pool` (a `work::POOLS`
+/// label), from upstream's shard table. The table name comes from a fixed match, never from
+/// the caller's string.
+pub(crate) fn read_subtree_ends(
+    conn: &Connection,
+    pool: &str,
+) -> Result<Vec<(u64, u64)>, SlipstreamError> {
+    let sql = match pool {
+        "sapling" => {
+            "SELECT shard_index, subtree_end_height FROM sapling_tree_shards \
+             WHERE subtree_end_height IS NOT NULL ORDER BY shard_index"
+        }
+        "orchard" => {
+            "SELECT shard_index, subtree_end_height FROM orchard_tree_shards \
+             WHERE subtree_end_height IS NOT NULL ORDER BY shard_index"
+        }
+        "ironwood" => {
+            "SELECT shard_index, subtree_end_height FROM ironwood_tree_shards \
+             WHERE subtree_end_height IS NOT NULL ORDER BY shard_index"
+        }
+        other => {
+            return Err(SlipstreamError::Wallet(format!(
+                "work estimator: unknown pool {other}"
+            )));
+        }
+    };
+    let mut stmt = conn
+        .prepare(sql)
+        .map_err(|e| wallet_err("work estimator prepare", e))?;
+    let rows = stmt
+        .query_map([], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)))
+        .map_err(|e| wallet_err("work estimator query", e))?;
+    let mut out = Vec::new();
+    for row in rows {
+        let (idx, end) = row.map_err(|e| wallet_err("work estimator row", e))?;
+        let (Ok(idx), Ok(end)) = (u64::try_from(idx), u64::try_from(end)) else {
+            return Err(SlipstreamError::Wallet(format!(
+                "work estimator: negative shard row ({idx}, {end}) in {pool}"
+            )));
+        };
+        out.push((idx, end));
+    }
+    Ok(out)
 }
 
 /// TEST_UFVK: mainnet UFVK for the canonical darkside seed used in this repo's test suite.
@@ -406,6 +733,9 @@ mod tests {
     // Network literal the fixtures use converts via `From<Network>`.
     use zcash_protocol::consensus::Network;
 
+    use incrementalmerkletree::{Hashable, Level};
+    use zcash_client_backend::data_api::chain::CommitmentTreeRoot;
+
     #[test]
     fn open_sets_wal_and_initializes_schema() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -417,6 +747,27 @@ mod tests {
             .query_row("PRAGMA journal_mode", [], |r| r.get(0))
             .expect("pragma");
         assert_eq!(mode.to_lowercase(), "wal");
+    }
+
+    #[test]
+    fn tune_connection_sets_checkpoint_wal_limit_and_cache() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("data.db");
+        let _session = WalletSession::open(Network::MainNetwork, &path).expect("open");
+        let conn = Connection::open(&path).expect("reopen");
+        let pragma = |name: &str| -> i64 {
+            conn.query_row(&format!("PRAGMA {name}"), [], |r| r.get(0))
+                .expect("pragma")
+        };
+        let default_cache = pragma("cache_size");
+        tune_connection(&conn, None).expect("tune");
+        assert_eq!(pragma("wal_autocheckpoint"), WAL_AUTOCHECKPOINT_PAGES);
+        assert_eq!(pragma("journal_size_limit"), WAL_JOURNAL_SIZE_LIMIT_BYTES);
+        assert_eq!(pragma("cache_size"), default_cache, "no cache size asked");
+        tune_connection(&conn, Some(SCAN_WRITER_CACHE_BYTES)).expect("tune");
+        assert_eq!(pragma("cache_size"), -(SCAN_WRITER_CACHE_BYTES / 1024));
+        // Durability stays as it was: the tuning never touches `synchronous`.
+        assert_eq!(pragma("synchronous"), 2, "FULL");
     }
 
     /// [API v2.1 E-4] The tx-set signature moves on INSERTS (count) and on reconcile-LINKAGE
@@ -461,6 +812,44 @@ mod tests {
         assert!(
             min_id >= 3_402_985 - 10_000,
             "flood rows below the margin are gone"
+        );
+    }
+
+    /// The estimator reads upstream's own shard rows, read-only: a fresh wallet has none (block
+    /// progress), and completed-subtree rows make it usable with the expected values.
+    #[test]
+    fn work_estimator_from_upstream_shard_rows() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("data.db");
+        let s = WalletSession::open(Network::MainNetwork, &path).expect("open");
+        assert!(
+            s.build_work_estimator().is_none(),
+            "no shard rows ⇒ block progress"
+        );
+
+        let conn = Connection::open(&path).expect("side conn");
+        conn.execute(
+            "INSERT INTO sapling_tree_shards (shard_index, subtree_end_height) VALUES (?1, ?2), (?3, ?4)",
+            rusqlite::params![0i64, 500_000i64, 1i64, 600_000i64],
+        )
+        .expect("insert shard rows");
+        // A shard still being filled has no end height and must be ignored.
+        conn.execute(
+            "INSERT INTO sapling_tree_shards (shard_index, subtree_end_height) VALUES (?1, NULL)",
+            rusqlite::params![2i64],
+        )
+        .expect("insert open shard");
+
+        assert_eq!(
+            read_subtree_ends(&conn, "sapling").expect("read"),
+            vec![(0, 500_000), (1, 600_000)]
+        );
+        assert!(read_subtree_ends(&conn, "sapling; DROP TABLE x").is_err());
+
+        let est = s.build_work_estimator().expect("usable");
+        assert_eq!(
+            est.range(500_001, 600_000),
+            100_000 * crate::work::BLOCK_WEIGHT + 65_536
         );
     }
 
@@ -580,5 +969,220 @@ mod tests {
             "present after import"
         );
         assert_eq!(s.db.get_account_ids().expect("get_account_ids").len(), 1);
+    }
+
+    // ── Incremental subtree roots ────────────────────────────────────────────
+
+    /// Roots `start..start + count` of every pool. A root's hash depends only on its index,
+    /// so an overlapping re-download stores identical roots.
+    fn roots(start: u64, count: u64) -> SubtreeRoots {
+        let height = |i: u64| BlockHeight::from_u32(1_000 + u32::try_from(i).expect("small"));
+        let level = |i: u64| Level::from(u8::try_from(i).expect("small"));
+        SubtreeRoots {
+            sapling: (start..start + count)
+                .map(|i| {
+                    CommitmentTreeRoot::from_parts(height(i), sapling::Node::empty_root(level(i)))
+                })
+                .collect(),
+            orchard: (start..start + count)
+                .map(|i| {
+                    CommitmentTreeRoot::from_parts(
+                        height(i),
+                        orchard::tree::MerkleHashOrchard::empty_root(level(i)),
+                    )
+                })
+                .collect(),
+            ironwood: (start..start + count)
+                .map(|i| {
+                    CommitmentTreeRoot::from_parts(
+                        height(i),
+                        orchard::tree::MerkleHashOrchard::empty_root(level(i)),
+                    )
+                })
+                .collect(),
+        }
+    }
+
+    /// Only the Ironwood roots of `roots(start, count)`.
+    fn ironwood_only(start: u64, count: u64) -> SubtreeRoots {
+        let mut r = roots(start, count);
+        r.sapling.clear();
+        r.orchard.clear();
+        r
+    }
+
+    #[test]
+    fn next_subtree_root_index_overlaps_the_last_complete_shard() {
+        assert_eq!(
+            next_subtree_root_index(&[]),
+            0,
+            "nothing stored: everything"
+        );
+        assert_eq!(next_subtree_root_index(&[0]), 0);
+        assert_eq!(next_subtree_root_index(&[0, 1]), 0);
+        assert_eq!(
+            next_subtree_root_index(&[0, 1, 2, 3, 4, 5]),
+            4,
+            "second-to-last"
+        );
+        assert_eq!(
+            next_subtree_root_index(&[5]),
+            0,
+            "seeded near the tip: everything"
+        );
+        assert_eq!(next_subtree_root_index(&[5, 6]), 0);
+        assert_eq!(
+            next_subtree_root_index(&[0, 1, 3, 4]),
+            0,
+            "a gap: everything"
+        );
+    }
+
+    /// A fresh wallet stores no shards, so every pool asks from index 0.
+    #[test]
+    fn subtree_roots_start_at_zero_on_a_fresh_wallet() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut s =
+            WalletSession::open(Network::MainNetwork, &dir.path().join("data.db")).expect("open");
+        assert_eq!(
+            s.next_subtree_root_start().expect("start"),
+            SubtreeRootStart::default()
+        );
+    }
+
+    /// With roots stored, a pass asks from the second-to-last stored shard — the last
+    /// complete one overlaps — and every pool's indices stay one complete range.
+    #[test]
+    fn subtree_roots_resume_with_overlap_and_stay_contiguous() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut s =
+            WalletSession::open(Network::MainNetwork, &dir.path().join("data.db")).expect("open");
+        s.put_subtree_roots_at(SubtreeRootStart::default(), &roots(0, 6))
+            .expect("the first pass downloads everything");
+        let start = s.next_subtree_root_start().expect("start");
+        assert_eq!(
+            start,
+            SubtreeRootStart {
+                sapling: 4,
+                orchard: 4,
+                ironwood: 4
+            }
+        );
+        // The next pass: the server answers from 4 — the overlap (4, 5) plus two new roots.
+        s.put_subtree_roots_at(start, &roots(4, 4))
+            .expect("an incremental download is continuous");
+        let all: Vec<u64> = (0..8).collect();
+        assert_eq!(
+            s.stored_shard_indices().expect("indices"),
+            (all.clone(), all.clone(), all)
+        );
+        assert_eq!(
+            s.next_subtree_root_start().expect("start"),
+            SubtreeRootStart {
+                sapling: 6,
+                orchard: 6,
+                ironwood: 6
+            }
+        );
+    }
+
+    /// A pool whose stored shards do not start at 0 — Ironwood seeded only near the tip —
+    /// downloads every root again, and its indices become one complete range, so a later
+    /// older-birthday scan cannot hit `SubtreeDiscontinuity`.
+    #[test]
+    fn a_pool_seeded_only_near_the_tip_downloads_everything_again() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut s =
+            WalletSession::open(Network::MainNetwork, &dir.path().join("data.db")).expect("open");
+        let at = |ironwood: u64| SubtreeRootStart {
+            ironwood,
+            ..SubtreeRootStart::default()
+        };
+        s.put_subtree_roots_at(at(5), &ironwood_only(5, 2))
+            .expect("seeded near the tip");
+        assert_eq!(s.stored_shard_indices().expect("indices").2, vec![5, 6]);
+        // Why it matters: below a near-tip seed, a lower root is refused.
+        let err = s
+            .put_subtree_roots_at(at(2), &ironwood_only(2, 1))
+            .expect_err("a gap below the stored shards");
+        assert!(err.to_string().contains("discontinuous"), "got: {err}");
+
+        let start = s.next_subtree_root_start().expect("start");
+        assert_eq!(
+            start.ironwood, 0,
+            "not a complete range from 0: download everything"
+        );
+        s.put_subtree_roots_at(start, &roots(0, 8))
+            .expect("the full download overlaps the seeded shards");
+        assert_eq!(
+            s.stored_shard_indices().expect("indices").2,
+            (0..8).collect::<Vec<u64>>()
+        );
+        s.put_subtree_roots_at(at(2), &ironwood_only(2, 1))
+            .expect("inside the complete range now");
+        assert_eq!(s.next_subtree_root_start().expect("start").ironwood, 6);
+    }
+
+    // ── Historic scan work ───────────────────────────────────────────────────
+
+    /// Imports `TEST_UFVK` with a mainnet birthday far below the tips these tests use, and
+    /// below any NU7 activation.
+    fn import_old_account(s: &mut WalletSession) {
+        let birthday = TreeState {
+            network: "main".into(),
+            height: 663_149,
+            hash: "0".repeat(64),
+            time: 1,
+            ..Default::default()
+        };
+        s.ensure_account(TEST_UFVK, birthday).expect("import");
+    }
+
+    /// A fresh wallet has no `Historic` scan work. An account whose birthday is far below
+    /// the tip queues some: the rescan from the birthday up to the tip.
+    #[test]
+    fn historic_scan_work_appears_with_an_account_imported_below_the_tip() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut s =
+            WalletSession::open(Network::MainNetwork, &dir.path().join("data.db")).expect("open");
+        assert!(
+            !s.has_historic_scan_ranges().expect("query"),
+            "a fresh wallet has nothing to scan"
+        );
+
+        import_old_account(&mut s);
+        s.update_chain_tip(700_000).expect("tip");
+        assert!(
+            s.has_historic_scan_ranges().expect("query"),
+            "the birthday is far below the tip"
+        );
+    }
+
+    /// Only `Historic` ranges count. With roots stored, the range up to the tip is queued as
+    /// `ChainTip` work instead (its pruning window as `Anchor`, librustzcash#2333), so a pass
+    /// that has only that keeps its incremental start.
+    #[test]
+    fn scan_ranges_of_other_priorities_are_not_historic_work() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut s =
+            WalletSession::open(Network::MainNetwork, &dir.path().join("data.db")).expect("open");
+        s.put_subtree_roots_at(SubtreeRootStart::default(), &roots(0, 6))
+            .expect("roots");
+        import_old_account(&mut s);
+        s.update_chain_tip(700_000).expect("tip");
+
+        let ranges = s.suggest_scan_ranges().expect("ranges");
+        assert!(
+            !ranges.is_empty()
+                && ranges.iter().all(|range| matches!(
+                    range.priority(),
+                    ScanPriority::ChainTip | ScanPriority::Anchor
+                )),
+            "premise: scan work is queued, and none of it is Historic: {ranges:?}"
+        );
+        assert!(
+            !s.has_historic_scan_ranges().expect("query"),
+            "a queue of ChainTip ranges is not Historic work"
+        );
     }
 }
