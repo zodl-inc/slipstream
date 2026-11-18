@@ -604,7 +604,7 @@ pub async fn run_to_completion(
     // [API v2.1 E-4] Pass-start baseline for the boundary tx-set signature check (see the
     // range-boundary block at the bottom of the loop). `None` (read failure) = the first
     // successful boundary read becomes the baseline without bumping.
-    let mut last_tx_sig: Option<(u64, u64, u64)> = session.tx_set_signature().ok();
+    let mut last_tx_sig: Option<(u64, u64, u64, u64)> = session.tx_set_signature().ok();
     loop {
         let ranges = session.suggest_scan_ranges()?;
         // [API v2 §4.4] Recompute the recovery flag on every suggest round: still recovering
