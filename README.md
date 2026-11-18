@@ -68,7 +68,7 @@ ruby scripts/tests/ohttp_workflow_test.rb  # CI workflow contract
 cargo build --workspace  # full workspace incl. the parked gpuhash
 ```
 
-Edition 2024, Rust 1.90+. The OHTTP core, `zodl-ohttp-client`, comes from crates.io;
+Edition 2024, Rust 1.91+. The OHTTP core, `zodl-ohttp-client`, comes from crates.io;
 the build needs no access to private repositories.
 
 OHTTP configuration is a runtime argument, not a build input: nothing is read from

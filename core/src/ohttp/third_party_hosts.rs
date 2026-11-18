@@ -16,8 +16,8 @@
 
 //! One third-party host list per configured network.
 //!
-//! A host that is not carried by the list of its network is refused: it is never reached by
-//! another route (not directly, not through another network's list).
+//! Callers refuse a host that the list of its network does not carry and never send it another
+//! way (not directly, not through another network's list).
 
 use std::future::Future;
 use std::sync::Arc;
@@ -69,8 +69,8 @@ fn round_trip_parts(request: &Request) -> (String, Vec<(String, String)>) {
 
 /// The third-party host lists of the configured networks: one [`ThirdPartyHosts`] for each
 /// network that has an OHTTP configuration, each built from the same bootstrap list and kept
-/// apart from the others. A host that a network's list does not carry is refused and is never
-/// reached another way.
+/// apart from the others. Callers refuse a host that a network's list does not carry and never
+/// send it another way.
 ///
 /// The type holds no host name of its own, so its `Debug` output shows none.
 #[derive(Debug)]
@@ -90,8 +90,7 @@ fn ohttp_network(network: NetworkType) -> Option<Network> {
 }
 
 impl ThirdPartyHostLists {
-    /// Builds a list from `bootstrap` for each network that `networks` configures. A host that
-    /// is not carried by a list is refused and never reached another way.
+    /// Builds a list from `bootstrap` for each network that `networks` configures.
     pub fn new<S: AsRef<str>>(networks: Arc<OhttpNetworks>, bootstrap: &[S]) -> Self {
         let build = |network: Network| {
             networks
@@ -107,14 +106,13 @@ impl ThirdPartyHostLists {
         }
     }
 
-    /// The OHTTP configuration these lists were built for. A host that is not carried is
-    /// refused and never reached another way.
+    /// The OHTTP configuration these lists were built for.
     pub fn networks(&self) -> &Arc<OhttpNetworks> {
         &self.networks
     }
 
-    /// The list of `network`, or `None` when the network has no OHTTP configuration. A host
-    /// that the list does not carry is refused and never reached another way.
+    /// The list of `network`, or `None` when the network has no OHTTP configuration.
+    /// Callers refuse a host that the list does not carry and never send it another way.
     pub fn hosts(&self, network: NetworkType) -> Option<&ThirdPartyHosts> {
         match ohttp_network(network)? {
             Network::Mainnet => self.mainnet.as_ref(),
@@ -123,8 +121,7 @@ impl ThirdPartyHostLists {
     }
 
     /// The gateway host of `network`, or `None` when the network has no OHTTP configuration.
-    /// The gateway is reached through its OHTTP configuration; it is not part of the list, and
-    /// a host that is not carried is refused and never reached another way.
+    /// The gateway is reached through its OHTTP configuration; it is not part of the list.
     pub fn gateway_host(&self, network: NetworkType) -> Option<&str> {
         self.networks
             .get(ohttp_network(network)?)
