@@ -51,6 +51,7 @@
 //! network without a configuration has OHTTP off: its gateway host is a plain server.
 
 mod direct_dial;
+mod third_party_hosts;
 
 use std::{
     collections::HashMap,
@@ -94,6 +95,14 @@ use zodl_ohttp_client::{
 /// has OHTTP on.
 pub use zodl_ohttp_client::{
     ConfigError, ConfigField, OhttpConfig, OhttpConfigParams, OhttpNetworks,
+};
+
+pub use third_party_hosts::ThirdPartyHostLists;
+/// The third-party host lists: [`ThirdPartyHosts`] carries the hosts a network may reach, and a
+/// host it does not carry is refused, never reached another way.
+pub use zodl_ohttp_client::{
+    CarriedServer, CarriedServers, HostListRefresh, MAX_THIRD_PARTY_HOSTS_BYTES, NoHostList,
+    RefreshOutcome, ThirdPartyHosts, is_unknown_authority,
 };
 
 #[cfg(feature = "client-trace")]
