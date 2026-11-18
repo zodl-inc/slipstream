@@ -24,11 +24,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use zodl_ohttp_client::{
-    HostListRefresh, Network, NoHostList, OhttpNetworks, RefreshOutcome, Request, Response,
-    ThirdPartyHosts,
+    HostListRefresh, MAX_THIRD_PARTY_HOSTS_BYTES, Network, NoHostList, OhttpNetworks,
+    RefreshOutcome, Request, Response, ThirdPartyHosts,
 };
 
-use super::NetworkType;
+use super::{Dialer, HttpRoundTripError, NetworkType, http_round_trip_with_dispatch};
 
 /// The longest one refresh exchange may take. Well under the library's five-minute abandonment
 /// bound.
@@ -36,7 +36,6 @@ pub const HOST_LIST_REFRESH_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Why a refresh exchange produced no answer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[cfg_attr(not(test), allow(dead_code))]
 enum ExchangeFailure {
     /// The answer went past the size ceiling.
     TooLarge,
@@ -61,7 +60,6 @@ impl Drop for FailOnDrop<'_> {
 
 /// `https://<authority><path>` and the headers of `request`, as `http_round_trip_with_dispatch`
 /// takes them.
-#[cfg_attr(not(test), allow(dead_code))]
 fn round_trip_parts(request: &Request) -> (String, Vec<(String, String)>) {
     (
         format!("https://{}{}", request.authority, request.path),
@@ -133,10 +131,45 @@ impl ThirdPartyHostLists {
             .map(|config| config.gateway_host())
     }
 
+    /// Runs one refresh of the list of `network` when one is due. Nothing calls this by
+    /// itself: the caller decides when. The request goes through the relay and gateway of
+    /// `network`'s OHTTP configuration, over `dialer`, and is given up after
+    /// [`HOST_LIST_REFRESH_TIMEOUT`]. A failure keeps the list held.
+    pub async fn refresh(&self, network: NetworkType, dialer: Dialer) -> RefreshOutcome {
+        let Some(gateway_host) = self.gateway_host(network).map(str::to_owned) else {
+            return RefreshOutcome::NotDue;
+        };
+        let networks = Arc::clone(&self.networks);
+        self.refresh_with(network, move |request| async move {
+            let (url, headers) = round_trip_parts(&request);
+            let exchange = http_round_trip_with_dispatch(
+                &networks,
+                &gateway_host,
+                network,
+                dialer,
+                &request.method,
+                &url,
+                &headers,
+                &request.body,
+                MAX_THIRD_PARTY_HOSTS_BYTES,
+                || {},
+            );
+            match tokio::time::timeout(HOST_LIST_REFRESH_TIMEOUT, exchange).await {
+                Ok(Ok((status, headers, body))) => Ok(Response {
+                    status,
+                    headers,
+                    body,
+                }),
+                Ok(Err(HttpRoundTripError::ResponseTooLarge(_))) => Err(ExchangeFailure::TooLarge),
+                Ok(Err(HttpRoundTripError::Failed(_))) | Err(_) => Err(ExchangeFailure::Other),
+            }
+        })
+        .await
+    }
+
     /// Refreshes the list of `network` through `exchange`, which sends the inner request and
     /// returns the gateway's answer. Nothing is held across the `await`; if the returned future
     /// is dropped mid-exchange, the refresh fails at once.
-    #[cfg_attr(not(test), allow(dead_code))]
     async fn refresh_with<F, Fut>(&self, network: NetworkType, exchange: F) -> RefreshOutcome
     where
         F: FnOnce(Request) -> Fut,

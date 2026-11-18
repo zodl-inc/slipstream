@@ -4587,6 +4587,31 @@ pub(crate) mod tests {
         headers: &[(&str, &str)],
         trailers: &[(&str, &str)],
     ) -> (Vec<u8>, Vec<u8>) {
+        fixture_response_with_body(
+            request,
+            status,
+            header_status,
+            trailer_status,
+            content_type,
+            body_message.then_some(&[0u8; 5][..]), // one empty gRPC message
+            final_chunk,
+            headers,
+            trailers,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn fixture_response_with_body(
+        request: &[u8],
+        status: u16,
+        header_status: Option<&str>,
+        trailer_status: Option<&str>,
+        content_type: &str,
+        body: Option<&[u8]>,
+        final_chunk: bool,
+        headers: &[(&str, &str)],
+        trailers: &[(&str, &str)],
+    ) -> (Vec<u8>, Vec<u8>) {
         use aes_gcm::{
             Aes128Gcm, Nonce,
             aead::{AeadInPlace, KeyInit},
@@ -4626,9 +4651,9 @@ pub(crate) mod tests {
             fixture_field(&mut head, name, value);
         }
         head.push(0); // end headers
-        if body_message {
-            head.push(5); // one empty gRPC message
-            head.extend_from_slice(&[0; 5]);
+        if let Some(body) = body {
+            fixture_varint(&mut head, body.len());
+            head.extend_from_slice(body);
         }
         let tag = cipher
             .encrypt_in_place_detached(Nonce::from_slice(&nonce), b"", &mut head)
@@ -11439,5 +11464,82 @@ pub(crate) mod tests {
             .expect_err("OHTTP is off for the gateway's network");
             assert!(!err.contains(host), "{err}");
         }
+    }
+
+    /// `ThirdPartyHostLists::refresh` posts one sealed request to the relay of the list's own
+    /// configuration and installs the list the gateway answers.
+    #[tokio::test]
+    async fn third_party_host_list_refresh_goes_through_the_relay() {
+        let gateway = "host-list-gateway.example";
+        let testnet = OhttpConfig::new(OhttpConfigParams {
+            gateway_host: gateway,
+            relay_url: "https://host-list-relay.example/relay",
+            keys_dns_name: "host-list.ohttp-keys.example",
+            signing_pubkey: TESTNET_SIGNING_KEY,
+        })
+        .expect("an example configuration");
+        let networks = Arc::new(OhttpNetworks::new(None, Some(testnet)).expect("one network"));
+        let relay = relay_for(&networks, gateway)
+            .expect("configured relay")
+            .to_owned();
+        // The client `refresh` will find in the cache: same gateway, relay, configuration, profile.
+        let client = get_or_create_client(
+            &networks,
+            gateway,
+            &relay,
+            Dialer::Direct,
+            get_default_client_trace_prefix(),
+            SLIPSTREAM_HTTP,
+        )
+        .await
+        .expect("client");
+        cache_fixture_key(&client).await;
+        let posts = Arc::new(AtomicUsize::new(0));
+        serve_in_process_relay(&client, {
+            let posts = Arc::clone(&posts);
+            move |request| {
+                posts.fetch_add(1, Ordering::SeqCst);
+                async move {
+                    assert_eq!(request.method(), Method::POST);
+                    let sealed = request.into_body().collect().await.unwrap().to_bytes();
+                    let list = br#"{"version":1,"revision":"r1","scope":"all","max_age_secs":300,"hosts":[{"host":"vote.example.org","routes":["GET /*"]}]}"#;
+                    let (mut bytes, end) = fixture_response_with_body(
+                        &sealed,
+                        200,
+                        None,
+                        None,
+                        "application/json",
+                        Some(list),
+                        true,
+                        &[],
+                        &[],
+                    );
+                    bytes.extend_from_slice(&end);
+                    Response::new(Full::new(Bytes::from(bytes)).boxed())
+                }
+            }
+        })
+        .await;
+
+        let lists = ThirdPartyHostLists::new(Arc::clone(&networks), &["bootstrap.example.org"]);
+        assert_eq!(
+            lists.refresh(NetworkType::Test, Dialer::Direct).await,
+            RefreshOutcome::Updated
+        );
+        assert_eq!(posts.load(Ordering::SeqCst), 1);
+        let hosts = lists.hosts(NetworkType::Test).expect("testnet");
+        assert!(hosts.is_carried("vote.example.org"));
+        assert!(!hosts.is_carried("bootstrap.example.org"));
+        // Fresh: nothing more is sent.
+        assert_eq!(
+            lists.refresh(NetworkType::Test, Dialer::Direct).await,
+            RefreshOutcome::NotDue
+        );
+        assert_eq!(posts.load(Ordering::SeqCst), 1);
+        // OHTTP is off for mainnet in this configuration.
+        assert_eq!(
+            lists.refresh(NetworkType::Main, Dialer::Direct).await,
+            RefreshOutcome::NotDue
+        );
     }
 }
