@@ -559,6 +559,17 @@ pub async fn run_to_completion(
     tor: Option<&TorConn>,
 ) -> Result<SyncReport, SlipstreamError> {
     let mut report = SyncReport::default();
+    // [API v2.1 E-4] Attempt-start tx-set signature check, against the last signature this
+    // handle published (kept on `Progress`, not per attempt). The scan commits as it goes, so
+    // an earlier attempt may have ended after committing the block that mines a stored tx but
+    // before reaching a range boundary (a scan or fetch error, a failover, a failed pass, a
+    // host or wallet-change stop); this check publishes that change even when this attempt
+    // finds the queue empty and never reaches a boundary. Read failure = skip.
+    if let Some(ref p) = progress
+        && let Ok(sig) = session.tx_set_signature()
+    {
+        p.note_tx_set_signature(sig);
+    }
     // v0.4 Plan A: before any range plans, build (or queue a rescan of) the graft-buffer
     // runs no range will resume: a range stopped between its last commit and its range-end
     // build leaves them, and Historic ranges run newest first, so none comes back for them.
@@ -601,10 +612,6 @@ pub async fn run_to_completion(
     // backfill window). A read failure degrades to "not recovering" rather than failing the
     // pass — the flag is presentation state, never correctness state.
     let recover_until: Option<u64> = session.max_recover_until().unwrap_or_default();
-    // [API v2.1 E-4] Pass-start baseline for the boundary tx-set signature check (see the
-    // range-boundary block at the bottom of the loop). `None` (read failure) = the first
-    // successful boundary read becomes the baseline without bumping.
-    let mut last_tx_sig: Option<(u64, u64, u64, u64)> = session.tx_set_signature().ok();
     loop {
         let ranges = session.suggest_scan_ranges()?;
         // [API v2 §4.4] Recompute the recovery flag on every suggest round: still recovering
@@ -1063,13 +1070,8 @@ pub async fn run_to_completion(
             // mined_height moves). Direct writes (enhance/mempool) bump the version at their
             // own sites; this closes the scan-driven linkage and mining classes. Read
             // failure = skip (presentation state).
-            if let Ok(sig) = session.tx_set_signature()
-                && last_tx_sig != Some(sig)
-            {
-                if last_tx_sig.is_some() {
-                    p.bump_tx_set_version();
-                }
-                last_tx_sig = Some(sig);
+            if let Ok(sig) = session.tx_set_signature() {
+                p.note_tx_set_signature(sig);
             }
         }
     }
@@ -1102,6 +1104,95 @@ mod tests {
         assert_eq!(r.enhance.txs_stored, 0);
         assert_eq!(r.enhance.statuses_set, 0);
         assert_eq!(r.enhance.skipped, 0);
+    }
+
+    /// MOB-2374 review case: an attempt commits the block that mines the wallet's stored send
+    /// and then ends before its range boundary (scan error, failover, failed pass, host stop).
+    /// The next attempt finds nothing left to scan, so it never reaches a boundary; it must
+    /// still bump `tx_set_version`, because the handle remembers the signature it last
+    /// published instead of re-baselining from the already-mined database.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn mining_committed_by_an_interrupted_attempt_bumps_tx_set_version_on_the_next() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("data.db");
+        let mut session =
+            WalletSession::open(zcash_protocol::consensus::Network::MainNetwork, &path)
+                .expect("open wallet");
+        let config = EngineConfig::new(
+            crate::Network::MainNetwork,
+            path.clone(),
+            crate::config::Endpoint {
+                host: "localhost".into(),
+                port: 9067,
+                tls: false,
+            },
+            crate::ohttp::OhttpNetworks::default(),
+        );
+        let progress = Arc::new(Progress::default());
+        let mut skipped_keys = HashSet::new();
+
+        let conn = rusqlite::Connection::open(&path).expect("side conn");
+        conn.pragma_update(None, "foreign_keys", false)
+            .expect("fk off");
+        conn.execute(
+            "INSERT INTO transactions (id_tx, txid, min_observed_height, expiry_height)
+             VALUES (1, ?1, 400, 440)",
+            rusqlite::params![vec![0x01u8; 32]],
+        )
+        .expect("insert pending send");
+
+        run_to_completion(
+            &config,
+            &mut session,
+            Some(Arc::clone(&progress)),
+            &mut skipped_keys,
+            None,
+        )
+        .await
+        .expect("first attempt");
+        assert_eq!(
+            progress.tx_set_version(),
+            0,
+            "the first signature is the baseline"
+        );
+
+        // What the interrupted attempt committed: the mining block set mined_height on the
+        // stored row, and the attempt ended before any range boundary read the signature.
+        conn.execute(
+            "UPDATE transactions SET mined_height = 410, tx_index = 0 WHERE id_tx = 1",
+            [],
+        )
+        .expect("mine send");
+
+        run_to_completion(
+            &config,
+            &mut session,
+            Some(Arc::clone(&progress)),
+            &mut skipped_keys,
+            None,
+        )
+        .await
+        .expect("next attempt");
+        assert_eq!(
+            progress.tx_set_version(),
+            1,
+            "the next attempt publishes the mining the interrupted one committed"
+        );
+
+        run_to_completion(
+            &config,
+            &mut session,
+            Some(Arc::clone(&progress)),
+            &mut skipped_keys,
+            None,
+        )
+        .await
+        .expect("idle attempt");
+        assert_eq!(
+            progress.tx_set_version(),
+            1,
+            "an unchanged set does not bump again"
+        );
     }
 
     /// [API v2 §4.4 / Phase E] Cold-launch catch-up: a 99.9%-synced wallet must seed a
