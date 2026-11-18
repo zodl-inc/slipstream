@@ -85,6 +85,11 @@ address, and resolves no names. Relay URLs are compared by canonical host, port 
 (the path ignoring ASCII case), so one relay written two ways counts as shared. Gateway
 matching ignores DNS letter case.
 
+Which hosts a gateway forwards to besides lightwalletd is asked of
+`ohttp::ThirdPartyHostLists`. It is built from the configuration and a starting list
+compiled into the caller. `refresh` fetches the gateway's own list through OHTTP. Nothing
+is fetched unless the caller asks.
+
 Tests build their configuration from public example hosts and public test signing
 keys (`*.example`, RFC 8032 test keys), so plain `cargo test --workspace` needs no setup. Live network
 tests read `OHTTP_E2E_{GATEWAY_HOST,RELAY_URL,KEYS_DNS_NAME,SIGNING_PUBKEY}_{MAINNET,TESTNET}`

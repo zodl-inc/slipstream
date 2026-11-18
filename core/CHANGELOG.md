@@ -10,6 +10,18 @@ workspace.
 
 ## [Unreleased]
 
+### Added
+
+- `ohttp::ThirdPartyHostLists`: the third-party hosts each configured gateway carries, as the
+  gateway publishes them. It holds one `zodl-ohttp-client` 2.1.0 `ThirdPartyHosts` per configured
+  network, each starting from the list the caller compiles in. `hosts(network)` is the list to
+  ask (`carried_authority`, `filter_servers`, `report_unknown_authority`, and `begin_refresh` /
+  `finish_refresh` / `fail_refresh` for a caller with a transport of its own).
+  `refresh(network, dialer)` runs one due refresh over this crate's OHTTP client, through that
+  network's relay and gateway, within `ohttp::HOST_LIST_REFRESH_TIMEOUT` (30 s). Nothing
+  refreshes by itself, a failed refresh keeps the list held, and a host that is not carried is
+  never reached another way. The crate's host-list types are re-exported from `ohttp`.
+
 ### Changed
 
 - Migrated to `arti-client 0.44` and `tor-rtcompat 0.44`, and to `zcash_client_backend 0.25.0`
