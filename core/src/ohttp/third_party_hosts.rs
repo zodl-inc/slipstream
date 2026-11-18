@@ -332,6 +332,43 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_held_list_is_revalidated_and_not_modified() {
+        let lists = lists();
+        let first = |_| std::future::ready(answer(200, list_body(&["vote.example.org"])));
+        assert_eq!(
+            lists.refresh_with(NetworkType::Test, first).await,
+            RefreshOutcome::Updated
+        );
+        let testnet = lists.hosts(NetworkType::Test).expect("testnet");
+        assert!(testnet.report_unknown_authority("vote.example.org"));
+        let revalidate = |request: Request| {
+            assert_eq!(
+                request.headers,
+                vec![("if-none-match".to_string(), "\"r1\"".to_string())]
+            );
+            std::future::ready(answer(304, Vec::new()))
+        };
+        assert_eq!(
+            lists.refresh_with(NetworkType::Test, revalidate).await,
+            RefreshOutcome::NotModified
+        );
+        assert!(testnet.is_carried("vote.example.org"));
+    }
+
+    /// The SDK route awaits `refresh` inside a `Send` future, so the lists have to be shareable
+    /// and the future of `refresh` has to stay `Send`.
+    #[test]
+    fn the_lists_are_send_and_sync_and_the_refresh_future_is_send() {
+        fn assert_send_sync<T: Send + Sync>() {}
+        fn assert_send<T: Send>(_: &T) {}
+
+        assert_send_sync::<ThirdPartyHostLists>();
+        let lists = lists();
+        let fut = lists.refresh(NetworkType::Test, Dialer::Direct);
+        assert_send(&fut);
+    }
+
+    #[tokio::test]
     async fn a_fresh_list_is_not_fetched_again() {
         let lists = lists();
         let calls = Arc::new(AtomicUsize::new(0));
