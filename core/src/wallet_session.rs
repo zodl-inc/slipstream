@@ -532,29 +532,38 @@ impl WalletSession {
     }
 
     /// [API v2.1 E-4] Cheap signature of the wallet's transaction set:
-    /// `(COUNT(tx rows), COUNT(unreconciled))`, both read from the slipstream-owned
-    /// `ext_slipstream_v_tx_reconciled` view (one row per wallet tx by construction).
-    /// The scheduler compares it across range boundaries and bumps `tx_set_version` when it
-    /// moved — catching set changes that arrive WITHOUT an enhancement write (the classic
-    /// case: scanning a historic block stores the received note that LINKS an
-    /// already-stored dangling spend, flipping it reconciled). Same short-side-connection
-    /// pattern as `max_recover_until`; the counts are over wallet-sized tables (cheap).
-    pub fn tx_set_signature(&self) -> Result<(u64, u64), SlipstreamError> {
+    /// `(COUNT(tx rows), COUNT(unreconciled), COUNT(mined), SUM(mined_height))`, all read
+    /// from the slipstream-owned `ext_slipstream_v_tx_reconciled` view (one row per wallet tx
+    /// by construction). The scheduler hands it to [`crate::events::Progress::note_tx_set_signature`],
+    /// which bumps `tx_set_version` when it moved — catching set changes that arrive WITHOUT
+    /// an enhancement write. Two classic cases: scanning a historic block stores the received
+    /// note that LINKS an already-stored dangling spend, flipping it reconciled; and scanning
+    /// the block that mines the wallet's own already-stored send, which only sets
+    /// `mined_height` on the existing row (no new row, no reconciliation change), as does a
+    /// reorg/truncate un-mining one in reverse. The height sum also moves when one tx is mined
+    /// while another is un-mined between two reads (the mined count alone stays put), and when
+    /// a reorg re-mines a tx at a different height. Same short-side-connection pattern as
+    /// `max_recover_until`; the aggregates are over wallet-sized tables (cheap).
+    pub fn tx_set_signature(&self) -> Result<(u64, u64, u64, u64), SlipstreamError> {
         let conn = Connection::open(&self.db_path).map_err(|e| wallet_err("tx sig open", e))?;
         conn.busy_timeout(std::time::Duration::from_secs(5))
             .map_err(|e| wallet_err("tx sig busy_timeout", e))?;
-        let (total, unreconciled): (i64, i64) = conn
+        let (total, unreconciled, mined, mined_height_sum): (i64, i64, i64, i64) = conn
             .query_row(
                 "SELECT COUNT(*),
-                        COALESCE(SUM(CASE WHEN reconciled = 0 THEN 1 ELSE 0 END), 0)
+                        COALESCE(SUM(CASE WHEN reconciled = 0 THEN 1 ELSE 0 END), 0),
+                        COUNT(mined_height),
+                        COALESCE(SUM(mined_height), 0)
                  FROM ext_slipstream_v_tx_reconciled",
                 [],
-                |row| Ok((row.get(0)?, row.get(1)?)),
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
             )
             .map_err(|e| wallet_err("tx sig counts", e))?;
         Ok((
             u64::try_from(total).unwrap_or(0),
             u64::try_from(unreconciled).unwrap_or(0),
+            u64::try_from(mined).unwrap_or(0),
+            u64::try_from(mined_height_sum).unwrap_or(0),
         ))
     }
 
@@ -859,7 +868,11 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("data.db");
         let s = WalletSession::open(Network::MainNetwork, &path).expect("open");
-        assert_eq!(s.tx_set_signature().expect("sig"), (0, 0), "fresh wallet");
+        assert_eq!(
+            s.tx_set_signature().expect("sig"),
+            (0, 0, 0, 0),
+            "fresh wallet"
+        );
 
         let conn = Connection::open(&path).expect("side conn");
         // Same as reconcile.rs's fixture: raw fixture rows without full FK graphs.
@@ -874,7 +887,7 @@ mod tests {
         .expect("insert pure receive");
         assert_eq!(
             s.tx_set_signature().expect("sig"),
-            (1, 0),
+            (1, 0, 1, 400),
             "insert moves the count"
         );
 
@@ -899,7 +912,7 @@ mod tests {
         .expect("insert nullifier");
         assert_eq!(
             s.tx_set_signature().expect("sig"),
-            (2, 1),
+            (2, 1, 2, 900),
             "dangling spend flips unreconciled"
         );
 
@@ -914,9 +927,107 @@ mod tests {
         .expect("link note");
         assert_eq!(
             s.tx_set_signature().expect("sig"),
-            (2, 0),
+            (2, 0, 2, 900),
             "linkage moves the signature"
         );
+    }
+
+    #[test]
+    fn tx_set_signature_tracks_mining_and_unmining() {
+        use rusqlite::params;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("data.db");
+        let s = WalletSession::open(Network::MainNetwork, &path).expect("open");
+
+        let conn = Connection::open(&path).expect("side conn");
+        conn.pragma_update(None, "foreign_keys", false)
+            .expect("fk off");
+        // The wallet's own send, stored at broadcast time: no mined height yet.
+        conn.execute(
+            "INSERT INTO transactions (id_tx, txid, min_observed_height, expiry_height)
+             VALUES (1, ?1, 400, 440)",
+            params![vec![0x01u8; 32]],
+        )
+        .expect("insert pending send");
+        let pending = s.tx_set_signature().expect("sig");
+        assert_eq!(
+            pending,
+            (1, 0, 0, 0),
+            "pending send is stored but not mined"
+        );
+        assert_eq!(
+            s.tx_set_signature().expect("sig"),
+            pending,
+            "signature is stable while nothing changed"
+        );
+
+        // Scanning the mining block only sets mined_height on the existing row (put_tx_meta):
+        // no new row and no reconciliation change, yet the signature must move.
+        conn.execute(
+            "UPDATE transactions SET mined_height = 410, tx_index = 0 WHERE id_tx = 1",
+            [],
+        )
+        .expect("mine send");
+        let mined = s.tx_set_signature().expect("sig");
+        assert_ne!(mined, pending, "mining an existing row moves the signature");
+        assert_eq!(mined, (1, 0, 1, 410));
+        assert_eq!(
+            s.tx_set_signature().expect("sig"),
+            mined,
+            "signature is stable once mined"
+        );
+
+        // A reorg/truncate below the mining height un-mines the row again.
+        conn.execute(
+            "UPDATE transactions SET mined_height = NULL, tx_index = NULL WHERE id_tx = 1",
+            [],
+        )
+        .expect("unmine send");
+        let unmined = s.tx_set_signature().expect("sig");
+        assert_ne!(unmined, mined, "un-mining by a reorg moves the signature");
+        assert_eq!(unmined, (1, 0, 0, 0));
+    }
+
+    #[test]
+    fn tx_set_signature_moves_when_one_tx_is_mined_as_another_is_unmined() {
+        use rusqlite::params;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("data.db");
+        let s = WalletSession::open(Network::MainNetwork, &path).expect("open");
+
+        let conn = Connection::open(&path).expect("side conn");
+        conn.pragma_update(None, "foreign_keys", false)
+            .expect("fk off");
+        conn.execute(
+            "INSERT INTO transactions (id_tx, txid, mined_height, tx_index, min_observed_height)
+             VALUES (1, ?1, 400, 0, 400)",
+            params![vec![0x01u8; 32]],
+        )
+        .expect("insert mined tx");
+        conn.execute(
+            "INSERT INTO transactions (id_tx, txid, min_observed_height, expiry_height)
+             VALUES (2, ?1, 405, 445)",
+            params![vec![0x02u8; 32]],
+        )
+        .expect("insert pending send");
+        let before = s.tx_set_signature().expect("sig");
+        assert_eq!(before, (2, 0, 1, 400));
+
+        // Between two reads a truncate un-mines tx 1 and the rescan mines tx 2: one mined row
+        // before and after, so only the height sum tells the two sets apart.
+        conn.execute(
+            "UPDATE transactions SET mined_height = NULL, tx_index = NULL WHERE id_tx = 1",
+            [],
+        )
+        .expect("unmine tx 1");
+        conn.execute(
+            "UPDATE transactions SET mined_height = 410, tx_index = 0 WHERE id_tx = 2",
+            [],
+        )
+        .expect("mine tx 2");
+        let after = s.tx_set_signature().expect("sig");
+        assert_eq!(after, (2, 0, 1, 410));
+        assert_ne!(after, before, "the swap moves the signature");
     }
 
     #[test]

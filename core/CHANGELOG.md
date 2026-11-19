@@ -21,6 +21,8 @@ workspace.
   network's relay and gateway, within `ohttp::HOST_LIST_REFRESH_TIMEOUT` (30 s). Nothing
   refreshes by itself, a failed refresh keeps the list held, and a host that is not carried is
   never reached another way. The crate's host-list types are re-exported from `ohttp`.
+- `events::Progress::note_tx_set_signature` folds a tx-set signature into `tx_set_version`:
+  it bumps the version when the signature differs from the last one noted on the handle.
 
 ### Changed
 
@@ -54,12 +56,23 @@ workspace.
   quote what the relay or resolver sent: a network mismatch reads `signed for another network,
   not <expected network>`, without the envelope's network or key id. Callers that match on
   these messages must be updated.
+- **Breaking:** `wallet_session::WalletSession::tx_set_signature` returns
+  `(u64, u64, u64, u64)` (was `(u64, u64)`): the transaction count and the unreconciled
+  count are followed by the count of mined transactions and the sum of their mined heights.
 
 ### Fixed
 
 - Tor connections no longer fail outright while the Tor consensus omits its
   `bandwidth-weights` line. With Arti 0.43 every guard then had zero weight and no circuit
   could be built; Arti 0.44 picks guards at random in that case.
+- `tx_set_version` now moves when a stored transaction is mined, or un-mined by a reorg or
+  truncate. Before, scanning the block that mines the wallet's own stored send only set the
+  mined height on the existing row, the version stayed put, and a host that re-reads
+  transactions only when the version moves kept the row unmined and showed it as expired
+  once the tip passed its expiry height. The last signature published is kept for the life
+  of the handle and checked at the start of every sync attempt as well as at each range
+  boundary, so a change committed by an attempt that ended early (a scan or fetch error, a
+  failover, a failed pass, a host or wallet-change stop) is published by the next one.
 - A session that cannot reach the server reports `SyncState::Idle` (hosts show
   Disconnected) instead of `Syncing` or `Done` (MOB-2182):
   - Each Tor bootstrap attempt, and each re-bootstrap before a Tor connect, is cut

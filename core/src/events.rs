@@ -195,8 +195,9 @@ pub struct Progress {
     pub tip_refreshes: AtomicU64,
     /// [API v2.1 E-4] Monotonic version of the wallet's STORED transaction set. Bumped exactly
     /// when the set changes: a transaction stored/updated by enhancement or the mempool
-    /// monitor, a reconcile-linkage transition detected at a range boundary (the scheduler's
-    /// `(tx_count, unreconciled_count)` signature moved), or a host submit-poke
+    /// monitor, a reconcile-linkage or mined/un-mined transition detected at a range boundary
+    /// (the scheduler's `(tx_count, unreconciled_count, mined_count, mined_height_sum)`
+    /// signature moved), or a host submit-poke
     /// (`zcashlc_slipstream_notify_tx_change`). The HOST rule is one line: version moved →
     /// re-fetch + publish `foundTransactions` (replaces the SDK's counter-watch + SyncDone
     /// fallback + count-dedup strategy). The host's own reconcile-FILTER edge (`is_recovering`
@@ -204,6 +205,14 @@ pub struct Progress {
     /// is host policy, so its edge is host-observed from the same snapshot.
     /// Monotonic per handle; deliberately NOT reset by [`Self::begin_pass`].
     pub tx_set_version: AtomicU64,
+    /// [API v2.1 E-4] The last scheduler tx-set signature already folded into
+    /// `tx_set_version` (see [`Self::note_tx_set_signature`]); `None` until the first read.
+    /// It lives on the handle, not in one sync attempt, because the scan commits as it goes:
+    /// an attempt that ends after committing the block that mines a stored tx, but before
+    /// its range boundary, must leave the next attempt comparing against what was last
+    /// published, not against a fresh read that already counts the tx as mined.
+    /// Deliberately NOT reset by [`Self::begin_pass`] or [`Self::begin_session`].
+    tx_set_signature: std::sync::Mutex<Option<(u64, u64, u64, u64)>>,
     /// [B4-16 drain] Number of in-flight WALLET-FILE writers owned by the engine — the
     /// write-behind persist lane's deferred commit, a `spawn_blocking` closure that
     /// `task.abort()` CANNOT cancel. Each commit holds a [`WalletWriterGate`] for its
@@ -277,6 +286,7 @@ impl Default for Progress {
             floor_unit: AtomicU64::new(PASS_UNIT_UNSET),
             tip_refreshes: AtomicU64::new(0),
             tx_set_version: AtomicU64::new(0),
+            tx_set_signature: std::sync::Mutex::new(None),
             wallet_writers: AtomicUsize::new(0),
             download_failures: std::sync::Mutex::new(std::collections::BTreeMap::new()),
             download_gave_up_this_attempt: AtomicBool::new(false),
@@ -356,6 +366,28 @@ impl Progress {
     pub fn bump_tx_set_version(&self) {
         self.tx_set_version.fetch_add(1, Ordering::Relaxed);
         self.touch();
+    }
+
+    /// [API v2.1 E-4] Fold a freshly read tx-set signature
+    /// ([`crate::wallet_session::WalletSession::tx_set_signature`]) into `tx_set_version`:
+    /// bumps the version when the signature differs from the last one noted on this handle,
+    /// and records it. The first signature noted becomes the baseline without a bump.
+    /// Returns whether the version was bumped.
+    pub fn note_tx_set_signature(&self, sig: (u64, u64, u64, u64)) -> bool {
+        let bumped = {
+            let mut last = self
+                .tx_set_signature
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            if *last == Some(sig) {
+                return false;
+            }
+            last.replace(sig).is_some()
+        };
+        if bumped {
+            self.bump_tx_set_version();
+        }
+        bumped
     }
 
     /// Read the tx-set version (see [`Self::bump_tx_set_version`]).
@@ -1365,6 +1397,33 @@ mod tests {
         // Our thread adds 10; the spawned thread adds 42: total = 52.
         p.add_fetched(10);
         assert_eq!(p.fetched_blocks.load(Ordering::Relaxed), 52);
+    }
+
+    /// [API v2.1 E-4] The last published tx-set signature belongs to the handle: a new pass
+    /// or session does not re-baseline it, so a change committed by an attempt that ended
+    /// before its range boundary still bumps the version on the next read.
+    #[test]
+    fn tx_set_signature_survives_new_passes_and_sessions() {
+        let p = Progress::default();
+        assert!(
+            !p.note_tx_set_signature((1, 0, 0, 0)),
+            "the first signature is the baseline"
+        );
+        assert!(
+            !p.note_tx_set_signature((1, 0, 0, 0)),
+            "an unchanged signature does not bump"
+        );
+        assert_eq!(p.tx_set_version(), 0);
+
+        p.begin_pass();
+        p.begin_session();
+        assert!(
+            p.note_tx_set_signature((1, 0, 1, 410)),
+            "a tx mined before the new pass still bumps"
+        );
+        assert_eq!(p.tx_set_version(), 1);
+        assert!(!p.note_tx_set_signature((1, 0, 1, 410)));
+        assert_eq!(p.tx_set_version(), 1);
     }
 
     /// begin_pass resets the per-pass RATIO counters but preserves the monotonic
