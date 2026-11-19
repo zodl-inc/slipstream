@@ -73,6 +73,22 @@ workspace.
   of the handle and checked at the start of every sync attempt as well as at each range
   boundary, so a change committed by an attempt that ended early (a scan or fetch error, a
   failover, a failed pass, a host or wallet-change stop) is published by the next one.
+- A session that cannot reach the server reports `SyncState::Idle` (hosts show
+  Disconnected) instead of `Syncing` or `Done` (MOB-2182):
+  - Each Tor bootstrap attempt, and each re-bootstrap before a Tor connect, is cut
+    after 60 seconds with a transient `Transport` error. The session's bootstrap
+    loop reports `Idle` while it retries and `Syncing` once Tor is up; it still never
+    falls back to a direct connection.
+  - The initial pass reports `Idle` from the first transient failure of an attempt
+    that never refreshed the chain tip, and `Syncing` again once an attempt refreshes
+    it. An attempt that reached the server keeps `Syncing` through its retry.
+  - The follow phase reports `Idle` from two outstanding tip-probe or catch-up
+    transport failures until the wallet is back at the server tip; `Error(3)` at five
+    is unchanged. While `Idle`, the mempool session is skipped so recovery shows
+    within one poll.
+  - A started session reports `Syncing` at once, so a restart after a host stop does
+    not show the previous `Idle`. `SessionReporter::state()` reads the state. The
+    `SyncState` values and the FFI are unchanged.
 
 ## [0.6.0] - 2026-11-13
 
