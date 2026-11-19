@@ -11,15 +11,60 @@ workspace.
 ## [Unreleased]
 
 ### Added
+
+- `ohttp::ThirdPartyHostLists`: the third-party hosts each configured gateway carries, as the
+  gateway publishes them. It holds one `zodl-ohttp-client` 2.1.0 `ThirdPartyHosts` per configured
+  network, each starting from the list the caller compiles in. `hosts(network)` is the list to
+  ask (`carried_authority`, `filter_servers`, `report_unknown_authority`, and `begin_refresh` /
+  `finish_refresh` / `fail_refresh` for a caller with a transport of its own).
+  `refresh(network, dialer)` runs one due refresh over this crate's OHTTP client, through that
+  network's relay and gateway, within `ohttp::HOST_LIST_REFRESH_TIMEOUT` (30 s). Nothing
+  refreshes by itself, a failed refresh keeps the list held, and a host that is not carried is
+  never reached another way. The crate's host-list types are re-exported from `ohttp`.
 - `events::Progress::note_tx_set_signature` folds a tx-set signature into `tx_set_version`:
   it bumps the version when the signature differs from the last one noted on the handle.
 
 ### Changed
+
+- Migrated to `arti-client 0.44` and `tor-rtcompat 0.44`, and to `zcash_client_backend 0.25.0`
+  built on the same Arti. The Arti types in the public API (the client inside `TorConn`, and
+  the Tor transport variant in `ohttp`) are now the 0.44 types, so a caller that builds or
+  passes them must depend on `arti-client 0.44` too.
+- MSRV is now 1.91.
+- **Breaking:** `zodl-ohttp-client` is updated to 2.1.0 (see its changelog, sections "2.0.0"
+  to "2.1.0"). The re-exported `ohttp::{OhttpConfig, OhttpConfigParams, OhttpNetworks,
+  ConfigError, ConfigField}` are now the 2.0 types, so `EngineConfig::new` and the other
+  functions that take an `OhttpNetworks` need a configuration built with `zodl-ohttp-client`
+  2.1.0 or later (or through these re-exports). Callers that build the configuration with
+  `zodl-ohttp-client` 1.x must move to 2.1.0 or later with this release.
+- OHTTP configurations are checked more strictly by `OhttpConfig::new` and
+  `OhttpNetworks::new`. Refused: a relay URL on either network's gateway host; a relay URL
+  with non-ASCII text, an encoded `/` or `\`, an empty path segment or a malformed
+  percent-escape; and two networks sharing one relay under different spellings (relay URLs
+  are compared by canonical host, port and path, the path ignoring ASCII case). A gateway
+  host written as a numeric IPv4 alias (`0xc0000201`) is read as the address it names, and a
+  relay on an IPv6 literal embedding an IPv4 address (IPv4-mapped, IPv4-compatible or NAT64
+  `64:ff9b::/96`) as on that address: a relay on a gateway's address in any of these
+  spellings is refused, and so are two networks whose gateway hosts, or whose relays, are
+  spellings of one address. Such a gateway host is still accepted on its own. Requests go to
+  the canonical form of the relay URL (`OhttpConfig::relay_url()`: one trailing `/` removed,
+  host in lower case, no `:443`, dot segments resolved).
+- Every request to an OHTTP relay (the encapsulated post and the key-configuration fetch)
+  and every DNS-over-HTTPS key fetch also sends `Accept-Language: en`, the set of fixed
+  headers all Zodl clients send. Encapsulated request headers are unchanged.
+- Key-configuration errors (from the signed envelope and the DNS-over-HTTPS answer) no longer
+  quote what the relay or resolver sent: a network mismatch reads `signed for another network,
+  not <expected network>`, without the envelope's network or key id. Callers that match on
+  these messages must be updated.
 - **Breaking:** `wallet_session::WalletSession::tx_set_signature` returns
   `(u64, u64, u64, u64)` (was `(u64, u64)`): the transaction count and the unreconciled
   count are followed by the count of mined transactions and the sum of their mined heights.
 
 ### Fixed
+
+- Tor connections no longer fail outright while the Tor consensus omits its
+  `bandwidth-weights` line. With Arti 0.43 every guard then had zero weight and no circuit
+  could be built; Arti 0.44 picks guards at random in that case.
 - `tx_set_version` now moves when a stored transaction is mined, or un-mined by a reorg or
   truncate. Before, scanning the block that mines the wallet's own stored send only set the
   mined height on the existing row, the version stayed put, and a host that re-reads
