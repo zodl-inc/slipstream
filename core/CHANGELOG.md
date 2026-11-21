@@ -83,7 +83,8 @@ workspace.
 
 ### Changed
 
-- `zodl-ohttp-client` is updated to 2.2.0 (see its changelog, section "2.2.0"). A network's
+- `zodl-ohttp-client` is updated to 2.3.0 (see its changelog, sections "2.2.0" and "2.3.0",
+  among them the one probe at a time after a relay's hold ends). A network's
   relay URL may now be a relay list (`https://relay-a.example/relay,https://relay-b.example/relay`),
   and the OHTTP transport uses it:
   - `ohttp::relay_for` and the caches, client identities and health routes stay on the first

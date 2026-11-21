@@ -2532,6 +2532,9 @@ struct OhttpClient {
     /// relay, and for a client built for a relay URL that is not its network's first relay).
     /// Each relay POST goes to one drawn from the whole list ([`Self::choose_relay`]).
     other_relays: Vec<OtherRelay>,
+    /// How many relay draws this client made ([`Self::choose_relay`]), for the tests.
+    #[cfg(test)]
+    draws: std::sync::atomic::AtomicUsize,
     key_config: Mutex<Option<CachedKey>>,
     tls: Arc<rustls::ClientConfig>,
     dialer: Dialer,
@@ -2572,6 +2575,9 @@ struct RelayPick {
     /// The relay index of the latest post, or of the pause that stopped it; `usize::MAX` for
     /// none. A rate limit of the exchange is that relay's ([`Self::last`]).
     last: std::sync::atomic::AtomicUsize,
+    /// Whether a post of the exchange found its pooled connection closed before the send
+    /// ([`HttpsError::PreSend`]) and was given its one resend, on the same relay.
+    presend_retried: std::sync::atomic::AtomicBool,
 }
 
 impl Default for RelayPick {
@@ -2580,6 +2586,7 @@ impl Default for RelayPick {
             next: std::sync::atomic::AtomicUsize::new(usize::MAX),
             moved: std::sync::atomic::AtomicBool::new(false),
             last: std::sync::atomic::AtomicUsize::new(usize::MAX),
+            presend_retried: std::sync::atomic::AtomicBool::new(false),
         }
     }
 }
@@ -2602,6 +2609,21 @@ impl RelayPick {
     fn last(&self) -> Option<usize> {
         let last = self.last.load(std::sync::atomic::Ordering::SeqCst);
         (last != usize::MAX).then_some(last)
+    }
+
+    /// After a post to relay `index` found its pooled connection closed before the send: the
+    /// one resend of the exchange goes to that relay again, not to a fresh draw (`true`), so
+    /// that the relay drawn for the request, perhaps as its probe, is the one reported. `false`
+    /// when that resend was given already.
+    fn resend_on(&self, index: usize) -> bool {
+        if self
+            .presend_retried
+            .swap(true, std::sync::atomic::Ordering::SeqCst)
+        {
+            return false;
+        }
+        self.next.store(index, std::sync::atomic::Ordering::SeqCst);
+        true
     }
 
     /// Marks the request as moved, unless it has moved before (then `false`).
@@ -2674,6 +2696,8 @@ impl OhttpClient {
             ohttp: gateway_configuration(networks, gateway_host),
             relay: parse_https(relay_url)?,
             other_relays,
+            #[cfg(test)]
+            draws: std::sync::atomic::AtomicUsize::new(0),
             key_config: Mutex::new(None),
             tls: Arc::new(tls),
             dialer,
@@ -3106,10 +3130,19 @@ impl OhttpClient {
     /// The relay the next request goes to, as an index of [`Self::relay_at`]: with a relay
     /// list, the gateway configuration's fresh draw (`OhttpConfig::choose_relay`, which passes a
     /// relay held out after a failure or paused on to the next one); with one relay, that relay.
+    ///
+    /// Call it only for a post that will be sent ([`Self::relay_for_post`]): each draw may make
+    /// its request the probe after a hold. One gap remains over Tor: the selector knows the
+    /// pauses under the relay URL alone, while a Tor client keeps its own ([`Self::pause_key`]),
+    /// so it may draw, and admit as a probe, a relay paused for Tor only; the request then goes
+    /// to another relay, and that probe stays out until its window ends (30 s,
+    /// `RELAY_PROBE_WINDOW`), which only moves load.
     fn choose_relay(&self) -> usize {
         if !self.has_relay_list() {
             return 0;
         }
+        #[cfg(test)]
+        self.draws.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let Some(chosen) = gateway_network(&self.ohttp, &self.gateway_host)
             .ok()
             .and_then(|network| self.ohttp.get(network))
@@ -3148,8 +3181,21 @@ impl OhttpClient {
     /// Otherwise [`HttpsError::RelayPaused`], naming the pause that ends first when every relay
     /// is paused. The relay is noted in `pick`, for a rate limit of this post to be told as its
     /// pause.
+    ///
+    /// A request that will not be sent draws nothing: with every relay paused it fails before
+    /// [`Self::choose_relay`], since a draw may make its request the probe of a relay whose hold
+    /// has just ended, and only a request that is sent reports what the probe found.
     fn relay_for_post(&self, pick: &RelayPick) -> Result<usize, HttpsError> {
-        let index = pick.take_next().unwrap_or_else(|| self.choose_relay());
+        let index = match pick.take_next() {
+            Some(index) => index,
+            None => {
+                if let Some((index, wait)) = self.shortest_pause() {
+                    pick.note_last(index);
+                    return Err(HttpsError::RelayPaused(relay_pause_message(wait)));
+                }
+                self.choose_relay()
+            }
+        };
         let Some(wait) = self.relay_paused(index) else {
             pick.note_last(index);
             return Ok(index);
@@ -3169,9 +3215,10 @@ impl OhttpClient {
     /// any of it was handed to the connection). Reported to the relay selector: a failure on a
     /// transport failure ([`HttpsError::Other`], [`HttpsError::Read`]) and on an outer status
     /// [`relay_status_fails_over`]; a sealed answer (a 200) carries its [`RelayReport`] out, for
-    /// the caller to report once it has opened. A size limit, a pause or a pooled connection
-    /// found closed before the send ([`HttpsError::PreSend`], posted once more) is not the
-    /// relay's. A relay that could not be reached (TCP, TLS, its certificate refused), nothing
+    /// the caller to report once it has opened. A size limit or a pause is not the relay's, nor
+    /// a pooled connection found closed before the send ([`HttpsError::PreSend`]) the first
+    /// time: posted once more, to the same relay ([`RelayPick::resend_on`]); found closed again,
+    /// it is reported as a failure. A relay that could not be reached (TCP, TLS, its certificate refused), nothing
     /// sent, hands the request to the next relay that is not paused ([`HttpsError::Moved`],
     /// once per request), which may be one the selector holds out
     /// ([`Self::unpaused_relay_after`]).
@@ -3230,6 +3277,14 @@ impl OhttpClient {
             }
             Err(error @ HttpsError::Read(_)) => {
                 report.failure();
+                Err(error)
+            }
+            // A pooled connection found closed before the send: posted once more to the same
+            // relay. Found so again, the relay could not be reached.
+            Err(error @ HttpsError::PreSend(_)) => {
+                if !pick.resend_on(index) {
+                    report.failure();
+                }
                 Err(error)
             }
             Err(error) => Err(error),
@@ -12356,6 +12411,67 @@ pub(crate) mod tests {
             !published.is_empty() && published.iter().all(|secs| (55..=60).contains(secs)),
             "{published:?}"
         );
+    }
+
+    /// A post that will not be sent draws no relay: with every relay paused the request fails
+    /// before the draw (a draw may make it a relay's probe after a hold).
+    #[tokio::test]
+    async fn a_request_that_cannot_be_sent_draws_no_relay() {
+        let relays = list_relays("no-draw-paused", 2);
+        let networks = testnet_with_relays(&relays);
+        let client = list_client(&networks, SLIPSTREAM_HTTP);
+        cache_fixture_key(&client).await;
+        for relay in &relays {
+            RelayBackoff::global().note(relay, Duration::from_secs(60));
+        }
+        let pick = RelayPick::default();
+        assert!(matches!(
+            client.relay_for_post(&pick),
+            Err(HttpsError::RelayPaused(_))
+        ));
+        assert!(
+            client
+                .round_trip(&test_request(), None, || {})
+                .await
+                .is_err()
+        );
+        assert_eq!(client.draws.load(Ordering::SeqCst), 0, "nothing drawn");
+    }
+
+    /// A pooled connection found closed before the send is posted once more to the relay drawn
+    /// for the request, not to a fresh draw; found closed again, the relay is reported failed.
+    #[tokio::test]
+    async fn a_pre_send_resend_stays_on_the_relay_drawn() {
+        let relays = list_relays("pre-send-same", 2);
+        let networks = testnet_with_relays(&relays);
+        let client = list_client(&networks, SLIPSTREAM_HTTP);
+        let pick = RelayPick::default();
+        let closed = || Err::<RelayAnswer, _>(HttpsError::PreSend("h2 ready: closed".into()));
+        let first =
+            client.relay_post_outcome(1, std::time::Instant::now(), false, &pick, closed(), |a| {
+                a.status
+            });
+        assert!(matches!(first, Err(HttpsError::PreSend(_))));
+        assert_eq!(
+            pick.take_next(),
+            Some(1),
+            "the resend goes to the same relay"
+        );
+        // The resend is a post to that relay; nothing new is drawn for it.
+        let draws = client.draws.load(Ordering::SeqCst);
+        pick.resend_on(0); // already given: no second resend
+        assert_eq!(pick.take_next(), None);
+        assert_eq!(client.draws.load(Ordering::SeqCst), draws);
+        let second =
+            client.relay_post_outcome(1, std::time::Instant::now(), false, &pick, closed(), |a| {
+                a.status
+            });
+        assert!(matches!(second, Err(HttpsError::PreSend(_))));
+        assert_eq!(pick.take_next(), None, "no further resend");
+        // Reported failed: held out of the next draws.
+        for _ in 0..40 {
+            assert_eq!(client.choose_relay(), 0, "relay 1 held out");
+        }
     }
 
     // The example configuration of the tests: RFC 2606 names, and the public keys of RFC 8032
