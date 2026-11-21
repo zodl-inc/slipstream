@@ -103,6 +103,17 @@ workspace.
   fetches the configuration afresh. An outer status, which anything between the client and the
   gateway can write, does not prove that the request did not run, and a `WRITE` must not run
   twice. After a key rotation, the requests already sealed to the old key fail once.
+- OHTTP errors and log lines no longer repeat text written by the relay. The error of a
+  non-success outer status shows the size of the answer's body (`relay/gateway HTTP 503
+  Service Unavailable: <120 bytes>`, nothing after the colon for no body) where it quoted its
+  first 160 characters, and the outer `Content-Type` is no longer logged. A caller that
+  matched on the quoted text must match on the status.
+- The body of a non-success outer answer is read for at most 5 s in all (it was 30 s of silence
+  per frame), so that a body that stalls does not delay what the status triggers: the key drop
+  after a `400`/`422` and the report of a failing relay.
+- With a relay list, the rate limit the transport health reports is the pause of the relay
+  that answered `429` or whose pause stopped the request, and the shortest pause when every
+  relay is paused (it was always the first relay's).
 - Migrated to `arti-client 0.44` and `tor-rtcompat 0.44`, and to `zcash_client_backend 0.25.0`
   built on the same Arti. The Arti types in the public API (the client inside `TorConn`, and
   the Tor transport variant in `ohttp`) are now the 0.44 types, so a caller that builds or

@@ -839,8 +839,8 @@ mod tests {
         assert!(matches!(result, Err(SlipstreamError::RateLimited(_))));
         assert_eq!(
             attempts.load(std::sync::atomic::Ordering::SeqCst),
-            2,
-            "original timeout then already-paused retry behavior"
+            1,
+            "the 429 is returned within the error-body bound, before the attempt's timeout"
         );
         assert_eq!(dispatches.load(std::sync::atomic::Ordering::SeqCst), 1);
         let snapshot = subscription.snapshot();
