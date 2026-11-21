@@ -8331,6 +8331,7 @@ dependencies = [
  "base64",
  "bls12_381",
  "bytes",
+ "ed25519-dalek",
  "ff 0.14.0",
  "futures-util",
  "group 0.14.0",

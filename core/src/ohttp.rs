@@ -522,7 +522,9 @@ const NOT_A_GATEWAY: &str = "no OHTTP network configured for this gateway host";
 /// With a relay list this is the first relay listed, always the same: the identity of the
 /// gateway's clients, caches and health routes, and the relay its signed key configuration is
 /// fetched through first. Each relay POST goes to a relay drawn for it from the list
-/// (`OhttpNetworks::choose_relay_for`).
+/// (`OhttpNetworks::choose_relay_for_where`, which returns the relay with the `RelayProbe` its
+/// report carries back; a request that moves before anything was sent takes the selector's new
+/// choice and its probe).
 ///
 /// Gateway hosts, relay URLs, signing keys and keys DNS names come from the configuration the
 /// application passes in; nothing is compiled in. Host names are compared ignoring ASCII case.
@@ -3040,8 +3042,16 @@ impl OhttpClient {
             }
             health.classify(classify_outer(parts.status));
         }
+        // The pause is recorded above at the head either way. The request's health is settled
+        // by it here, except for a key fetch through a relay of a list: another relay (or DNS)
+        // may still provide the key, and the first outcome published is final, so the request
+        // publishes its own outcome when it ends (a success, or the rate limit once every key
+        // source has refused).
+        let other_key_source =
+            matches!(role, HttpsHealthRole::KeyConfiguration) && self.has_relay_list();
         if let Some(pause_key) = pause_key
             && parts.status == StatusCode::TOO_MANY_REQUESTS
+            && !other_key_source
             && let Some(health) = health
         {
             let stage = health.state.lock().unwrap().0;
@@ -3291,6 +3301,12 @@ impl OhttpClient {
     /// [`Self::choose_relay`], since a draw may make its request the probe of a relay whose hold
     /// has just ended, and only a request that is sent reports what the probe found. A move
     /// draws only when the request may still move.
+    ///
+    /// Two residuals are left unreported: a request that moves off a relay found paused right
+    /// before the post abandons the probe its first choice may have been (nothing is sent to
+    /// that relay, so there is nothing to report), and so does a streamed call that its caller
+    /// drops before the answer ends ([`pump_chunked_body`] reports nothing then). That probe
+    /// stays out until its window ends (`RELAY_PROBE_WINDOW`, 30 s), which only moves load.
     fn relay_for_post(&self, pick: &RelayPick) -> Result<(usize, RelayProbe), HttpsError> {
         let (index, probe) = match pick.take_next() {
             Some(next) => next,
@@ -13017,6 +13033,137 @@ pub(crate) mod tests {
             return;
         }
         panic!("the unreachable relay was never drawn first");
+    }
+
+    /// A key-configuration envelope for testnet holding `document`, valid from a minute ago for
+    /// an hour, signed with the RFC 8032 §7.1 TEST 2 key, the testnet signer of
+    /// [`testnet_with_relays`] (its secret key is published in the RFC).
+    fn testnet_envelope_signed_now(document: &[u8]) -> Vec<u8> {
+        use base64::Engine as _;
+        use ed25519_dalek::Signer as _;
+        let secret: [u8; 32] = std::array::from_fn(|i| {
+            u8::from_str_radix(
+                &"4ccd089b28ff96da9db6c346ec114e0f5b8a319f35aba624da8cf6ed4fb8a6fb"
+                    [2 * i..2 * i + 2],
+                16,
+            )
+            .unwrap()
+        });
+        let signer = ed25519_dalek::SigningKey::from_bytes(&secret);
+        let public = signer.verifying_key().to_bytes();
+        assert_eq!(
+            public
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>(),
+            TESTNET_SIGNING_KEY,
+            "the testnet signer of the example configuration"
+        );
+        let now = unix_now().unwrap();
+        let (not_before, not_after) = (now - 60, now + 3600);
+        let mut message = b"zodl-ohttp-configs-v1".to_vec();
+        message.push(0);
+        message.extend_from_slice(b"testnet");
+        message.push(0);
+        message.extend_from_slice(&not_before.to_be_bytes());
+        message.extend_from_slice(&not_after.to_be_bytes());
+        message.extend_from_slice(document);
+        let key_id: String = {
+            use sha2::Digest as _;
+            sha2::Sha256::digest(public)[..4]
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect()
+        };
+        let base64 = base64::prelude::BASE64_STANDARD;
+        serde_json::to_vec(&serde_json::json!({
+            "v": 1,
+            "network": "testnet",
+            "configs": base64.encode(document),
+            "not_before": not_before,
+            "not_after": not_after,
+            "key_id": key_id,
+            "sig": base64.encode(signer.sign(&message).to_bytes()),
+        }))
+        .unwrap()
+    }
+
+    /// With a relay list, a key fetch the first relay answers 429 does not settle the request's
+    /// health: the second relay serves the key, the post succeeds, and the health published
+    /// for the request is that success, not the rate limit. The first relay is paused all the
+    /// same.
+    #[tokio::test]
+    async fn a_key_fetch_429_with_another_relay_left_does_not_settle_health() {
+        use hpke::{Kem, Serializable};
+        let relays = list_relays("key-429-health", 2);
+        let networks = testnet_with_relays(&relays);
+        let client = list_client(&networks, SLIPSTREAM_HTTP);
+        let subscription = health_subscription(&client);
+        let public: [u8; 32] = hpke::kem::X25519HkdfSha256::sk_to_pk(&fixture_private_key())
+            .to_bytes()
+            .into();
+        let envelope = testnet_envelope_signed_now(&key_document(1, public));
+        let fetches = [Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0))];
+        let posts = [Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0))];
+        for (i, relay) in relays.iter().enumerate() {
+            let (fetches, posts, envelope) =
+                (fetches[i].clone(), posts[i].clone(), envelope.clone());
+            serve_in_process_relay_at(&client, relay, move |request| {
+                let get = request.method() == Method::GET;
+                if get {
+                    fetches.fetch_add(1, Ordering::SeqCst);
+                } else {
+                    posts.fetch_add(1, Ordering::SeqCst);
+                }
+                let envelope = envelope.clone();
+                async move {
+                    match (i, get) {
+                        (0, true) => {
+                            let mut response = bare_answer(StatusCode::TOO_MANY_REQUESTS);
+                            response
+                                .headers_mut()
+                                .insert(header::RETRY_AFTER, HeaderValue::from_static("60"));
+                            response
+                        }
+                        (_, true) => Response::new(Full::new(Bytes::from(envelope)).boxed()),
+                        (_, false) => {
+                            sealed_ok(&request.into_body().collect().await.unwrap().to_bytes())
+                        }
+                    }
+                }
+            })
+            .await;
+        }
+        let response = client
+            .round_trip(&test_request(), None, || {})
+            .await
+            .expect("the key through the second relay, the post through it too");
+        assert_eq!(response.status, 200);
+        assert_eq!(
+            fetches[0].load(Ordering::SeqCst),
+            1,
+            "the first relay asked first"
+        );
+        assert_eq!(fetches[1].load(Ordering::SeqCst), 1, "then the second");
+        assert!(
+            RelayBackoff::global().remaining(&relays[0]).is_some(),
+            "the 429 paused the first relay"
+        );
+        assert_eq!(posts[0].load(Ordering::SeqCst), 0, "paused: no post to it");
+        assert_eq!(posts[1].load(Ordering::SeqCst), 1);
+        let observations = subscription.snapshot().observations;
+        assert!(
+            observations
+                .iter()
+                .any(|o| o.outcome == HealthOutcome::Usable),
+            "{observations:?}"
+        );
+        assert!(
+            !observations
+                .iter()
+                .any(|o| matches!(o.outcome, HealthOutcome::RateLimited { .. })),
+            "the 429 did not settle the request: {observations:?}"
+        );
     }
 
     // The example configuration of the tests: RFC 2606 names, and the public keys of RFC 8032

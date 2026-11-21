@@ -91,8 +91,10 @@ workspace.
     relay listed, always the same. The signed key configuration is fetched through it first,
     then through the other relays in list order (each but the last bounded to 10 s, 20 s over
     Tor), then from DNS.
-  - Each relay POST goes to a relay drawn for it (`OhttpNetworks::choose_relay_for`), and its
-    outcome is reported to the crate's `RelaySelector`: a transport failure, a failing outer
+  - Each relay POST goes to a relay drawn for it (`OhttpNetworks::choose_relay_for_where`, which
+    returns the relay with its `RelayProbe`; a request that moves before anything was sent
+    takes the selector's new choice and its probe), and its outcome is reported to the crate's
+    `RelaySelector`: a transport failure, a failing outer
     status or an answer that does not open holds that relay out of the next draws; a sealed
     answer that opened ends its hold.
   - A request moves to another relay of the list only when nothing of it was sent (the relay
@@ -108,6 +110,10 @@ workspace.
   - An outer `400`, `409`, `413`, `415`, `422` or `426` through a relay of a list is reported as
     answered (it ends that relay's probe, neither a success nor a failure); the request is still
     refused and never sent again.
+  - With a relay list, a `429` answered to a key-configuration fetch pauses that relay but does
+    not settle the request's transport health while another key source remains: the outcome
+    published is the request's own (a success through another relay, or the rate limit once
+    every source has refused).
   - With one relay, nothing changes but the next point.
 - An outer `400`/`422` is no longer answered by fetching the key configuration and sending the
   request again: the kept key configuration is dropped, the request fails, and the next request

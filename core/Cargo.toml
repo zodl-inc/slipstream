@@ -84,6 +84,9 @@ hpke = { version = "0.13", default-features = false, features = ["alloc", "x2551
 aes-gcm = "0.10"
 hkdf = "0.12"
 sha2 = "0.10"
+# Signs fresh key-configuration envelopes for the relay-list key-fetch tests (the RFC 8032 test
+# key the example configuration names); the version the OHTTP crate already pulls in.
+ed25519-dalek = "2"
 tempfile = { workspace = true }
 # T10b spend-proof: the sapling stub prover's trait signatures name these types
 # (never invoked — orchard-only transactions); versions pinned by sapling 0.7.
