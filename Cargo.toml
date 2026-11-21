@@ -98,3 +98,7 @@ zcash_transparent = { git = "https://github.com/zcash/librustzcash.git", rev = "
 zcash_pool_migration = { git = "https://github.com/zcash/librustzcash.git", rev = "00b000d3f79b051f2384e922fd8e79ed8626e90d" }
 pczt = { git = "https://github.com/zcash/librustzcash.git", rev = "00b000d3f79b051f2384e922fd8e79ed8626e90d" }
 zip321 = { git = "https://github.com/zcash/librustzcash.git", rev = "00b000d3f79b051f2384e922fd8e79ed8626e90d" }
+# Temporary: zodl-ohttp-client 2.2.0 (relay lists) is not on crates.io yet. Until it is, it
+# comes from the public zodl-inc/zodl-ohttp repository at the commit that merged it on
+# main; this entry goes once 2.2.0 is published, and core/Cargo.toml keeps `2.2.0`.
+zodl-ohttp-client = { git = "https://github.com/zodl-inc/zodl-ohttp", rev = "32bb16e6af4fbb1e3400380d3abf0e37e7c59cfc" }

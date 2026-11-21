@@ -4129,7 +4129,7 @@ dependencies = [
  "derive-deftly",
  "libc",
  "paste",
- "thiserror 2.0.18",
+ "thiserror 1.0.69",
 ]
 
 [[package]]
@@ -8304,9 +8304,8 @@ checksum = "29666d0abbfad1e3dc4dcf6144730dd3a3ab225bbbdac83319345b1b44ccfc1b"
 
 [[package]]
 name = "zodl-ohttp-client"
-version = "2.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0128bf5984e799592ae61bbad680914ca24b7ca4e9d11acaf16964c637bd2150"
+version = "2.2.0"
+source = "git+https://github.com/zodl-inc/zodl-ohttp?rev=32bb16e6af4fbb1e3400380d3abf0e37e7c59cfc#32bb16e6af4fbb1e3400380d3abf0e37e7c59cfc"
 dependencies = [
  "aes-gcm",
  "base64",

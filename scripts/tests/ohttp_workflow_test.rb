@@ -35,12 +35,22 @@ raise "OHTTP build-time configuration remains in the workflow" if File.read(ci, 
 manifest = File.read(File.join(root, "core/Cargo.toml"), encoding: "UTF-8")
 lock = File.read(File.join(root, "Cargo.lock"), encoding: "UTF-8")
 raise "old dependency URL" if [manifest, lock].any? { |text| text.include?("https://github.com/zodl-inc/ohttp.git") }
-# From crates.io, slipstream stays publishable there (cargo publish refuses git dependencies).
-raise "zodl-ohttp-client still comes from git" if [manifest, lock].any? { |text| text.include?("github.com/zodl-inc/zodl-ohttp") }
+# zodl-ohttp-client 2.2.0 is required. Until 2.2.0 is on crates.io it may come from the public
+# zodl-inc/zodl-ohttp repository at exactly the pinned commit, through the workspace
+# `[patch.crates-io]` only (core/Cargo.toml keeps the crates.io requirement). Once published, the
+# patch goes and the lock resolves the crates.io release, which keeps slipstream publishable there
+# (cargo publish refuses git dependencies).
+OHTTP_PIN = "32bb16e6af4fbb1e3400380d3abf0e37e7c59cfc"
+workspace = File.read(File.join(root, "Cargo.toml"), encoding: "UTF-8")
+raise "zodl-ohttp-client comes from git in core/Cargo.toml" if manifest.include?("github.com/zodl-inc/zodl-ohttp")
 dependency = manifest[/^zodl-ohttp-client = .*$/]
-raise "zodl-ohttp-client is not the crates.io 2.1.0 release" unless dependency&.include?('version = "2.1.0"')
-locked = lock[/^\[\[package\]\]\nname = "zodl-ohttp-client"\n.*?\n\n/m]
-unless locked&.include?('version = "2.1.0"') && locked.include?('source = "registry+https://github.com/rust-lang/crates.io-index"')
-  raise "Cargo.lock does not resolve zodl-ohttp-client 2.1.0 from crates.io"
+raise "zodl-ohttp-client is not the 2.2.0 release" unless dependency&.include?('version = "2.2.0"')
+patch = workspace[/^zodl-ohttp-client = .*$/]
+if patch && !patch.include?(%(git = "https://github.com/zodl-inc/zodl-ohttp", rev = "#{OHTTP_PIN}"))
+  raise "the workspace patch of zodl-ohttp-client is not the pinned zodl-ohttp commit"
 end
-puts "OHTTP workflow contract: #{cargo_jobs.length} Cargo jobs need no private token; zodl-ohttp-client 2.1.0 comes from crates.io"
+locked = lock[/^\[\[package\]\]\nname = "zodl-ohttp-client"\n.*?\n\n/m]
+raise "Cargo.lock does not resolve zodl-ohttp-client 2.2.0" unless locked&.include?('version = "2.2.0"')
+source = patch ? %(source = "git+https://github.com/zodl-inc/zodl-ohttp?rev=#{OHTTP_PIN}#) : 'source = "registry+https://github.com/rust-lang/crates.io-index"'
+raise "Cargo.lock does not resolve zodl-ohttp-client 2.2.0 from #{patch ? "the pinned commit" : "crates.io"}" unless locked.include?(source)
+puts "OHTTP workflow contract: #{cargo_jobs.length} Cargo jobs need no private token; zodl-ohttp-client 2.2.0 comes from #{patch ? "the pinned public commit" : "crates.io"}"

@@ -83,6 +83,26 @@ workspace.
 
 ### Changed
 
+- `zodl-ohttp-client` is updated to 2.2.0 (see its changelog, section "2.2.0"). A network's
+  relay URL may now be a relay list (`https://relay-a.example/relay,https://relay-b.example/relay`),
+  and the OHTTP transport uses it:
+  - `ohttp::relay_for` and the caches, client identities and health routes stay on the first
+    relay listed, always the same. The signed key configuration is fetched through it first,
+    then through the other relays in list order (each but the last bounded to 10 s, 20 s over
+    Tor), then from DNS.
+  - Each relay POST goes to a relay drawn for it (`OhttpNetworks::choose_relay_for`), and its
+    outcome is reported to the crate's `RelaySelector`: a transport failure, a failing outer
+    status or an answer that does not open holds that relay out of the next draws; a sealed
+    answer that opened ends its hold.
+  - A request moves to another relay of the list only when nothing of it was sent (the relay
+    cannot be reached, or its `Retry-After` pause runs), at most once, sealed afresh. It is
+    never sent again after an outer status or after a failure once it may have been sent.
+  - With one relay, nothing changes but the next point.
+- An outer `400`/`422` is no longer answered by fetching the key configuration and sending the
+  request again: the kept key configuration is dropped, the request fails, and the next request
+  fetches the configuration afresh. An outer status, which anything between the client and the
+  gateway can write, does not prove that the request did not run, and a `WRITE` must not run
+  twice. After a key rotation, the requests already sealed to the old key fail once.
 - Migrated to `arti-client 0.44` and `tor-rtcompat 0.44`, and to `zcash_client_backend 0.25.0`
   built on the same Arti. The Arti types in the public API (the client inside `TorConn`, and
   the Tor transport variant in `ohttp`) are now the 0.44 types, so a caller that builds or
