@@ -83,7 +83,7 @@ workspace.
 
 ### Changed
 
-- `zodl-ohttp-client` is updated to 2.3.0 (see its changelog, sections "2.2.0" and "2.3.0",
+- `zodl-ohttp-client` is updated to 2.4.0 (see its changelog, sections "2.2.0" to "2.4.0",
   among them the one probe at a time after a relay's hold ends). A network's
   relay URL may now be a relay list (`https://relay-a.example/relay,https://relay-b.example/relay`),
   and the OHTTP transport uses it:
@@ -98,6 +98,14 @@ workspace.
   - A request moves to another relay of the list only when nothing of it was sent (the relay
     cannot be reached, or its `Retry-After` pause runs), at most once, sealed afresh. It is
     never sent again after an outer status or after a failure once it may have been sent.
+  - The relay of each POST is drawn among the relays this client may send to
+    (`choose_relay_for_where`, the criterion being the client's own pause of each relay, kept
+    apart over Tor and outside it): a relay paused for this client is never drawn and never
+    takes the probe after its hold. When no relay can take the request now, it fails locally,
+    nothing sent.
+  - An outer `400`, `409`, `413`, `415`, `422` or `426` through a relay of a list is reported as
+    answered (it ends that relay's probe, neither a success nor a failure); the request is still
+    refused and never sent again.
   - With one relay, nothing changes but the next point.
 - An outer `400`/`422` is no longer answered by fetching the key configuration and sending the
   request again: the kept key configuration is dropped, the request fails, and the next request

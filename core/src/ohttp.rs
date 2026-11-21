@@ -88,8 +88,8 @@ use zodl_ohttp_client::{
     BhttpRequest, BhttpResponse, ChunkedResponseDecoder, ClientProfile, DOH_RESOLVERS,
     GATEWAY_MAX_ENCAPSULATED_REQUEST_BYTES, GATEWAY_MAX_SEALED_RESPONSE_BYTES, KeyConfig, Network,
     NetworkRule, RelayBackoff, RelaySelector, ResponseEvent, SignedKeys, SizeGuard, check_size,
-    doh_query_url, encapsulate_chunked_request, envelope_from_doh_json, relay_status_fails_over,
-    signed_config_url, verify_signed_config,
+    doh_query_url, encapsulate_chunked_request, envelope_from_doh_json, relay_status_answered,
+    relay_status_fails_over, signed_config_url, verify_signed_config,
 };
 /// The OHTTP configuration the application passes in: [`OhttpNetworks`] holds an
 /// [`OhttpConfig`] (gateway host, relay URL, keys DNS name, signing key) for each network that
@@ -1012,6 +1012,14 @@ impl RelayReport {
         RelaySelector::global().note_failure_of(&self.url, self.sent_at);
     }
 
+    /// An outer refusal about the request itself ([`relay_status_answered`]: `400`, `409`, `413`,
+    /// `415`, `422`, `426`): the relay answered, but that says nothing of whether it delivers.
+    /// Neither a success nor a failure; it ends the relay's probe after a hold, so that the next
+    /// request may probe it again. The request itself is refused and never sent again.
+    fn answered(self) {
+        RelaySelector::global().note_answered_of(&self.url, self.sent_at);
+    }
+
     /// [`Self::failure`] of the report `relay` holds, if any, taken out so that it is made once.
     fn fail(relay: &mut Option<RelayReport>) {
         if let Some(relay) = relay.take() {
@@ -1272,6 +1280,10 @@ enum HttpsError {
     Read(String),
     /// Not sent: the relay's `Retry-After` pause began while this request was being prepared.
     RelayPaused(String),
+    /// Not sent: no relay of the list can take the request now ([`OhttpClient::choose_relay`]
+    /// found none that this client may send to and that is not kept for another request's
+    /// probe). The request fails locally.
+    NoRelay(String),
     /// Not sent: the connection to the relay drawn from a relay list could not be made (TCP or
     /// TLS), so the request moves to another relay of the list, sealed afresh. At most once per
     /// request ([`RelayPick`]); one relay never moves.
@@ -1289,6 +1301,7 @@ impl HttpsError {
             | HttpsError::Read(m)
             | HttpsError::RelayPaused(m)
             | HttpsError::Moved(m)
+            | HttpsError::NoRelay(m)
             | HttpsError::TooLarge(m) => m,
         }
     }
@@ -2535,6 +2548,10 @@ struct OhttpClient {
     /// How many relay draws this client made ([`Self::choose_relay`]), for the tests.
     #[cfg(test)]
     draws: std::sync::atomic::AtomicUsize,
+    /// How many of the next buffered posts on a pooled connection find it closed before the
+    /// send ([`HttpsError::PreSend`]), for the tests ([`Self::take_injected_pre_send`]).
+    #[cfg(test)]
+    injected_pre_sends: std::sync::atomic::AtomicUsize,
     key_config: Mutex<Option<CachedKey>>,
     tls: Arc<rustls::ClientConfig>,
     dialer: Dialer,
@@ -2698,6 +2715,8 @@ impl OhttpClient {
             other_relays,
             #[cfg(test)]
             draws: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(test)]
+            injected_pre_sends: std::sync::atomic::AtomicUsize::new(0),
             key_config: Mutex::new(None),
             tls: Arc::new(tls),
             dialer,
@@ -2904,6 +2923,15 @@ impl OhttpClient {
                         redact_host(e, &target.host, label)
                     )));
                 }
+                // Tests only: the pooled connection found closed at this point, as it is when it
+                // closes between the pool's check and `ready` (a race no test can provoke). The
+                // entry stays pooled, standing for the fresh connection the resend would find
+                // closed too.
+                #[cfg(test)]
+                if self.take_injected_pre_send() {
+                    let label = self.peer_label(target);
+                    return Err(HttpsError::PreSend(format!("h2 ready {label}: closed")));
+                }
                 on_send();
                 match entry.send(req, head_wait).await {
                     Ok(r) => r,
@@ -3109,6 +3137,23 @@ impl OhttpClient {
             })
     }
 
+    /// Takes one of the pre-send failures a test injected, if any is left.
+    #[cfg(test)]
+    fn take_injected_pre_send(&self) -> bool {
+        use std::sync::atomic::Ordering::SeqCst;
+        let mut left = self.injected_pre_sends.load(SeqCst);
+        while left > 0 {
+            match self
+                .injected_pre_sends
+                .compare_exchange(left, left - 1, SeqCst, SeqCst)
+            {
+                Ok(_) => return true,
+                Err(now) => left = now,
+            }
+        }
+        false
+    }
+
     /// Whether this client has a relay list (more than one relay to choose from).
     fn has_relay_list(&self) -> bool {
         !self.other_relays.is_empty()
@@ -3128,32 +3173,40 @@ impl OhttpClient {
     }
 
     /// The relay the next request goes to, as an index of [`Self::relay_at`]: with a relay
-    /// list, the gateway configuration's fresh draw (`OhttpConfig::choose_relay`, which passes a
-    /// relay held out after a failure or paused on to the next one); with one relay, that relay.
+    /// list, the gateway configuration's fresh draw among the relays this client may send to
+    /// (`OhttpConfig::choose_relay_where`), passing a relay held out after a failure, paused or
+    /// with its probe out on to the next one; with one relay, that relay. `None`: no relay can
+    /// take the request now (every relay is paused for this client, or every one it may send
+    /// to has its probe out); the request then fails locally, nothing sent.
     ///
-    /// Call it only for a post that will be sent ([`Self::relay_for_post`]): each draw may make
-    /// its request the probe after a hold. One gap remains over Tor: the selector knows the
-    /// pauses under the relay URL alone, while a Tor client keeps its own ([`Self::pause_key`]),
-    /// so it may draw, and admit as a probe, a relay paused for Tor only; the request then goes
-    /// to another relay, and that probe stays out until its window ends (30 s,
-    /// `RELAY_PROBE_WINDOW`), which only moves load.
-    fn choose_relay(&self) -> usize {
+    /// The criterion is this client's own pause of each relay ([`Self::pause_key`]: over Tor
+    /// and outside it apart), which the selector does not see: a relay paused for this client
+    /// is passed over and never let through as the probe after its hold, so a draw this client
+    /// cannot use spends no probe. Call it only for a post that will be sent
+    /// ([`Self::relay_for_post`]): a draw may make its request the probe.
+    fn choose_relay(&self) -> Option<usize> {
         if !self.has_relay_list() {
-            return 0;
+            return Some(0);
         }
         #[cfg(test)]
         self.draws.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        let Some(chosen) = gateway_network(&self.ohttp, &self.gateway_host)
+        let Some(config) = gateway_network(&self.ohttp, &self.gateway_host)
             .ok()
             .and_then(|network| self.ohttp.get(network))
-            .map(OhttpConfig::choose_relay)
         else {
-            return 0;
+            return Some(0);
         };
-        self.other_relays
-            .iter()
-            .position(|other| other.url == chosen)
-            .map_or(0, |i| i + 1)
+        let chosen = config.choose_relay_where(|url| {
+            RelayBackoff::global()
+                .remaining(&self.pause_key(url))
+                .is_none()
+        })?;
+        Some(
+            self.other_relays
+                .iter()
+                .position(|other| other.url == chosen)
+                .map_or(0, |i| i + 1),
+        )
     }
 
     /// What is left of the `Retry-After` pause of relay `index`, if one runs.
@@ -3174,9 +3227,9 @@ impl OhttpClient {
     }
 
     /// The relay one post of a request goes to: the one a move set, else a fresh
-    /// [`Self::choose_relay`]. Checked against its `Retry-After` pause right before the post
-    /// (another request may have been answered 429 while this one fetched the key
-    /// configuration): a paused relay takes nothing, and with a relay list the request moves,
+    /// [`Self::choose_relay`]. The draw passes over the relays paused for this
+    /// client already; the pause is checked again right before the post (another request may
+    /// have been answered 429 since): a paused relay takes nothing, and with a relay list the request moves,
     /// once, to the next relay in list order that is not paused, nothing having been sent.
     /// Otherwise [`HttpsError::RelayPaused`], naming the pause that ends first when every relay
     /// is paused. The relay is noted in `pick`, for a rate limit of this post to be told as its
@@ -3193,7 +3246,12 @@ impl OhttpClient {
                     pick.note_last(index);
                     return Err(HttpsError::RelayPaused(relay_pause_message(wait)));
                 }
-                self.choose_relay()
+                self.choose_relay().ok_or_else(|| {
+                    HttpsError::NoRelay(
+                        "no relay can take the request now (another request probes it): not sent"
+                            .into(),
+                    )
+                })?
             }
         };
         let Some(wait) = self.relay_paused(index) else {
@@ -3214,7 +3272,9 @@ impl OhttpClient {
     /// One post's outcome, through relay `index` of a list, sent at `sent_at` (`sent`: whether
     /// any of it was handed to the connection). Reported to the relay selector: a failure on a
     /// transport failure ([`HttpsError::Other`], [`HttpsError::Read`]) and on an outer status
-    /// [`relay_status_fails_over`]; a sealed answer (a 200) carries its [`RelayReport`] out, for
+    /// [`relay_status_fails_over`]; an outer refusal about the request ([`relay_status_answered`])
+    /// as answered, which ends a probe and is neither; a sealed answer (a 200) carries its
+    /// [`RelayReport`] out, for
     /// the caller to report once it has opened. A size limit or a pause is not the relay's, nor
     /// a pooled connection found closed before the send ([`HttpsError::PreSend`]) the first
     /// time: posted once more, to the same relay ([`RelayPick::resend_on`]); found closed again,
@@ -3251,6 +3311,8 @@ impl OhttpClient {
                 }
                 if relay_status_fails_over(status.as_u16()) {
                     report.failure();
+                } else if relay_status_answered(status.as_u16()) {
+                    report.answered();
                 }
                 Ok((answer, None))
             }
@@ -11919,7 +11981,7 @@ pub(crate) mod tests {
         assert!(!other.has_relay_list());
         let single = client_with_a_key("https://single-relay-no-list.invalid/relay").await;
         assert!(!single.has_relay_list());
-        assert_eq!(single.choose_relay(), 0);
+        assert_eq!(single.choose_relay(), Some(0));
         serve_in_process_relay(&single, |_| async { bare_answer(StatusCode::OK) }).await;
         let answer = single
             .post_sealed(vec![0u8; 32], SizeGuard::new(None), &|| {})
@@ -12438,40 +12500,324 @@ pub(crate) mod tests {
         assert_eq!(client.draws.load(Ordering::SeqCst), 0, "nothing drawn");
     }
 
-    /// A pooled connection found closed before the send is posted once more to the relay drawn
-    /// for the request, not to a fresh draw; found closed again, the relay is reported failed.
-    #[tokio::test]
-    async fn a_pre_send_resend_stays_on_the_relay_drawn() {
-        let relays = list_relays("pre-send-same", 2);
+    /// Two relays of a list as in-process peers counting the POSTs each receives: `first`
+    /// answers with `first_answer`, the second with a sealed 200. The second relay is held
+    /// out, so that every draw is the first.
+    async fn two_counted_relays(
+        label: &str,
+        first_answer: fn(Bytes) -> Response<BoxBody<Bytes, std::io::Error>>,
+    ) -> (OhttpClient, Vec<String>, [Arc<AtomicUsize>; 2]) {
+        let relays = list_relays(label, 2);
         let networks = testnet_with_relays(&relays);
         let client = list_client(&networks, SLIPSTREAM_HTTP);
-        let pick = RelayPick::default();
-        let closed = || Err::<RelayAnswer, _>(HttpsError::PreSend("h2 ready: closed".into()));
-        let first =
-            client.relay_post_outcome(1, std::time::Instant::now(), false, &pick, closed(), |a| {
-                a.status
-            });
-        assert!(matches!(first, Err(HttpsError::PreSend(_))));
-        assert_eq!(
-            pick.take_next(),
-            Some(1),
-            "the resend goes to the same relay"
-        );
-        // The resend is a post to that relay; nothing new is drawn for it.
-        let draws = client.draws.load(Ordering::SeqCst);
-        pick.resend_on(0); // already given: no second resend
-        assert_eq!(pick.take_next(), None);
-        assert_eq!(client.draws.load(Ordering::SeqCst), draws);
-        let second =
-            client.relay_post_outcome(1, std::time::Instant::now(), false, &pick, closed(), |a| {
-                a.status
-            });
-        assert!(matches!(second, Err(HttpsError::PreSend(_))));
-        assert_eq!(pick.take_next(), None, "no further resend");
-        // Reported failed: held out of the next draws.
-        for _ in 0..40 {
-            assert_eq!(client.choose_relay(), 0, "relay 1 held out");
+        cache_fixture_key(&client).await;
+        RelaySelector::global().note_failure(&relays[1]);
+        let posts = [Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0))];
+        serve_in_process_relay_with_body_error(&client, {
+            let posts = posts[0].clone();
+            move |request: Request<Incoming>| {
+                posts.fetch_add(1, Ordering::SeqCst);
+                async move { first_answer(request.into_body().collect().await.unwrap().to_bytes()) }
+            }
+        })
+        .await;
+        serve_in_process_relay_at(&client, &relays[1], {
+            let posts = posts[1].clone();
+            move |request| {
+                posts.fetch_add(1, Ordering::SeqCst);
+                async move { sealed_ok(&request.into_body().collect().await.unwrap().to_bytes()) }
+            }
+        })
+        .await;
+        (client, relays, posts)
+    }
+
+    /// The real send loop (`round_trip`): a post whose pooled connection is found closed
+    /// before the send goes once more to the relay drawn for the request (no second draw), and
+    /// nothing reaches any relay; found closed again, the request fails, with no third post and
+    /// no move to the other relay.
+    #[tokio::test]
+    async fn a_pre_send_resend_stays_on_the_relay_drawn() {
+        fn never(_: Bytes) -> Response<BoxBody<Bytes, std::io::Error>> {
+            panic!("nothing reaches the first relay")
         }
+        let (client, _relays, posts) = two_counted_relays("pre-send-same", never).await;
+        client.injected_pre_sends.store(2, Ordering::SeqCst);
+        let dispatched = AtomicUsize::new(0);
+        let err = client
+            .round_trip(&test_request(), None, || {
+                dispatched.fetch_add(1, Ordering::SeqCst);
+            })
+            .await
+            .expect_err("closed twice");
+        assert!(
+            matches!(&err, RoundTripError::Transport(m) if m.starts_with("h2 ready relay")),
+            "{err:?}"
+        );
+        assert_eq!(
+            client.injected_pre_sends.load(Ordering::SeqCst),
+            0,
+            "two posts, one resend"
+        );
+        assert_eq!(
+            client.draws.load(Ordering::SeqCst),
+            1,
+            "one draw for the request"
+        );
+        assert_eq!(dispatched.load(Ordering::SeqCst), 0, "nothing was sent");
+        assert_eq!(posts[0].load(Ordering::SeqCst), 0);
+        assert_eq!(
+            posts[1].load(Ordering::SeqCst),
+            0,
+            "no move after a pre-send failure"
+        );
+
+        // Closed once only: the resend on the same relay goes through, still one draw.
+        fn sealed(request: Bytes) -> Response<BoxBody<Bytes, std::io::Error>> {
+            let (mut bytes, end) = fixture_response(&request, 200, "0", "application/json");
+            bytes.extend_from_slice(&end);
+            Response::new(
+                Full::new(Bytes::from(bytes))
+                    .map_err(|never: Infallible| match never {})
+                    .boxed(),
+            )
+        }
+        let (client, _relays, posts) = two_counted_relays("pre-send-once", sealed).await;
+        client.injected_pre_sends.store(1, Ordering::SeqCst);
+        assert!(
+            client
+                .round_trip(&test_request(), None, || {})
+                .await
+                .is_ok()
+        );
+        assert_eq!(client.draws.load(Ordering::SeqCst), 1, "one draw");
+        assert_eq!(
+            posts[0].load(Ordering::SeqCst),
+            1,
+            "the resend went to the relay drawn"
+        );
+        assert_eq!(posts[1].load(Ordering::SeqCst), 0);
+    }
+
+    /// End to end with a relay list: a request goes to another relay only when nothing of it
+    /// was sent. The first relay (a loopback port nothing listens on) refuses the connection:
+    /// exactly one POST reaches the second. The first relay got the request (an outer status,
+    /// or a body that breaks off): no POST reaches the second.
+    #[tokio::test]
+    async fn a_request_moves_to_another_relay_only_when_nothing_was_sent() {
+        // Refused connection: a real TCP connect to a closed loopback port.
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = closed.local_addr().expect("address").port();
+        drop(closed);
+        let relays = vec![
+            format!("https://127.0.0.1:{port}/relay"),
+            "https://relay-b-refused-first.invalid/relay".to_owned(),
+        ];
+        let networks = testnet_with_relays(&relays);
+        let client = list_client(&networks, SLIPSTREAM_HTTP);
+        cache_fixture_key(&client).await;
+        RelaySelector::global().note_failure(&relays[1]); // every draw is the first
+        let second = Arc::new(AtomicUsize::new(0));
+        serve_in_process_relay_at(&client, &relays[1], {
+            let second = second.clone();
+            move |request| {
+                second.fetch_add(1, Ordering::SeqCst);
+                async move { sealed_ok(&request.into_body().collect().await.unwrap().to_bytes()) }
+            }
+        })
+        .await;
+        let dispatched = AtomicUsize::new(0);
+        let response = client
+            .round_trip(&test_request(), None, || {
+                dispatched.fetch_add(1, Ordering::SeqCst);
+            })
+            .await
+            .expect("the second relay answers");
+        assert_eq!(response.status, 200);
+        assert_eq!(
+            second.load(Ordering::SeqCst),
+            1,
+            "exactly one POST reaches the second"
+        );
+        assert_eq!(dispatched.load(Ordering::SeqCst), 1, "dispatched once");
+
+        // The first relay got the request: never a second POST.
+        fn status(code: u16) -> Response<BoxBody<Bytes, std::io::Error>> {
+            let mut response = Response::new(
+                Full::new(Bytes::new())
+                    .map_err(|never: Infallible| match never {})
+                    .boxed(),
+            );
+            *response.status_mut() = StatusCode::from_u16(code).unwrap();
+            response
+        }
+        fn answer_503(_: Bytes) -> Response<BoxBody<Bytes, std::io::Error>> {
+            status(503)
+        }
+        fn answer_400(_: Bytes) -> Response<BoxBody<Bytes, std::io::Error>> {
+            status(400)
+        }
+        fn answer_429(_: Bytes) -> Response<BoxBody<Bytes, std::io::Error>> {
+            status(429)
+        }
+        fn breaks_off(_: Bytes) -> Response<BoxBody<Bytes, std::io::Error>> {
+            let reset = futures_util::stream::iter([Err::<Frame<Bytes>, _>(std::io::Error::new(
+                std::io::ErrorKind::ConnectionReset,
+                "fixture reset",
+            ))]);
+            Response::new(BodyExt::boxed(StreamBody::new(reset)))
+        }
+        for (name, first_answer) in [
+            (
+                "503",
+                answer_503 as fn(Bytes) -> Response<BoxBody<Bytes, std::io::Error>>,
+            ),
+            ("400", answer_400),
+            ("429", answer_429),
+            ("mid-body", breaks_off),
+        ] {
+            let (client, _relays, posts) =
+                two_counted_relays(&format!("first-got-it-{name}"), first_answer).await;
+            let dispatched = AtomicUsize::new(0);
+            assert!(
+                client
+                    .round_trip(&test_request(), None, || {
+                        dispatched.fetch_add(1, Ordering::SeqCst);
+                    })
+                    .await
+                    .is_err(),
+                "{name}"
+            );
+            assert_eq!(
+                posts[0].load(Ordering::SeqCst),
+                1,
+                "{name}: the first relay got it"
+            );
+            assert_eq!(posts[1].load(Ordering::SeqCst), 0, "{name}: no second POST");
+            assert_eq!(dispatched.load(Ordering::SeqCst), 1, "{name}");
+        }
+    }
+
+    /// With a relay list, an outer refusal about the request itself (`relay_status_answered`)
+    /// is reported as answered: it ends the probe of a relay after its hold, so the next
+    /// request may go to that relay at once (not held for the probe window), and the refused
+    /// request is not sent again.
+    #[tokio::test]
+    async fn an_answered_refusal_ends_the_probe() {
+        let relays = list_relays("answered-ends-probe", 2);
+        let networks = testnet_with_relays(&relays);
+        let client = list_client(&networks, SLIPSTREAM_HTTP);
+        cache_fixture_key(&client).await;
+        // The first relay's hold ended long ago but is still remembered (failed at -61 s with
+        // the 60 s hold): its next request is the probe. The second relay is paused for this
+        // client: every draw is the first.
+        RelaySelector::global().note_failure_at(
+            &relays[0],
+            std::time::Instant::now() - Duration::from_secs(61),
+        );
+        RelayBackoff::global().note(&relays[1], Duration::from_secs(60));
+        let posts = Arc::new(AtomicUsize::new(0));
+        serve_in_process_relay(&client, {
+            let posts = posts.clone();
+            move |_| {
+                posts.fetch_add(1, Ordering::SeqCst);
+                async { bare_answer(StatusCode::CONFLICT) }
+            }
+        })
+        .await;
+        assert!(
+            client
+                .round_trip(&test_request(), None, || {})
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            posts.load(Ordering::SeqCst),
+            1,
+            "the probe, refused, not sent again"
+        );
+        // The probe reported (answered): the next request is let through at once.
+        assert!(
+            client
+                .round_trip(&test_request(), None, || {})
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            posts.load(Ordering::SeqCst),
+            2,
+            "the probe ended: not held for its window"
+        );
+    }
+
+    /// A relay paused for a Tor client (its own pause, `tor <url>`, which the selector does not
+    /// see) is not drawn by that client and not let through as the probe after its hold: the
+    /// probe is left for a client that can send to it. With every relay paused for the Tor
+    /// client, nothing is drawn and the request fails locally.
+    #[tokio::test]
+    async fn a_relay_paused_for_a_tor_client_is_not_drawn_and_keeps_its_probe() {
+        // An unbootstrapped Tor client (no network) with state and cache directories of its
+        // own: arti's default ones are shared by every client of the test process.
+        let dir = tempfile::tempdir().expect("Tor test directory");
+        let mut config = arti_client::config::TorClientConfigBuilder::from_directories(
+            dir.path().join("state"),
+            dir.path().join("cache"),
+        );
+        config.storage().permissions().dangerously_trust_everyone();
+        let tor = arti_client::TorClient::builder()
+            .config(config.build().expect("Tor test configuration"))
+            .create_unbootstrapped()
+            .expect("unbootstrapped Tor client");
+
+        let relays = list_relays("tor-own-pause", 2);
+        let networks = testnet_with_relays(&relays);
+        let relay = relay_for(&networks, TESTNET_GATEWAY).expect("a relay");
+        let tor_client = OhttpClient::new(
+            &networks,
+            TESTNET_GATEWAY,
+            relay,
+            Dialer::Tor(tor),
+            None,
+            SLIPSTREAM_HTTP,
+        )
+        .expect("client");
+        let direct = list_client(&networks, SLIPSTREAM_HTTP);
+        // The first relay's hold has ended and is remembered: its next admitted request is its
+        // probe. It is paused for the Tor client only.
+        RelaySelector::global().note_failure_at(
+            &relays[0],
+            std::time::Instant::now()
+                .checked_sub(Duration::from_secs(61))
+                .expect("an instant a minute ago"),
+        );
+        let tor_pause = tor_client.pause_key(&relays[0]);
+        assert_ne!(tor_pause, relays[0], "a pause the selector does not see");
+        RelayBackoff::global().note(&tor_pause, Duration::from_secs(60));
+        for _ in 0..40 {
+            assert_eq!(
+                tor_client.choose_relay(),
+                Some(1),
+                "never the relay paused for Tor"
+            );
+        }
+        // The probe was not spent by those draws: a direct client gets the first relay.
+        assert!(
+            (0..40).any(|_| direct.choose_relay() == Some(0)),
+            "the probe is still to be let through"
+        );
+
+        // Every relay paused for the Tor client: no draw, the request fails locally.
+        RelayBackoff::global().note(&tor_client.pause_key(&relays[1]), Duration::from_secs(60));
+        let draws = tor_client.draws.load(Ordering::SeqCst);
+        assert!(matches!(
+            tor_client.relay_for_post(&RelayPick::default()),
+            Err(HttpsError::RelayPaused(_))
+        ));
+        assert_eq!(
+            tor_client.draws.load(Ordering::SeqCst),
+            draws,
+            "nothing drawn"
+        );
     }
 
     // The example configuration of the tests: RFC 2606 names, and the public keys of RFC 8032
