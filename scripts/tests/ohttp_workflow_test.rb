@@ -40,7 +40,7 @@ raise "old dependency URL" if [manifest, lock].any? { |text| text.include?("http
 # `[patch.crates-io]` only (core/Cargo.toml keeps the crates.io requirement). Once published, the
 # patch goes and the lock resolves the crates.io release, which keeps slipstream publishable there
 # (cargo publish refuses git dependencies).
-OHTTP_PIN = "13652745a39363fac7008167e8a7198734fee07b"
+OHTTP_PIN = "be52a5b15e97220528f6e53897a4fdc159f4eb30"
 workspace = File.read(File.join(root, "Cargo.toml"), encoding: "UTF-8")
 raise "zodl-ohttp-client comes from git in core/Cargo.toml" if manifest.include?("github.com/zodl-inc/zodl-ohttp")
 dependency = manifest[/^zodl-ohttp-client = .*$/]

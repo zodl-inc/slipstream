@@ -8305,7 +8305,7 @@ checksum = "29666d0abbfad1e3dc4dcf6144730dd3a3ab225bbbdac83319345b1b44ccfc1b"
 [[package]]
 name = "zodl-ohttp-client"
 version = "2.4.0"
-source = "git+https://github.com/zodl-inc/zodl-ohttp?rev=13652745a39363fac7008167e8a7198734fee07b#13652745a39363fac7008167e8a7198734fee07b"
+source = "git+https://github.com/zodl-inc/zodl-ohttp?rev=be52a5b15e97220528f6e53897a4fdc159f4eb30#be52a5b15e97220528f6e53897a4fdc159f4eb30"
 dependencies = [
  "aes-gcm",
  "base64",

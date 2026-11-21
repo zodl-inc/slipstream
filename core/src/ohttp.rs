@@ -87,9 +87,9 @@ use zodl_ohttp_client::CONTENT_TYPE_CHUNKED_RES;
 use zodl_ohttp_client::{
     BhttpRequest, BhttpResponse, ChunkedResponseDecoder, ClientProfile, DOH_RESOLVERS,
     GATEWAY_MAX_ENCAPSULATED_REQUEST_BYTES, GATEWAY_MAX_SEALED_RESPONSE_BYTES, KeyConfig, Network,
-    NetworkRule, RelayBackoff, RelaySelector, ResponseEvent, SignedKeys, SizeGuard, check_size,
-    doh_query_url, encapsulate_chunked_request, envelope_from_doh_json, relay_status_answered,
-    relay_status_fails_over, signed_config_url, verify_signed_config,
+    NetworkRule, RelayBackoff, RelayProbe, RelaySelector, ResponseEvent, SignedKeys, SizeGuard,
+    check_size, doh_query_url, encapsulate_chunked_request, envelope_from_doh_json,
+    relay_status_answered, relay_status_fails_over, signed_config_url, verify_signed_config,
 };
 /// The OHTTP configuration the application passes in: [`OhttpNetworks`] holds an
 /// [`OhttpConfig`] (gateway host, relay URL, keys DNS name, signing key) for each network that
@@ -993,15 +993,39 @@ struct RelayAnswer {
 /// fails is held out of the next choices and one that answers is cleared. Only a client with a
 /// relay list reports (with one relay there is no choice to inform). Its `Debug` output does not
 /// show the URL.
+///
+/// `probe` is the request's own [`RelayProbe`], the one the choice of `url` gave
+/// ([`OhttpClient::choose_relay`]), passed back with every report so that a late report of an
+/// older probe never ends a newer one.
 struct RelayReport {
     url: String,
     sent_at: std::time::Instant,
+    probe: RelayProbe,
 }
 
+/// The choices made, `(relay URL, raw probe)`, for the tests.
+#[cfg(test)]
+static RELAY_CHOICES: std::sync::Mutex<Vec<(String, u64)>> = std::sync::Mutex::new(Vec::new());
+
+/// The reports made, `(relay URL, kind, raw probe)`, for the tests.
+#[cfg(test)]
+static RELAY_REPORTS: std::sync::Mutex<Vec<(String, &'static str, u64)>> =
+    std::sync::Mutex::new(Vec::new());
+
 impl RelayReport {
+    #[cfg(test)]
+    fn record(&self, kind: &'static str) {
+        RELAY_REPORTS
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .push((self.url.clone(), kind, self.probe.to_raw()));
+    }
+
     /// The sealed answer opened and completed.
     fn success(self) {
-        RelaySelector::global().note_success_of(&self.url, self.sent_at);
+        #[cfg(test)]
+        self.record("success");
+        RelaySelector::global().note_success_of_probe(&self.url, self.sent_at, self.probe);
     }
 
     /// The relay failed this request: no connection, a broken exchange, a failing outer status
@@ -1009,7 +1033,9 @@ impl RelayReport {
     /// the request's own, nor for a deadline of the caller (the request is then dropped
     /// unreported).
     fn failure(self) {
-        RelaySelector::global().note_failure_of(&self.url, self.sent_at);
+        #[cfg(test)]
+        self.record("failure");
+        RelaySelector::global().note_failure_of_probe(&self.url, self.sent_at, self.probe);
     }
 
     /// An outer refusal about the request itself ([`relay_status_answered`]: `400`, `409`, `413`,
@@ -1017,7 +1043,9 @@ impl RelayReport {
     /// Neither a success nor a failure; it ends the relay's probe after a hold, so that the next
     /// request may probe it again. The request itself is refused and never sent again.
     fn answered(self) {
-        RelaySelector::global().note_answered_of(&self.url, self.sent_at);
+        #[cfg(test)]
+        self.record("answered");
+        RelaySelector::global().note_answered_of(&self.url, self.probe);
     }
 
     /// [`Self::failure`] of the report `relay` holds, if any, taken out so that it is made once.
@@ -2586,8 +2614,11 @@ struct OtherRelay {
 /// another relay at most once, and only when nothing of it was sent. Shared by the posts of one
 /// exchange (atomics, so that the request's future stays `Send`).
 struct RelayPick {
-    /// The relay index the next post goes to, after a move; `usize::MAX` for none.
+    /// The relay index the next post goes to, after a move or for the resend; `usize::MAX`
+    /// for none.
     next: std::sync::atomic::AtomicUsize,
+    /// The [`RelayProbe`] (raw) the choice of `next` gave, carried to that post's report.
+    next_probe: std::sync::atomic::AtomicU64,
     moved: std::sync::atomic::AtomicBool,
     /// The relay index of the latest post, or of the pause that stopped it; `usize::MAX` for
     /// none. A rate limit of the exchange is that relay's ([`Self::last`]).
@@ -2601,6 +2632,7 @@ impl Default for RelayPick {
     fn default() -> Self {
         Self {
             next: std::sync::atomic::AtomicUsize::new(usize::MAX),
+            next_probe: std::sync::atomic::AtomicU64::new(0),
             moved: std::sync::atomic::AtomicBool::new(false),
             last: std::sync::atomic::AtomicUsize::new(usize::MAX),
             presend_retried: std::sync::atomic::AtomicBool::new(false),
@@ -2609,12 +2641,20 @@ impl Default for RelayPick {
 }
 
 impl RelayPick {
-    /// The relay a move set for the next post, taken.
-    fn take_next(&self) -> Option<usize> {
+    /// The relay a move or the resend set for the next post, with its probe, taken.
+    fn take_next(&self) -> Option<(usize, RelayProbe)> {
         let next = self
             .next
             .swap(usize::MAX, std::sync::atomic::Ordering::SeqCst);
-        (next != usize::MAX).then_some(next)
+        let probe =
+            RelayProbe::from_raw(self.next_probe.swap(0, std::sync::atomic::Ordering::SeqCst));
+        (next != usize::MAX).then_some((next, probe))
+    }
+
+    fn set_next(&self, index: usize, probe: RelayProbe) {
+        self.next_probe
+            .store(probe.to_raw(), std::sync::atomic::Ordering::SeqCst);
+        self.next.store(index, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// Notes relay `index` as the one the latest post went to, or whose pause stopped it.
@@ -2632,15 +2672,21 @@ impl RelayPick {
     /// one resend of the exchange goes to that relay again, not to a fresh draw (`true`), so
     /// that the relay drawn for the request, perhaps as its probe, is the one reported. `false`
     /// when that resend was given already.
-    fn resend_on(&self, index: usize) -> bool {
+    /// The resend keeps the request's probe: it is the same request to the same relay.
+    fn resend_on(&self, index: usize, probe: RelayProbe) -> bool {
         if self
             .presend_retried
             .swap(true, std::sync::atomic::Ordering::SeqCst)
         {
             return false;
         }
-        self.next.store(index, std::sync::atomic::Ordering::SeqCst);
+        self.set_next(index, probe);
         true
+    }
+
+    /// Whether the request has moved already (it moves at most once).
+    fn has_moved(&self) -> bool {
+        self.moved.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// Marks the request as moved, unless it has moved before (then `false`).
@@ -2648,12 +2694,13 @@ impl RelayPick {
         !self.moved.swap(true, std::sync::atomic::Ordering::SeqCst)
     }
 
-    /// Moves the request to relay `index` for its next post, unless it has moved before.
-    fn move_to(&self, index: usize) -> bool {
+    /// Moves the request to relay `index`, chosen with `probe`, for its next post, unless it
+    /// has moved before.
+    fn move_to(&self, index: usize, probe: RelayProbe) -> bool {
         if !self.mark_moved() {
             return false;
         }
-        self.next.store(index, std::sync::atomic::Ordering::SeqCst);
+        self.set_next(index, probe);
         true
     }
 }
@@ -3059,7 +3106,7 @@ impl OhttpClient {
         health: Option<&RequestHealth>,
         pick: &RelayPick,
     ) -> Result<RelayAnswer, HttpsError> {
-        let index = self.relay_for_post(pick)?;
+        let (index, probe) = self.relay_for_post(pick)?;
         let (url, target) = self.relay_at(index);
         let pause_key = self.pause_key(url);
         #[cfg(feature = "client-trace")]
@@ -3087,11 +3134,13 @@ impl OhttpClient {
             )
             .await;
         let sent = sent.load(std::sync::atomic::Ordering::SeqCst);
-        self.relay_post_outcome(index, sent_at, sent, pick, result, |answer| answer.status)
-            .map(|(mut answer, relay)| {
-                answer.relay = relay;
-                answer
-            })
+        self.relay_post_outcome(index, probe, sent_at, sent, pick, result, |answer| {
+            answer.status
+        })
+        .map(|(mut answer, relay)| {
+            answer.relay = relay;
+            answer
+        })
     }
 
     /// POST one sealed chunked request body to the relay. Returns the response with its body
@@ -3104,7 +3153,7 @@ impl OhttpClient {
         head_wait: HeadWait,
         pick: &RelayPick,
     ) -> Result<RelayStream, HttpsError> {
-        let index = self.relay_for_post(pick)?;
+        let (index, probe) = self.relay_for_post(pick)?;
         let (url, target) = self.relay_at(index);
         let pause_key = self.pause_key(url);
         #[cfg(feature = "client-trace")]
@@ -3130,11 +3179,13 @@ impl OhttpClient {
             )
             .await;
         let sent = sent.load(std::sync::atomic::Ordering::SeqCst);
-        self.relay_post_outcome(index, sent_at, sent, pick, result, |answer| answer.status)
-            .map(|(mut answer, relay)| {
-                answer.relay = relay;
-                answer
-            })
+        self.relay_post_outcome(index, probe, sent_at, sent, pick, result, |answer| {
+            answer.status
+        })
+        .map(|(mut answer, relay)| {
+            answer.relay = relay;
+            answer
+        })
     }
 
     /// Takes one of the pre-send failures a test injected, if any is left.
@@ -3184,29 +3235,42 @@ impl OhttpClient {
     /// is passed over and never let through as the probe after its hold, so a draw this client
     /// cannot use spends no probe. Call it only for a post that will be sent
     /// ([`Self::relay_for_post`]): a draw may make its request the probe.
-    fn choose_relay(&self) -> Option<usize> {
+    ///
+    /// With the relay, the [`RelayProbe`] the choice gave the request ([`RelayProbe::NONE`] for
+    /// one relay): it goes with the request to its report ([`RelayReport`]).
+    fn choose_relay(&self) -> Option<(usize, RelayProbe)> {
+        self.choose_relay_except(None)
+    }
+
+    /// [`Self::choose_relay`] among the relays other than `except` (a relay that could not be
+    /// reached): the choice of the relay a request moves to.
+    fn choose_relay_except(&self, except: Option<usize>) -> Option<(usize, RelayProbe)> {
         if !self.has_relay_list() {
-            return Some(0);
+            return except.is_none().then_some((0, RelayProbe::NONE));
         }
         #[cfg(test)]
         self.draws.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        let Some(config) = gateway_network(&self.ohttp, &self.gateway_host)
+        let config = gateway_network(&self.ohttp, &self.gateway_host)
             .ok()
-            .and_then(|network| self.ohttp.get(network))
-        else {
-            return Some(0);
-        };
-        let chosen = config.choose_relay_where(|url| {
-            RelayBackoff::global()
-                .remaining(&self.pause_key(url))
-                .is_none()
+            .and_then(|network| self.ohttp.get(network))?;
+        let excluded = except.map(|index| self.relay_at(index).0);
+        let (chosen, probe) = config.choose_relay_where(|url| {
+            Some(url) != excluded
+                && RelayBackoff::global()
+                    .remaining(&self.pause_key(url))
+                    .is_none()
         })?;
-        Some(
-            self.other_relays
-                .iter()
-                .position(|other| other.url == chosen)
-                .map_or(0, |i| i + 1),
-        )
+        let index = self
+            .other_relays
+            .iter()
+            .position(|other| other.url == chosen)
+            .map_or(0, |i| i + 1);
+        #[cfg(test)]
+        RELAY_CHOICES
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .push((chosen.to_owned(), probe.to_raw()));
+        Some((index, probe))
     }
 
     /// What is left of the `Retry-After` pause of relay `index`, if one runs.
@@ -3214,33 +3278,22 @@ impl OhttpClient {
         RelayBackoff::global().remaining(&self.pause_key(self.relay_at(index).0))
     }
 
-    /// The next relay after `index` in list order (wrapping around) whose pause does not run,
-    /// or `None` (always for one relay): where a request that could not be sent moves. Only
-    /// paused relays are passed over: the relay may be one the selector holds out after a
-    /// failure (the crate's own choice of an alternative, which knows the holds, is not public).
-    /// A hold is advice and nothing was sent, so the request is tried there once.
-    fn unpaused_relay_after(&self, index: usize) -> Option<usize> {
-        let count = self.relay_count();
-        (1..count)
-            .map(|step| (index + step) % count)
-            .find(|&other| self.relay_paused(other).is_none())
-    }
-
-    /// The relay one post of a request goes to: the one a move set, else a fresh
-    /// [`Self::choose_relay`]. The draw passes over the relays paused for this
-    /// client already; the pause is checked again right before the post (another request may
-    /// have been answered 429 since): a paused relay takes nothing, and with a relay list the request moves,
-    /// once, to the next relay in list order that is not paused, nothing having been sent.
-    /// Otherwise [`HttpsError::RelayPaused`], naming the pause that ends first when every relay
-    /// is paused. The relay is noted in `pick`, for a rate limit of this post to be told as its
-    /// pause.
+    /// The relay one post of a request goes to, with the request's [`RelayProbe`]: the one a
+    /// move or the resend set, else a fresh [`Self::choose_relay`]. The draw passes over the
+    /// relays paused for this client already; the pause is checked again right before the post
+    /// (another request may have been answered 429 since): a paused relay takes nothing, and
+    /// with a relay list the request moves, once, to a relay chosen among the others that are
+    /// not paused, nothing having been sent. Otherwise [`HttpsError::RelayPaused`], naming the
+    /// pause that ends first when every relay is paused. The relay is noted in `pick`, for a
+    /// rate limit of this post to be told as its pause.
     ///
     /// A request that will not be sent draws nothing: with every relay paused it fails before
     /// [`Self::choose_relay`], since a draw may make its request the probe of a relay whose hold
-    /// has just ended, and only a request that is sent reports what the probe found.
-    fn relay_for_post(&self, pick: &RelayPick) -> Result<usize, HttpsError> {
-        let index = match pick.take_next() {
-            Some(index) => index,
+    /// has just ended, and only a request that is sent reports what the probe found. A move
+    /// draws only when the request may still move.
+    fn relay_for_post(&self, pick: &RelayPick) -> Result<(usize, RelayProbe), HttpsError> {
+        let (index, probe) = match pick.take_next() {
+            Some(next) => next,
             None => {
                 if let Some((index, wait)) = self.shortest_pause() {
                     pick.note_last(index);
@@ -3256,13 +3309,14 @@ impl OhttpClient {
         };
         let Some(wait) = self.relay_paused(index) else {
             pick.note_last(index);
-            return Ok(index);
+            return Ok((index, probe));
         };
-        if let Some(other) = self.unpaused_relay_after(index)
+        if !pick.has_moved()
+            && let Some((other, other_probe)) = self.choose_relay_except(Some(index))
             && pick.mark_moved()
         {
             pick.note_last(other);
-            return Ok(other);
+            return Ok((other, other_probe));
         }
         let (index, wait) = self.shortest_pause().unwrap_or((index, wait));
         pick.note_last(index);
@@ -3279,17 +3333,19 @@ impl OhttpClient {
     /// a pooled connection found closed before the send ([`HttpsError::PreSend`]) the first
     /// time: posted once more, to the same relay ([`RelayPick::resend_on`]); found closed again,
     /// it is reported as a failure. A relay that could not be reached (TCP, TLS, its certificate refused), nothing
-    /// sent, hands the request to the next relay that is not paused ([`HttpsError::Moved`],
-    /// once per request), which may be one the selector holds out
-    /// ([`Self::unpaused_relay_after`]).
+    /// sent, hands the request to a relay chosen among the others that are not paused
+    /// ([`HttpsError::Moved`], once per request, with the probe of that choice). Every report
+    /// carries the request's own `probe`.
     ///
     /// The selector is process-wide and knows a relay by its canonical URL, so a hold is shared
     /// by the clients over Tor and outside it, while the `Retry-After` pauses are kept apart
     /// ([`Self::pause_key`]): a hold only steers the next draws and links nothing.
     /// With one relay the outcome is returned as it is.
+    #[allow(clippy::too_many_arguments)] // the post's relay, probe, instant and outcome
     fn relay_post_outcome<A>(
         &self,
         index: usize,
+        probe: RelayProbe,
         sent_at: std::time::Instant,
         sent: bool,
         pick: &RelayPick,
@@ -3302,6 +3358,7 @@ impl OhttpClient {
         let report = RelayReport {
             url: self.relay_at(index).0.to_owned(),
             sent_at,
+            probe,
         };
         match result {
             Ok(answer) => {
@@ -3319,8 +3376,9 @@ impl OhttpClient {
             Err(HttpsError::Other(detail)) => {
                 report.failure();
                 if !sent
-                    && let Some(other) = self.unpaused_relay_after(index)
-                    && pick.move_to(other)
+                    && !pick.has_moved()
+                    && let Some((other, other_probe)) = self.choose_relay_except(Some(index))
+                    && pick.move_to(other, other_probe)
                 {
                     return Err(HttpsError::Moved(detail));
                 }
@@ -3330,8 +3388,9 @@ impl OhttpClient {
             // nothing was sent.
             Err(HttpsError::Configuration(detail)) if !sent => {
                 report.failure();
-                if let Some(other) = self.unpaused_relay_after(index)
-                    && pick.move_to(other)
+                if !pick.has_moved()
+                    && let Some((other, other_probe)) = self.choose_relay_except(Some(index))
+                    && pick.move_to(other, other_probe)
                 {
                     return Err(HttpsError::Moved(detail));
                 }
@@ -3344,7 +3403,7 @@ impl OhttpClient {
             // A pooled connection found closed before the send: posted once more to the same
             // relay. Found so again, the relay could not be reached.
             Err(error @ HttpsError::PreSend(_)) => {
-                if !pick.resend_on(index) {
+                if !pick.resend_on(index, probe) {
                     report.failure();
                 }
                 Err(error)
@@ -11981,7 +12040,7 @@ pub(crate) mod tests {
         assert!(!other.has_relay_list());
         let single = client_with_a_key("https://single-relay-no-list.invalid/relay").await;
         assert!(!single.has_relay_list());
-        assert_eq!(single.choose_relay(), Some(0));
+        assert_eq!(single.choose_relay(), Some((0, RelayProbe::NONE)));
         serve_in_process_relay(&single, |_| async { bare_answer(StatusCode::OK) }).await;
         let answer = single
             .post_sealed(vec![0u8; 32], SizeGuard::new(None), &|| {})
@@ -12795,14 +12854,16 @@ pub(crate) mod tests {
         RelayBackoff::global().note(&tor_pause, Duration::from_secs(60));
         for _ in 0..40 {
             assert_eq!(
-                tor_client.choose_relay(),
+                tor_client.choose_relay().map(|(index, _)| index),
                 Some(1),
                 "never the relay paused for Tor"
             );
         }
         // The probe was not spent by those draws: a direct client gets the first relay.
         assert!(
-            (0..40).any(|_| direct.choose_relay() == Some(0)),
+            (0..40).any(|_| direct
+                .choose_relay()
+                .is_some_and(|(index, probe)| index == 0 && probe.is_probe())),
             "the probe is still to be let through"
         );
 
@@ -12818,6 +12879,144 @@ pub(crate) mod tests {
             draws,
             "nothing drawn"
         );
+    }
+
+    /// The reports and the choices made for relay `url`: `(kind, raw probe)` and raw probes.
+    fn reports_and_choices_of(url: &str) -> (Vec<(&'static str, u64)>, Vec<u64>) {
+        let reports = RELAY_REPORTS
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(reported, _, _)| reported == url)
+            .map(|(_, kind, raw)| (*kind, *raw))
+            .collect();
+        let choices = RELAY_CHOICES
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(chosen, _)| chosen == url)
+            .map(|(_, raw)| *raw)
+            .collect();
+        (reports, choices)
+    }
+
+    /// The [`RelayProbe`] a choice hands out reaches that request's report unchanged, through
+    /// the real send loop: for a sealed answer (success), a failing status (failure) and a
+    /// refusal about the request (answered). A choice that gave no probe reports
+    /// [`RelayProbe::NONE`]. (The selector's own handling of late and stale probes is tested
+    /// in the crate, with simulated time.)
+    #[tokio::test]
+    async fn the_probe_of_a_choice_reaches_its_report_unchanged() {
+        for (kind, answer) in [
+            ("success", StatusCode::OK),
+            ("failure", StatusCode::SERVICE_UNAVAILABLE),
+            ("answered", StatusCode::CONFLICT),
+        ] {
+            for probing in [true, false] {
+                let relays = list_relays(&format!("probe-token-{kind}-{probing}"), 2);
+                let networks = testnet_with_relays(&relays);
+                let client = list_client(&networks, SLIPSTREAM_HTTP);
+                cache_fixture_key(&client).await;
+                if probing {
+                    // The first relay's hold has ended and is remembered: its next request is
+                    // its probe.
+                    RelaySelector::global().note_failure_at(
+                        &relays[0],
+                        std::time::Instant::now()
+                            .checked_sub(Duration::from_secs(61))
+                            .expect("an instant a minute ago"),
+                    );
+                }
+                // The second relay is paused for this client: every draw is the first.
+                RelayBackoff::global().note(&relays[1], Duration::from_secs(60));
+                serve_in_process_relay(&client, move |request| async move {
+                    if answer == StatusCode::OK {
+                        sealed_ok(&request.into_body().collect().await.unwrap().to_bytes())
+                    } else {
+                        bare_answer(answer)
+                    }
+                })
+                .await;
+                let result = client.round_trip(&test_request(), None, || {}).await;
+                assert_eq!(result.is_ok(), answer == StatusCode::OK, "{kind}");
+                let (reports, choices) = reports_and_choices_of(&relays[0]);
+                assert_eq!(choices.len(), 1, "{kind}/{probing}: one choice");
+                let handed_out = choices[0];
+                assert_eq!(
+                    handed_out != RelayProbe::NONE.to_raw(),
+                    probing,
+                    "{kind}/{probing}: the choice gave a probe exactly after a hold"
+                );
+                assert_eq!(
+                    reports,
+                    vec![(kind, handed_out)],
+                    "{kind}/{probing}: the report carries the probe the choice gave"
+                );
+            }
+        }
+    }
+
+    /// A request that moves before anything was sent carries the probe of the new choice to
+    /// its report, and the relay it could not reach is reported with its own.
+    #[tokio::test]
+    async fn a_move_reports_the_probe_of_the_new_choice() {
+        // The second relay's hold has ended, so whichever request reaches it first is its
+        // probe. The first draw takes either relay (both may take the request); retried with
+        // fresh relays until a request draws the unreachable first relay and moves.
+        for attempt in 0..40 {
+            let closed = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+            let port = closed.local_addr().expect("address").port();
+            drop(closed);
+            let relays = vec![
+                format!("https://127.0.0.1:{port}/relay"),
+                format!("https://relay-b-probe-move-{attempt}.invalid/relay"),
+            ];
+            let networks = testnet_with_relays(&relays);
+            let client = list_client(&networks, SLIPSTREAM_HTTP);
+            cache_fixture_key(&client).await;
+            RelaySelector::global().note_failure_at(
+                &relays[1],
+                std::time::Instant::now()
+                    .checked_sub(Duration::from_secs(61))
+                    .expect("an instant a minute ago"),
+            );
+            serve_in_process_relay_at(&client, &relays[1], |request| async move {
+                sealed_ok(&request.into_body().collect().await.unwrap().to_bytes())
+            })
+            .await;
+            assert!(
+                client
+                    .round_trip(&test_request(), None, || {})
+                    .await
+                    .is_ok()
+            );
+            let (first_reports, first_choices) = reports_and_choices_of(&relays[0]);
+            let (second_reports, second_choices) = reports_and_choices_of(&relays[1]);
+            assert_eq!(second_choices.len(), 1, "the second relay is chosen once");
+            assert_ne!(
+                second_choices[0],
+                RelayProbe::NONE.to_raw(),
+                "as its probe after the hold"
+            );
+            assert_eq!(second_reports, vec![("success", second_choices[0])]);
+            let [first] = first_choices[..] else {
+                // Drawn the second relay at once: no move this time.
+                assert!(first_reports.is_empty());
+                continue;
+            };
+            assert_eq!(
+                first,
+                RelayProbe::NONE.to_raw(),
+                "the first relay had no hold"
+            );
+            assert_eq!(
+                first_reports,
+                vec![("failure", first)],
+                "with its own probe"
+            );
+            return;
+        }
+        panic!("the unreachable relay was never drawn first");
     }
 
     // The example configuration of the tests: RFC 2606 names, and the public keys of RFC 8032

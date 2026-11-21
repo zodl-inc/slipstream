@@ -102,7 +102,9 @@ workspace.
     (`choose_relay_for_where`, the criterion being the client's own pause of each relay, kept
     apart over Tor and outside it): a relay paused for this client is never drawn and never
     takes the probe after its hold. When no relay can take the request now, it fails locally,
-    nothing sent.
+    nothing sent. The `RelayProbe` each choice gives goes with that request to its report (the
+    `*_of_probe` forms and `note_answered_of`), so that a late report never ends a newer
+    probe; a request that moves before anything was sent takes the probe of its new choice.
   - An outer `400`, `409`, `413`, `415`, `422` or `426` through a relay of a list is reported as
     answered (it ends that relay's probe, neither a success nor a failure); the request is still
     refused and never sent again.
