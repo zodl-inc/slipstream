@@ -8305,7 +8305,8 @@ checksum = "29666d0abbfad1e3dc4dcf6144730dd3a3ab225bbbdac83319345b1b44ccfc1b"
 [[package]]
 name = "zodl-ohttp-client"
 version = "2.2.0"
-source = "git+https://github.com/zodl-inc/zodl-ohttp?rev=32bb16e6af4fbb1e3400380d3abf0e37e7c59cfc#32bb16e6af4fbb1e3400380d3abf0e37e7c59cfc"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5493df17374c0167352b77014df513b30233700ffe24a54f410040faea554e1b"
 dependencies = [
  "aes-gcm",
  "base64",
