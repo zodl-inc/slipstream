@@ -13040,6 +13040,16 @@ pub(crate) mod tests {
     /// an hour, signed with the RFC 8032 §7.1 TEST 2 key, the testnet signer of
     /// [`testnet_with_relays`] (its secret key is published in the RFC).
     fn testnet_envelope_signed_now(document: &[u8]) -> Vec<u8> {
+        let now = unix_now().unwrap();
+        testnet_envelope_signed_between(document, now - 60, now + 3600)
+    }
+
+    /// [`testnet_envelope_signed_now`] valid from `not_before` to `not_after`.
+    fn testnet_envelope_signed_between(
+        document: &[u8],
+        not_before: u64,
+        not_after: u64,
+    ) -> Vec<u8> {
         use base64::Engine as _;
         use ed25519_dalek::Signer as _;
         let secret: [u8; 32] = std::array::from_fn(|i| {
@@ -13060,8 +13070,6 @@ pub(crate) mod tests {
             TESTNET_SIGNING_KEY,
             "the testnet signer of the example configuration"
         );
-        let now = unix_now().unwrap();
-        let (not_before, not_after) = (now - 60, now + 3600);
         let mut message = b"zodl-ohttp-configs-v1".to_vec();
         message.push(0);
         message.extend_from_slice(b"testnet");
@@ -13590,5 +13598,96 @@ pub(crate) mod tests {
             lists.refresh(NetworkType::Main, Dialer::Direct).await,
             RefreshOutcome::NotDue
         );
+    }
+
+    /// The relay weights test vector of `zodl-ohttp-client` (its
+    /// `docs/relay-weights-test-vector.json`, copied unchanged).
+    fn relay_weights_vector() -> serde_json::Value {
+        serde_json::from_str(include_str!(
+            "../tests/fixtures/relay-weights-test-vector.json"
+        ))
+        .expect("the relay weights test vector")
+    }
+
+    /// `envelope` carrying `block` (raw JSON, as the gateway serves it) as its `relay_weights`
+    /// field. The envelope's signature does not cover the block, so it stays valid.
+    fn with_relay_weights(envelope: &[u8], block: &str) -> Vec<u8> {
+        let text = std::str::from_utf8(envelope).unwrap();
+        let open = text.strip_suffix('}').expect("a JSON object");
+        format!(r#"{open},"relay_weights":{block}}}"#).into_bytes()
+    }
+
+    /// A signed relay weights block in a real envelope is taken where the engine checks every
+    /// envelope ([`open_signed_keys`], through `verify_signed_config(&networks, ...)`), under an
+    /// `OhttpNetworks` built as the CLI and the SDKs build it, at the vector's `seq`. Without a
+    /// key the block is not taken, and a tampered block is ignored while the envelope still
+    /// opens.
+    #[test]
+    fn a_signed_relay_weights_block_is_taken_where_envelopes_are_checked() {
+        let vector = relay_weights_vector();
+        let field = |name: &str| vector[name].as_str().unwrap().to_owned();
+        let now = vector["seq"].as_u64().unwrap();
+        let relays = vector["relay_urls_canonical"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|url| url.as_str().unwrap())
+            .collect::<Vec<_>>()
+            .join(",");
+        let block = field("block_json");
+        let networks = |weights_key: &str| {
+            let testnet = OhttpConfig::new(OhttpConfigParams {
+                gateway_host: TESTNET_GATEWAY,
+                relay_url: &relays,
+                keys_dns_name: TESTNET_KEYS_DNS_NAME,
+                signing_pubkey: TESTNET_SIGNING_KEY,
+            })
+            .expect("the vector's relay list")
+            .with_relay_weights_key(weights_key)
+            .expect("the vector's relay weights key");
+            OhttpNetworks::new(None, Some(testnet)).expect("testnet only")
+        };
+        let envelope =
+            testnet_envelope_signed_between(&key_document(1, [0xCD; 32]), now - 3600, now + 3600);
+        let opens = |networks: &OhttpNetworks, block: &str| {
+            open_signed_keys(
+                networks,
+                &SLIPSTREAM,
+                &with_relay_weights(&envelope, block),
+                TESTNET_GATEWAY,
+                now,
+            )
+            .is_ok()
+        };
+        let weights_at_seq = |networks: &OhttpNetworks| {
+            networks
+                .get(Network::Testnet)
+                .unwrap()
+                .relay_weights_at(now)
+        };
+
+        // No relay weights key: the envelope opens and its block is not read.
+        let without = networks("");
+        assert!(opens(&without, &block));
+        assert_eq!(weights_at_seq(&without), RelayWeightsStatus::AppDefaults);
+
+        let with = networks(&field("public_key_hex"));
+
+        // A tampered block (other weights under the same signature): ignored, and the
+        // envelope still opens.
+        let tampered = block.replace(r#""weights":[70,30]"#, r#""weights":[30,70]"#);
+        assert_ne!(tampered, block);
+        assert!(opens(&with, &tampered));
+        assert_eq!(weights_at_seq(&with), RelayWeightsStatus::AppDefaults);
+
+        // The signed block: taken, with the vector's block id.
+        assert!(opens(&with, &block));
+        let RelayWeightsStatus::Block(held) = weights_at_seq(&with) else {
+            panic!("the signed block was not taken");
+        };
+        assert_eq!(held.id(), field("block_id"));
+        assert_eq!(held.weights(), [70, 30]);
+        // The configuration without a key still has the app's shares.
+        assert_eq!(weights_at_seq(&without), RelayWeightsStatus::AppDefaults);
     }
 }
