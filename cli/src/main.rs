@@ -2033,7 +2033,6 @@ mod tests {
         assert!(!error.contains("ohttp-gateway.example"), "{error}");
     }
 
-    /// A relay on the gateway host is refused whatever spelling of its address either side uses.
     /// Example relay weights keys (RFC 8032 test public keys), distinct from the signing keys
     /// of `MAINNET_JSON` and `TESTNET_JSON`.
     const MAINNET_WEIGHTS_KEY: &str =
@@ -2106,6 +2105,7 @@ mod tests {
         assert!(!error.contains(testnet_signing), "{error}");
     }
 
+    /// A relay on the gateway host is refused whatever spelling of its address either side uses.
     #[test]
     fn load_ohttp_config_refuses_a_relay_on_another_spelling_of_the_gateway_address() {
         let cases = [
