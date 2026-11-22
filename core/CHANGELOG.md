@@ -83,6 +83,13 @@ workspace.
 
 ### Changed
 
+- `zodl-ohttp-client` is updated to 2.5.0 (relay weights, no breaking change). A caller whose
+  `OhttpConfig` carries a relay weights key (`OhttpConfig::with_relay_weights_key`) gets the
+  signed relay weights block of the gateway's key-configuration envelope applied: envelopes are
+  checked with `verify_signed_config(&networks, ...)`, so a valid block is taken, and every relay
+  draw follows its weights while it is valid. Without a key nothing changes. `RelayWeights`,
+  `RelayWeightsKeyError` and `RelayWeightsStatus` are re-exported from `ohttp`. The CLI's
+  `--ohttp-config` file takes an optional `relay_weights_pubkey` per network.
 - `zodl-ohttp-client` is updated to 2.4.0 (see its changelog, sections "2.2.0" to "2.4.0",
   among them the one probe at a time after a relay's hold ends). A network's
   relay URL may now be a relay list (`https://relay-a.example/relay,https://relay-b.example/relay`),

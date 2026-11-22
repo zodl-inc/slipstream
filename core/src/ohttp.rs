@@ -95,7 +95,8 @@ use zodl_ohttp_client::{
 /// [`OhttpConfig`] (gateway host, relay URL, keys DNS name, signing key) for each network that
 /// has OHTTP on.
 pub use zodl_ohttp_client::{
-    ConfigError, ConfigField, OhttpConfig, OhttpConfigParams, OhttpNetworks,
+    ConfigError, ConfigField, OhttpConfig, OhttpConfigParams, OhttpNetworks, RelayWeights,
+    RelayWeightsKeyError, RelayWeightsStatus,
 };
 
 pub use third_party_hosts::{HOST_LIST_REFRESH_TIMEOUT, ThirdPartyHostLists};
