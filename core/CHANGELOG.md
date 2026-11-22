@@ -83,7 +83,9 @@ workspace.
 
 ### Changed
 
-- `zodl-ohttp-client` is updated to 2.5.0 (relay weights, no breaking change). A caller whose
+- `zodl-ohttp-client` is updated to 2.6.0 (relay weights from 2.5.0; 2.6.0 refuses a relay weights
+  key of the other network as `ConfigError::RelayWeightsKeyShared`, naming `relay_weights_pubkey`;
+  no breaking change). A caller whose
   `OhttpConfig` carries a relay weights key (`OhttpConfig::with_relay_weights_key`) gets the
   signed relay weights block of the gateway's key-configuration envelope applied: envelopes are
   checked with `verify_signed_config(&networks, ...)`, so a valid block is taken, and every relay

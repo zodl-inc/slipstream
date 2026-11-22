@@ -2102,6 +2102,8 @@ mod tests {
             with_weights_key(MAINNET_JSON, testnet_signing)
         ));
         let error = load_ohttp_config(Some(&path)).expect_err("shared key");
+        assert!(error.contains("mainnet"), "{error}");
+        assert!(error.contains("relay_weights_pubkey"), "{error}");
         assert!(!error.contains(testnet_signing), "{error}");
     }
 
