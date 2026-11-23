@@ -32,7 +32,7 @@ use crate::{
     connector::TorConn,
     enhance::{EnhanceStats, enhancement_connection, run_enhancement_lazily_isolated},
     error::SlipstreamError,
-    events::{PASS_UNIT_BLOCKS, PASS_UNIT_WORK, Progress},
+    events::{CATCH_UP_MIN_BLOCKS, PASS_UNIT_BLOCKS, PASS_UNIT_WORK, Progress},
     fetch::{FetchPlan, FetchStats, run_fetch},
     scan::{ScanStats, local_treestate_active, needs_server_boundary_state, scan_chunks},
     wallet_session::WalletSession,
@@ -300,6 +300,41 @@ pub(crate) fn update_pass_progress(
     }
 }
 
+/// One scheduling round's bookkeeping for a catch-up run (`Progress::catch_up_run_active`).
+///
+/// A catch-up is queued scan work while the wallet is not `recovering`. A run starts on a
+/// `first_round` (the first round after the scheduler is entered, or the open-time seed) when
+/// more than [`CATCH_UP_MIN_BLOCKS`] blocks are queued, and from then every round advances it
+/// until the queue is empty. While a run is active the snapshot reports the run's own reading,
+/// which climbs from 0 to 1000. A recovering round ends the run: a restore or an account
+/// backfill reports the session value.
+///
+/// `remaining_work` is the queued work in work units, or 0 when the round counts blocks.
+pub(crate) fn update_catch_up_progress(
+    p: &Progress,
+    recovering: bool,
+    first_round: bool,
+    remaining_blocks: u64,
+    remaining_work: u64,
+) {
+    if recovering {
+        p.end_catch_up_run();
+        return;
+    }
+    let (unit, remaining) = if remaining_work > 0 {
+        (PASS_UNIT_WORK, remaining_work)
+    } else {
+        (PASS_UNIT_BLOCKS, remaining_blocks)
+    };
+    if !p.catch_up_run_active() {
+        if first_round && remaining_blocks > CATCH_UP_MIN_BLOCKS {
+            p.begin_catch_up_run(unit, remaining);
+        }
+        return;
+    }
+    p.advance_catch_up_run(unit, remaining, first_round);
+}
+
 /// Carry a successful rewind boundary into the lifetime correction bound.
 fn record_continuity_scope(p: &Progress, at: u64) {
     // Completion evidence comes only from successful persistence. Scan counters
@@ -424,6 +459,16 @@ pub fn seed_progress_from_wallet(
             let _ = progress.work_scope_lower_bound(birthday, &pending, est);
         }
     }
+    // A wallet opened in the middle of a catch-up starts its catch-up run here, so the first
+    // snapshot already reads the run's own position. Same unit choice as the seed above.
+    let open_work = if work_seed.is_some() {
+        work_estimator
+            .as_ref()
+            .map_or(0, |est| remaining_work(est, &ranges))
+    } else {
+        0
+    };
+    update_catch_up_progress(progress, recovering, true, sum_remaining, open_work);
     tracing::info!(
         tip,
         birthday,
@@ -588,6 +633,9 @@ pub async fn run_to_completion(
     let work_estimator = session.build_work_estimator();
     // B1: Track work scanned so far in this pass (parallel to scanned_so_far_in_pass).
     let mut scanned_work_so_far_in_pass: u64 = 0;
+    // Catch-up run: true until the first scheduling round of THIS scheduler entry has run. A
+    // pass enters the scheduler once, and again after an endpoint failover.
+    let mut first_round = true;
     // [API v2 §4.4] The wallet's recovery ceiling, read once per pass: the snapshot's
     // `is_recovering` is true while any suggested range still starts below it (the restore
     // backfill window). A read failure degrades to "not recovering" rather than failing the
@@ -609,6 +657,10 @@ pub async fn run_to_completion(
             p.set_recovering(recovering);
         }
         let Some(range) = ranges.first() else {
+            // The queue is empty, so a catch-up run, if any, is over.
+            if let Some(ref p) = progress {
+                p.end_catch_up_run();
+            }
             info!("scan queue empty — sync complete");
             return Ok(report);
         };
@@ -646,7 +698,27 @@ pub async fn run_to_completion(
                 sum_remaining_work,
                 work_estimator.as_ref(),
             );
+            // The catch-up run's bookkeeping for this round. It reads the unit the call above
+            // fixed for the pass and the recovering flag set at the top of the loop.
+            update_catch_up_progress(
+                p,
+                p.recovering(),
+                first_round,
+                ranges
+                    .iter()
+                    .map(|r| {
+                        u64::from(r.block_range().end)
+                            .saturating_sub(u64::from(r.block_range().start))
+                    })
+                    .sum(),
+                if p.pass_unit_is_work() {
+                    sum_remaining_work
+                } else {
+                    0
+                },
+            );
         }
+        first_round = false;
 
         // block_range() returns a Range<BlockHeight> where .end is END-EXCLUSIVE
         // (standard Rust Range semantics, confirmed at zcash_client_backend-0.22.0/src/data_api/scanning.rs:62).
@@ -4128,6 +4200,7 @@ mod tests {
             .expect("persisted Historic work");
         let p = Progress::default();
         seed_progress_from_wallet(&p, &s).expect("persisted work seed");
+        p.end_catch_up_run(); // this test reads the session floor, not the catch-up run
         assert_eq!(p.floor_unit(), PASS_UNIT_WORK);
         let before = derive_snapshot(&p, SyncState::Idle).progress_permille;
         conn.execute(
@@ -4166,6 +4239,62 @@ mod tests {
             derive_snapshot(&p, SyncState::Syncing).progress_permille,
             before
         );
+    }
+
+    /// A wallet opened in the middle of a catch-up (not recovering, more than
+    /// `CATCH_UP_MIN_BLOCKS` queued) starts its catch-up run at open: the first snapshot reads
+    /// the run's 0 while the session floor underneath keeps its seeded value.
+    #[test]
+    fn seed_starts_a_catch_up_run_for_a_wallet_opened_mid_catch_up() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let s = wallet_with_work_seed(&dir);
+        let conn = rusqlite::Connection::open(dir.path().join("data.db")).expect("side conn");
+        conn.execute(
+            "UPDATE scan_queue SET block_range_end=680001 WHERE priority=10",
+            [],
+        )
+        .expect("persist partially scanned coverage");
+        conn.execute("INSERT INTO scan_queue (block_range_start, block_range_end, priority) VALUES (680001, 700001, 20)", [])
+            .expect("persisted Historic work");
+        let p = Progress::default();
+        seed_progress_from_wallet(&p, &s).expect("seed");
+        assert!(!p.recovering());
+        assert!(p.catch_up_run_active());
+        assert_eq!(derive_snapshot(&p, SyncState::Idle).progress_permille, 0);
+        assert!(
+            p.progress_permille_floor
+                .load(std::sync::atomic::Ordering::Relaxed)
+                > 0,
+            "the session floor is still seeded underneath"
+        );
+    }
+
+    /// A synced wallet (nothing queued) starts no run at open and reads 1000 as before.
+    #[test]
+    fn seed_starts_no_catch_up_run_for_a_synced_wallet() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let s = wallet_with_work_seed(&dir);
+        let p = Progress::default();
+        seed_progress_from_wallet(&p, &s).expect("seed");
+        assert!(!p.catch_up_run_active());
+        assert_eq!(derive_snapshot(&p, SyncState::Idle).progress_permille, 1000);
+    }
+
+    /// A recovering wallet (a restore in flight) starts no run at open.
+    #[test]
+    fn seed_starts_no_catch_up_run_while_recovering() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let tip = 700_000u64;
+        let s = wallet_with_account(&dir, tip);
+        {
+            let conn = rusqlite::Connection::open(dir.path().join("data.db")).expect("side conn");
+            conn.execute("UPDATE accounts SET recover_until_height = ?1", [tip])
+                .expect("set recover_until");
+        }
+        let p = Progress::default();
+        seed_progress_from_wallet(&p, &s).expect("seed");
+        assert!(p.recovering());
+        assert!(!p.catch_up_run_active());
     }
 
     /// A wallet with NO accounts seeds nothing — the zero snapshot is already truthful.
@@ -4442,4 +4571,246 @@ fn unit_guard_one_directional() {
             .load(std::sync::atomic::Ordering::Relaxed),
         300
     );
+}
+
+#[cfg(test)]
+mod catch_up_progress_tests {
+    use super::*;
+    use crate::ffi_handle::{SyncState, derive_snapshot};
+
+    const BIRTHDAY: u64 = 2_300_000;
+    const PRIOR_TIP: u64 = 3_300_000;
+    /// One week of blocks at 75 s.
+    const WEEK: u64 = 8_064;
+
+    /// A wallet that was synced to `PRIOR_TIP` when it was last closed: the open-time seed
+    /// leaves the session floor at 1000.
+    fn synced_at_close() -> Progress {
+        let p = Progress::default();
+        p.set_chain_tip(PRIOR_TIP);
+        let _ = p.permille_floor(
+            global_floor_permille(PRIOR_TIP, Some(BIRTHDAY), 0).unwrap(),
+            PASS_UNIT_BLOCKS,
+        );
+        p
+    }
+
+    /// One scheduling round the way `run_to_completion` runs it, with the last `gap` blocks
+    /// below the tip queued.
+    fn round(
+        p: &Progress,
+        scanned_so_far: &mut u64,
+        recovering: bool,
+        first_round: bool,
+        gap: u64,
+    ) {
+        let tip = p.chain_tip();
+        let pending: Vec<_> = std::iter::once((tip + 1 - gap)..(tip + 1)).collect();
+        p.set_recovering(recovering);
+        update_pass_progress(p, scanned_so_far, &pending, Some(BIRTHDAY), &mut 0, 0, None);
+        update_catch_up_progress(p, recovering, first_round, gap, 0);
+    }
+
+    fn reading(p: &Progress) -> u16 {
+        derive_snapshot(p, SyncState::Syncing).progress_permille
+    }
+
+    #[test]
+    fn a_week_long_catch_up_reads_from_zero_to_a_thousand() {
+        let p = synced_at_close();
+        assert_eq!(derive_snapshot(&p, SyncState::Idle).progress_permille, 1000);
+        p.begin_pass();
+        assert_eq!(
+            reading(&p),
+            1000,
+            "before the first scheduling round the gap is unknown"
+        );
+        p.set_chain_tip(PRIOR_TIP + WEEK);
+        round(&p, &mut 0, false, true, WEEK);
+        let mut done = 0u64;
+        let mut readings = Vec::new();
+        for percent in [0u64, 25, 50, 75, 100] {
+            let target = WEEK * percent / 100;
+            p.add_fetched(target - done);
+            p.add_scanned(target - done);
+            done = target;
+            readings.push(reading(&p));
+        }
+        assert_eq!(readings, [0, 250, 500, 750, 1000]);
+    }
+
+    #[test]
+    fn a_hundred_blocks_keep_the_session_floor_and_one_more_starts_a_run() {
+        let p = synced_at_close();
+        p.begin_pass();
+        p.set_chain_tip(PRIOR_TIP + CATCH_UP_MIN_BLOCKS);
+        round(&p, &mut 0, false, true, CATCH_UP_MIN_BLOCKS);
+        assert!(!p.catch_up_run_active());
+        assert_eq!(reading(&p), 1000);
+
+        let p = synced_at_close();
+        p.begin_pass();
+        p.set_chain_tip(PRIOR_TIP + CATCH_UP_MIN_BLOCKS + 1);
+        round(&p, &mut 0, false, true, CATCH_UP_MIN_BLOCKS + 1);
+        assert!(p.catch_up_run_active());
+        assert_eq!(reading(&p), 0);
+    }
+
+    #[test]
+    fn a_run_starts_only_on_a_first_round() {
+        let p = synced_at_close();
+        p.begin_pass();
+        p.set_chain_tip(PRIOR_TIP + WEEK);
+        round(&p, &mut 0, false, false, WEEK);
+        assert!(!p.catch_up_run_active());
+        assert_eq!(reading(&p), 1000);
+    }
+
+    #[test]
+    fn a_recovering_pass_starts_no_run_and_ends_an_active_one() {
+        let p = synced_at_close();
+        p.begin_pass();
+        p.set_chain_tip(PRIOR_TIP + WEEK);
+        round(&p, &mut 0, true, true, WEEK);
+        assert!(!p.catch_up_run_active());
+        assert_eq!(
+            reading(&p),
+            1000,
+            "a recovering pass reports the session value"
+        );
+
+        let p = synced_at_close();
+        p.begin_pass();
+        p.set_chain_tip(PRIOR_TIP + WEEK);
+        let mut scanned_so_far = 0u64;
+        round(&p, &mut scanned_so_far, false, true, WEEK);
+        assert!(p.catch_up_run_active());
+        round(&p, &mut scanned_so_far, true, false, WEEK);
+        assert!(!p.catch_up_run_active());
+    }
+
+    #[test]
+    fn a_second_pass_resumes_the_run_and_never_reads_lower() {
+        let p = synced_at_close();
+        p.begin_pass();
+        p.set_chain_tip(PRIOR_TIP + WEEK);
+        round(&p, &mut 0, false, true, WEEK);
+        // Pass 1 fetched 5/8 and scanned 1/8 of the gap, then was stopped.
+        p.add_fetched(WEEK * 5 / 8);
+        p.add_scanned(WEEK / 8);
+        assert_eq!(reading(&p), 375);
+        // Pass 2: the scanned eighth was committed, so 7/8 of the gap is left.
+        p.begin_pass();
+        assert_eq!(reading(&p), 375, "held between the passes");
+        let left = WEEK * 7 / 8;
+        round(&p, &mut 0, false, true, left);
+        assert_eq!(
+            reading(&p),
+            375,
+            "the run position is 125; the reading holds at its high"
+        );
+        p.add_fetched(left);
+        assert_eq!(reading(&p), 562, "125 + 875 × 0.5");
+        p.add_scanned(left);
+        assert_eq!(reading(&p), 1000);
+    }
+
+    #[test]
+    fn a_re_entry_after_a_failover_takes_the_run_position_as_its_start() {
+        let p = synced_at_close();
+        p.begin_pass();
+        p.set_chain_tip(PRIOR_TIP + WEEK);
+        round(&p, &mut 0, false, true, WEEK);
+        p.add_fetched(WEEK / 2);
+        p.add_scanned(WEEK / 2);
+        assert_eq!(reading(&p), 500);
+        // The scheduler is entered again in the same pass (no begin_pass), half the gap left.
+        round(&p, &mut 0, false, true, WEEK / 2);
+        assert_eq!(reading(&p), 500);
+        p.add_fetched(WEEK / 4);
+        p.add_scanned(WEEK / 4);
+        assert_eq!(reading(&p), 750, "500 + 500 × 0.5");
+    }
+
+    #[test]
+    fn a_new_block_during_a_run_does_not_lower_the_reading() {
+        let p = synced_at_close();
+        p.begin_pass();
+        p.set_chain_tip(PRIOR_TIP + WEEK);
+        round(&p, &mut 0, false, true, WEEK);
+        p.add_fetched(WEEK / 2);
+        p.add_scanned(WEEK / 2);
+        assert_eq!(reading(&p), 500);
+        // The first half is credited and one new block arrived.
+        p.set_chain_tip(PRIOR_TIP + WEEK + 1);
+        round(&p, &mut (WEEK / 2), false, false, WEEK / 2 + 1);
+        assert_eq!(reading(&p), 500);
+    }
+
+    #[test]
+    fn after_a_run_ends_the_next_short_catch_up_reads_the_session_value() {
+        let p = synced_at_close();
+        p.begin_pass();
+        p.set_chain_tip(PRIOR_TIP + WEEK);
+        round(&p, &mut 0, false, true, WEEK);
+        p.add_fetched(WEEK);
+        p.add_scanned(WEEK);
+        assert_eq!(reading(&p), 1000);
+        // What the empty-queue branch of `run_to_completion` does.
+        p.end_catch_up_run();
+        assert_eq!(derive_snapshot(&p, SyncState::Done).progress_permille, 1000);
+        // The pass for one new block.
+        p.begin_pass();
+        p.set_chain_tip(PRIOR_TIP + WEEK + 1);
+        round(&p, &mut 0, false, true, 1);
+        assert!(!p.catch_up_run_active());
+        assert_eq!(reading(&p), 1000);
+    }
+
+    #[test]
+    fn work_units_count_the_run_when_the_round_has_them() {
+        let p = Progress::default();
+        update_catch_up_progress(&p, false, true, 500, 40_000);
+        assert!(p.catch_up_run_active());
+        update_catch_up_progress(&p, false, false, 250, 10_000);
+        assert_eq!(
+            p.catch_up_reading(0),
+            Some(750),
+            "30,000 of 40,000 work units are done"
+        );
+    }
+
+    /// The empty-queue branch of `run_to_completion` ends the catch-up run. A wallet with no
+    /// accounts has an empty scan queue, so the call returns before any network use.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_empty_scan_queue_ends_the_catch_up_run() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("data.db");
+        let mut session =
+            WalletSession::open(zcash_protocol::consensus::Network::MainNetwork, &path)
+                .expect("open wallet");
+        let config = EngineConfig::new(
+            crate::Network::MainNetwork,
+            path.clone(),
+            crate::config::Endpoint {
+                host: "localhost".into(),
+                port: 9067,
+                tls: false,
+            },
+            crate::ohttp::OhttpNetworks::default(),
+        );
+        let progress = Arc::new(Progress::default());
+        progress.begin_catch_up_run(PASS_UNIT_BLOCKS, WEEK);
+        let mut skipped_keys = HashSet::new();
+        run_to_completion(
+            &config,
+            &mut session,
+            Some(Arc::clone(&progress)),
+            &mut skipped_keys,
+            None,
+        )
+        .await
+        .expect("empty queue");
+        assert!(!progress.catch_up_run_active());
+    }
 }
