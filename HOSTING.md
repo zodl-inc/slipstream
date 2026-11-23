@@ -292,7 +292,7 @@ ones that were already fixed.
   as the queued work is fetched and scanned, also once fewer than 100 blocks are left. It
   **never regresses within one catch-up**, and it continues across stop and start on the same
   handle. A new handle starts again from 0 for the work that is left, and so does a resume
-  that finds more than 100 blocks beyond the work the catch-up began with (a long stop).
+  after a stop during which more than 100 new blocks arrived (about two hours).
 - **A shorter catch-up** (100 blocks or fewer, which includes the pass for every new block)
   keeps reading ~1000, so there is no 0% flash.
 
