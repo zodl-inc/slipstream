@@ -663,6 +663,8 @@ pub fn derive_snapshot(p: &crate::events::Progress, state: SyncState) -> FfiSlip
         };
         // A catch-up run reports its own reading instead: the pass-local share stretched from
         // the run's position at the latest first round. Done always reports the session 1000.
+        // Both values are clamped to 1000 (the run's fold and `permille_floor`), so `as u16`
+        // is lossless.
         let progress_permille = match state {
             SyncState::Done => session_permille,
             _ => p

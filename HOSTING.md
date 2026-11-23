@@ -284,11 +284,15 @@ ones that were already fixed.
   when the scan scope *expands* (an account with an older birthday is imported, a rewind
   re-grows the queue) the floor **re-baselines itself** so the re-scan reads as a genuine
   climb.
-- **Catch-up** (`is_recovering` = 0 and more than 100 blocks queued, `CATCH_UP_MIN_BLOCKS`):
-  the catch-up's own progress. It starts at 0 and climbs to 1000 as the queued work is
-  fetched and scanned. It **never regresses within one catch-up**, and it continues across
-  stop and start on the same handle. A new handle starts again from 0 for the work that is
-  left.
+  This case relies on the wallet's accounts carrying a recovery height (`recover_until`); for
+  an account created without one, a restore or an import's backfill reads as a catch-up.
+- **Catch-up** (`is_recovering` = 0, and more than 100 blocks queued, `CATCH_UP_MIN_BLOCKS`,
+  when a pass's first scheduling round or `open()` looks at the queue; that includes a rewind
+  above the recovery height): the catch-up's own progress. It starts at 0 and climbs to 1000
+  as the queued work is fetched and scanned, also once fewer than 100 blocks are left. It
+  **never regresses within one catch-up**, and it continues across stop and start on the same
+  handle. A new handle starts again from 0 for the work that is left, and so does a resume
+  that finds more than 100 blocks beyond the work the catch-up began with (a long stop).
 - **A shorter catch-up** (100 blocks or fewer, which includes the pass for every new block)
   keeps reading ~1000, so there is no 0% flash.
 

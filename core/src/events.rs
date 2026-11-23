@@ -139,10 +139,9 @@ pub struct Progress {
     /// the floor, so that session value NEVER regresses while the handle lives (subsumes the
     /// SDK's monotonicRecoveryProgress floor and its warm-start seeding: a follow-up pass of
     /// 100 blocks or fewer holds the prior high-water mark instead of flashing back to 0%).
-    /// The blend stretches the pass-local
-    /// ratio of fetched+scanned blocks between the pass's starting GLOBAL position (see
-    /// [`Progress::pass_start_permille`]) and 1000, instead of the raw `scanned / pass_total`
-    /// ratio this field used to be fed directly.
+    /// The blend stretches the pass-local ratio of fetched+scanned blocks between the pass's
+    /// starting GLOBAL position (see [`Progress::pass_start_permille`]) and 1000, instead of
+    /// the raw `scanned / pass_total` ratio this field used to be fed directly.
     /// A catch-up run (see `catch_up_total`) reports its own reading in the snapshot while it
     /// is active; this floor keeps being folded underneath.
     pub progress_permille_floor: AtomicU64,
@@ -718,7 +717,8 @@ impl Progress {
     }
 
     /// Fold `raw` (0..=1000) into the session-monotonic floor and return the floor.
-    /// fetch_max keeps reported progress from ever regressing while the handle lives.
+    /// fetch_max keeps this session value from ever regressing while the handle lives (a
+    /// catch-up run reports its own reading instead; see [`Progress::catch_up_reading`]).
     /// Promotes floor_unit only when the floor advances, retaining WORK provenance across
     /// BLOCKS fallback readings.
     #[inline]
@@ -1266,10 +1266,15 @@ impl Progress {
     ///
     /// The generation is loaded FIRST, with `Acquire`, before the total and the start. It
     /// pairs with the `Release` store in `begin_catch_up_run` (every later write to the floor
-    /// is a compare-exchange, which carries that release on), so a reader that sees a run's
+    /// within this run is a
+    /// compare-exchange, which carries that release on), so a reader that sees a run's
     /// generation also sees that run's start. If a new run begins after that load, the fold
     /// below sees another generation and stores nothing. Either way a reading computed from an
     /// earlier run's start never reaches a later run's floor.
+    ///
+    /// `pass_permille` is computed by the caller from the pass counters, which carry no run
+    /// generation: a poll that races a first round can stretch a share computed before that
+    /// round from the new start. The floor then holds that reading until the work passes it.
     pub fn catch_up_reading(&self, pass_permille: u64) -> Option<u64> {
         let generation =
             self.catch_up_floor.load(Ordering::Acquire) >> Self::CATCH_UP_PERMILLE_BITS;
