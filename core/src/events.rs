@@ -135,10 +135,11 @@ pub struct Progress {
     /// time the block download has kept failing at the same block — see [`Self::stall_secs`].
     pub last_progress_unix: AtomicU64,
     /// Session-monotonic progress floor in permille (0..=1000). The snapshot fetch-maxes
-    /// the pass's BLENDED progress into this and reports the floor, so reported progress
-    /// NEVER regresses while the handle lives (subsumes the SDK's monotonicRecoveryProgress
-    /// floor and its warm-start seeding: a follow-up catch-up pass holds the prior
-    /// high-water mark instead of flashing back to 0%). The blend stretches the pass-local
+    /// the pass's BLENDED progress into this and, while no catch-up run is active, reports
+    /// the floor, so that session value NEVER regresses while the handle lives (subsumes the
+    /// SDK's monotonicRecoveryProgress floor and its warm-start seeding: a follow-up pass of
+    /// 100 blocks or fewer holds the prior high-water mark instead of flashing back to 0%).
+    /// The blend stretches the pass-local
     /// ratio of fetched+scanned blocks between the pass's starting GLOBAL position (see
     /// [`Progress::pass_start_permille`]) and 1000, instead of the raw `scanned / pass_total`
     /// ratio this field used to be fed directly.

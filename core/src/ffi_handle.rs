@@ -575,9 +575,10 @@ pub fn derive_snapshot(p: &crate::events::Progress, state: SyncState) -> FfiSlip
             SyncState::Done => 3,
         };
         // ── API v2 derived fields (ENGINE_API_V2.md §4.4) ──
-        // Blessed progress: the pass blend folded into the session-monotonic floor (reported
-        // progress never regresses while the handle lives). Done folds 1000 into the floor so
-        // a later catch-up pass can't display below a completed pass's 100%.
+        // Blessed progress: the pass blend folded into the session-monotonic floor (that
+        // session value never regresses while the handle lives). Done folds 1000 into the
+        // floor so a later pass outside a catch-up run can't display below a completed pass's
+        // 100%. A catch-up run reports its own reading instead (see below).
         //
         // [h10] The pass-local ratio weighs downloaded and scanned blocks half each — a
         // resync's downloaded-but-not-yet-scanned blocks now move the reading instead of
