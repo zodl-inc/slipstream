@@ -1196,8 +1196,8 @@ impl Progress {
         self.catch_up_total.load(Ordering::Relaxed) != 0
     }
 
-    /// Begin a catch-up run of `total` work counted in `unit`. Call it only while no run is
-    /// active. The run's start and unit are stored first, then the floor with a new
+    /// Begin a catch-up run of `total` work counted in `unit`, replacing the active run, if
+    /// any. The run's start and unit are stored first, then the floor with a new
     /// generation (restarting at 0) with `Release`, and the total LAST: the total is what
     /// makes the run active. A reader that loads the new generation with `Acquire` therefore
     /// also sees this run's start and unit, so it can never fold an earlier run's reading
@@ -1218,6 +1218,17 @@ impl Progress {
     /// End the catch-up run, if any. The snapshot reports the session floor again.
     pub fn end_catch_up_run(&self) {
         self.catch_up_total.store(0, Ordering::Relaxed);
+    }
+
+    /// Whether a first scheduling round of the active run finds `remaining` work, counted in
+    /// `unit`, that exceeds the run's total by more than `margin` (in the same unit). Such a
+    /// round begins a new run instead of continuing this one: a long stop queued much more
+    /// work than the run began with. False when no run is active or `unit` is not the run's.
+    pub fn catch_up_run_outgrown(&self, unit: u64, remaining: u64, margin: u64) -> bool {
+        let total = self.catch_up_total.load(Ordering::Relaxed);
+        total != 0
+            && self.catch_up_unit.load(Ordering::Relaxed) == unit
+            && remaining > total.saturating_add(margin)
     }
 
     /// One scheduling round of an active run: `remaining` work is left, counted in `unit`.
@@ -2372,5 +2383,21 @@ mod catch_up_run_tests {
             "a stale generation folds nothing"
         );
         assert_eq!(p.catch_up_reading(0), Some(0));
+    }
+
+    #[test]
+    fn a_run_is_outgrown_only_by_more_than_the_margin_in_its_own_unit() {
+        let p = Progress::default();
+        assert!(
+            !p.catch_up_run_outgrown(PASS_UNIT_BLOCKS, 10_000, 100),
+            "no run is active"
+        );
+        p.begin_catch_up_run(PASS_UNIT_BLOCKS, 1_000);
+        assert!(!p.catch_up_run_outgrown(PASS_UNIT_BLOCKS, 1_100, 100));
+        assert!(p.catch_up_run_outgrown(PASS_UNIT_BLOCKS, 1_101, 100));
+        assert!(
+            !p.catch_up_run_outgrown(PASS_UNIT_WORK, 10_000, 100),
+            "another unit is never compared"
+        );
     }
 }

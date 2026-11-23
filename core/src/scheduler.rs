@@ -309,6 +309,11 @@ pub(crate) fn update_pass_progress(
 /// which climbs from 0 to 1000. A recovering round ends the run: a restore or an account
 /// backfill reports the session value.
 ///
+/// A first round that finds more than [`CATCH_UP_MIN_BLOCKS`] blocks of work beyond the active
+/// run's total begins a new run instead of continuing it: a long stop queued much more work
+/// than the run began with, and continuing would hold the run's earlier high reading for most
+/// of the new catch-up.
+///
 /// `remaining_work` is the queued work in work units, or 0 when the round counts blocks.
 pub(crate) fn update_catch_up_progress(
     p: &Progress,
@@ -331,6 +336,18 @@ pub(crate) fn update_catch_up_progress(
             p.begin_catch_up_run(unit, remaining);
         }
         return;
+    }
+    if first_round && remaining_blocks > CATCH_UP_MIN_BLOCKS {
+        // In work units the margin is the queue's average work for that many blocks.
+        let margin = if unit == PASS_UNIT_WORK {
+            remaining_work.saturating_mul(CATCH_UP_MIN_BLOCKS) / remaining_blocks.max(1)
+        } else {
+            CATCH_UP_MIN_BLOCKS
+        };
+        if p.catch_up_run_outgrown(unit, remaining, margin) {
+            p.begin_catch_up_run(unit, remaining);
+            return;
+        }
     }
     p.advance_catch_up_run(unit, remaining, first_round);
 }
@@ -4745,6 +4762,64 @@ mod catch_up_progress_tests {
         p.set_chain_tip(PRIOR_TIP + WEEK + 1);
         round(&p, &mut (WEEK / 2), false, false, WEEK / 2 + 1);
         assert_eq!(reading(&p), 500);
+    }
+
+    #[test]
+    fn a_resume_with_more_than_a_hundred_blocks_beyond_the_run_starts_a_new_run() {
+        let p = synced_at_close();
+        p.begin_pass();
+        p.set_chain_tip(PRIOR_TIP + WEEK);
+        round(&p, &mut 0, false, true, WEEK);
+        p.add_fetched(WEEK * 3 / 4);
+        p.add_scanned(WEEK * 3 / 4);
+        assert_eq!(reading(&p), 750);
+        // Stopped with a quarter left; the handle stays alive for another week.
+        p.begin_pass();
+        let left = WEEK / 4 + WEEK;
+        p.set_chain_tip(PRIOR_TIP + 2 * WEEK);
+        round(&p, &mut 0, false, true, left);
+        assert_eq!(reading(&p), 0, "a new run starts from 0");
+        p.add_fetched(left / 2);
+        p.add_scanned(left / 2);
+        assert_eq!(reading(&p), 500);
+    }
+
+    #[test]
+    fn a_resume_with_at_most_a_hundred_blocks_beyond_the_run_continues_it() {
+        let p = Progress::default();
+        update_catch_up_progress(&p, false, true, WEEK, 0);
+        update_catch_up_progress(&p, false, false, WEEK / 2, 0);
+        assert_eq!(p.catch_up_reading(0), Some(500));
+        update_catch_up_progress(&p, false, true, WEEK + CATCH_UP_MIN_BLOCKS, 0);
+        assert_eq!(
+            p.catch_up_reading(0),
+            Some(500),
+            "the same run, held at its high"
+        );
+
+        let p = Progress::default();
+        update_catch_up_progress(&p, false, true, WEEK, 0);
+        update_catch_up_progress(&p, false, false, WEEK / 2, 0);
+        update_catch_up_progress(&p, false, true, WEEK + CATCH_UP_MIN_BLOCKS + 1, 0);
+        assert_eq!(p.catch_up_reading(0), Some(0), "a new run");
+    }
+
+    #[test]
+    fn in_work_units_the_margin_is_the_queues_work_for_a_hundred_blocks() {
+        // 1,000 blocks priced at 40 work units each.
+        let p = Progress::default();
+        update_catch_up_progress(&p, false, true, 1_000, 40_000);
+        update_catch_up_progress(&p, false, false, 500, 20_000);
+        assert_eq!(p.catch_up_reading(0), Some(500));
+        // 100 more blocks at the same price: the margin is 4,000 work units.
+        update_catch_up_progress(&p, false, true, 1_100, 44_000);
+        assert_eq!(p.catch_up_reading(0), Some(500), "the same run");
+
+        let p = Progress::default();
+        update_catch_up_progress(&p, false, true, 1_000, 40_000);
+        update_catch_up_progress(&p, false, false, 500, 20_000);
+        update_catch_up_progress(&p, false, true, 1_101, 44_040);
+        assert_eq!(p.catch_up_reading(0), Some(0), "a new run");
     }
 
     #[test]
