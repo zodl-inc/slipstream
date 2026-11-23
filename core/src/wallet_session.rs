@@ -100,8 +100,10 @@ pub struct WalletSession {
     db_path: PathBuf,
 }
 
-fn wallet_err(context: &str, e: impl std::fmt::Display) -> SlipstreamError {
-    SlipstreamError::Wallet(format!("{context}: {e}"))
+/// A wallet error from the typed `e`, so a lock held by another connection becomes
+/// [`SlipstreamError::WalletBusy`] ([`SlipstreamError::wallet`]).
+fn wallet_err<E: std::error::Error + 'static>(context: &str, e: E) -> SlipstreamError {
+    SlipstreamError::wallet(context, &e)
 }
 
 /// The first subtree index to request for a pool whose store holds shards at `stored`

@@ -10,6 +10,18 @@ workspace.
 
 ## [Unreleased]
 
+### Added
+
+- `SlipstreamError::WalletBusy`: a wallet database operation failed because another
+  connection to the same database held SQLite's lock (`SQLITE_BUSY`, extended codes such as
+  `SQLITE_BUSY_SNAPSHOT` included, or `SQLITE_LOCKED`). It is told from the typed `rusqlite`
+  error, never from message text, and displays exactly as `SlipstreamError::Wallet` does
+  (`wallet db: <operation>: database is locked`). `SlipstreamError::wallet(context, &err)`
+  builds `WalletBusy` or `Wallet` from a typed wallet error; `is_wallet_busy()` tells it apart,
+  and `retries_pass()` is what the session's pass retry ladder now asks (`is_transient()` or
+  `is_wallet_busy()`). `is_transient()` and `counts_as_unreachable()` are unchanged: a busy
+  wallet is neither a transport failure nor a sign the server is unreachable.
+
 ### Changed
 
 - Migrated to `arti-client 0.44` and `tor-rtcompat 0.44`, and to `zcash_client_backend 0.25.0`
@@ -19,6 +31,15 @@ workspace.
 - MSRV is now 1.91.
 
 ### Fixed
+
+- A sync pass no longer fails as soon as the host writes to the wallet database from its own
+  connection while the pass writes (Linear MOB-1874). Upstream opens DEFERRED transactions that
+  read before they write, so a host commit between the two failed the pass at once with
+  `SQLITE_BUSY_SNAPSHOT`, which `busy_timeout` does not wait on; the first pass after a start
+  then surfaced `SyncState::Error(1)` and revived only after 15 s. Such a pass is now run again
+  on the bounded retry ladder a transport failure gets (5 s, then 15 s, three attempts in all)
+  for the initial pass, its revivals and every follow catch-up pass. Once those attempts are
+  spent, it is handled as before.
 
 - Tor connections no longer fail outright while the Tor consensus omits its
   `bandwidth-weights` line. With Arti 0.43 every guard then had zero weight and no circuit
