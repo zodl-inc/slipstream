@@ -277,12 +277,26 @@ first-N-seconds special cases; they solve a problem that no longer exists and re
 ones that were already fixed.
 
 ### 5.1 `progress_permille` — render it, never derive it
-0..=1000. Guarantees: **never regresses** while the handle lives; a synced wallet's
-catch-up starts ~1000 (no 0% flash); an interrupted restore **resumes at its true
-position**; when the scan scope *expands* (an account with an older birthday is imported,
-a rewind re-grows the queue) the floor **re-baselines itself** so the re-scan reads as a
-genuine 0→100% climb. Every height-ratio formula a host invents is wrong in at least one
-of those cases — that is why this field exists. `state == 3` forces 1000.
+0..=1000. It reports how far the engine is through what it is doing now.
+
+- **Restore, import, rewind below the recovery height** (`is_recovering` = 1): the wallet's
+  position in its whole history. An interrupted restore **resumes at its true position**;
+  when the scan scope *expands* (an account with an older birthday is imported, a rewind
+  re-grows the queue) the floor **re-baselines itself** so the re-scan reads as a genuine
+  climb.
+- **Catch-up** (`is_recovering` = 0 and more than 100 blocks queued, `CATCH_UP_MIN_BLOCKS`):
+  the catch-up's own progress. It starts at 0 and climbs to 1000 as the queued work is
+  fetched and scanned. It **never regresses within one catch-up**, and it continues across
+  stop and start on the same handle. A new handle starts again from 0 for the work that is
+  left.
+- **A shorter catch-up** (100 blocks or fewer, which includes the pass for every new block)
+  keeps reading ~1000, so there is no 0% flash.
+
+Two things a host must expect. After `open()` a wallet that was synced when it was last
+closed reads 1000 until the first scheduling round of the pass learns the gap, and then
+drops to the catch-up's low reading. And the value is not monotonic from one catch-up to the
+next. Every height-ratio formula a host invents is wrong in at least one of these cases —
+that is why this field exists. `state == 3` forces 1000.
 
 ### 5.2 `is_recovering` — the restore flag
 1 while queued scan work remains below the account's `recover_until` height (a restore or

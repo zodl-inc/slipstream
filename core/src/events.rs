@@ -142,6 +142,8 @@ pub struct Progress {
     /// ratio of fetched+scanned blocks between the pass's starting GLOBAL position (see
     /// [`Progress::pass_start_permille`]) and 1000, instead of the raw `scanned / pass_total`
     /// ratio this field used to be fed directly.
+    /// A catch-up run (see `catch_up_total`) reports its own reading in the snapshot while it
+    /// is active; this floor keeps being folded underneath.
     pub progress_permille_floor: AtomicU64,
     /// Catch-up run: total work of the run, counted in `catch_up_unit`. 0 means no run is
     /// active. A run is a catch-up of more than [`CATCH_UP_MIN_BLOCKS`] blocks on a wallet
