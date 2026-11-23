@@ -1225,9 +1225,10 @@ impl Progress {
         self.catch_up_total.store(0, Ordering::Relaxed);
     }
 
-    /// Blocks that arrived since the run's latest scheduling round, by the chain tip; 0 when the
-    /// tip went down. A first round that finds more than [`CATCH_UP_MIN_BLOCKS`] begins a new
-    /// run (see `scheduler::update_catch_up_progress`).
+    /// How far the chain tip has moved past the tip the run's latest scheduling round saw; 0
+    /// when the tip went down. The engine fetches the tip once per pass, so on a first round
+    /// this counts the blocks since the previous pass began. More than [`CATCH_UP_MIN_BLOCKS`]
+    /// begins a new run (see `scheduler::update_catch_up_progress`).
     pub fn catch_up_blocks_since_latest_round(&self) -> u64 {
         self.chain_tip()
             .saturating_sub(self.catch_up_tip.load(Ordering::Relaxed))

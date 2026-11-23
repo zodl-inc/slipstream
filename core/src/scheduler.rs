@@ -309,10 +309,12 @@ pub(crate) fn update_pass_progress(
 /// which climbs from 0 to 1000. A recovering round ends the run: a restore or an account
 /// backfill reports the session value.
 ///
-/// A first round after a stop during which more than [`CATCH_UP_MIN_BLOCKS`] new blocks arrived
-/// (by the chain tip; about two hours) begins a new run instead of continuing it: continuing
-/// would hold the run's earlier high reading for most of the new catch-up. A shorter stop, and
-/// a failover re-entry in the same pass, continue the run.
+/// A first round that finds the chain tip more than [`CATCH_UP_MIN_BLOCKS`] blocks (about two
+/// hours) above the tip the run's latest round saw begins a new run instead of continuing it:
+/// continuing would hold the run's earlier high reading for most of the new catch-up. The
+/// engine fetches the tip once per pass, so this counts the blocks since the stopped pass
+/// began, that pass's own running time included. A smaller gap, and a failover re-entry in the
+/// same pass, continue the run.
 ///
 /// `remaining_work` is the queued work in work units, or 0 when the round counts blocks.
 pub(crate) fn update_catch_up_progress(
@@ -4759,7 +4761,8 @@ mod catch_up_progress_tests {
         assert_eq!(reading(&p), 500);
     }
 
-    /// The review's case: a week's run stopped at 3/4 (2,016 blocks left), then a 5-day stop.
+    /// A week's run stopped at 3/4 (2,016 blocks left), then a 5-day stop: continuing would hold
+    /// 750 for most of the new catch-up.
     #[test]
     fn a_stop_that_brings_more_than_a_hundred_new_blocks_starts_a_new_run() {
         let p = synced_at_close();
@@ -4781,7 +4784,7 @@ mod catch_up_progress_tests {
     }
 
     #[test]
-    fn a_stop_that_brings_at_most_a_hundred_new_blocks_continues_the_run() {
+    fn a_stop_that_brings_a_hundred_new_blocks_continues_the_run_and_one_more_starts_a_new_one() {
         for (new_blocks, expected) in [(CATCH_UP_MIN_BLOCKS, 750), (CATCH_UP_MIN_BLOCKS + 1, 0)] {
             let p = synced_at_close();
             p.begin_pass();
@@ -4804,15 +4807,24 @@ mod catch_up_progress_tests {
         update_catch_up_progress(&p, false, true, 1_000, 40_000);
         update_catch_up_progress(&p, false, false, 500, 20_000);
         assert_eq!(p.catch_up_reading(0), Some(500));
-        p.set_chain_tip(1_000_100);
-        update_catch_up_progress(&p, false, true, 600, 24_000);
+        p.set_chain_tip(1_000_060);
+        update_catch_up_progress(&p, false, true, 560, 22_400);
+        p.set_chain_tip(1_000_120);
+        update_catch_up_progress(&p, false, true, 620, 24_800);
+        assert_eq!(
+            p.catch_up_reading(0),
+            Some(500),
+            "120 new blocks since the run began, 60 since its latest round: the same run"
+        );
+        p.set_chain_tip(1_000_220);
+        update_catch_up_progress(&p, false, true, 720, 28_800);
         assert_eq!(
             p.catch_up_reading(0),
             Some(500),
             "100 new blocks: the same run"
         );
-        p.set_chain_tip(1_000_201);
-        update_catch_up_progress(&p, false, true, 701, 28_040);
+        p.set_chain_tip(1_000_321);
+        update_catch_up_progress(&p, false, true, 821, 32_840);
         assert_eq!(
             p.catch_up_reading(0),
             Some(0),
