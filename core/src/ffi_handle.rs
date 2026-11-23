@@ -82,8 +82,12 @@ pub struct FfiSlipstreamSnapshot {
     /// built in: terminal states (Done / Error) force 0, so a dead pass can never wedge a
     /// host's "Restoring" UI.
     pub is_recovering: u8,
-    /// Blessed progress value, 0..=1000, session-monotonic (never regresses while the
-    /// handle lives). Done forces 1000. Replaces host-side % math.
+    /// Blessed progress value, 0..=1000. Done forces 1000. Replaces host-side % math.
+    ///
+    /// While a catch-up run is active (the wallet is not recovering and began the catch-up
+    /// with more than `CATCH_UP_MIN_BLOCKS` blocks queued) this is the run's own reading: 0 at
+    /// its start, 1000 when its work is done, never regressing within the run. Otherwise it is
+    /// the session value described next.
     ///
     /// Computed as a two-stage blend: the pass's own progress is `fetched_blocks` and
     /// `scanned_blocks`, each relative to the pass's per-round baseline and clamped to
@@ -92,7 +96,7 @@ pub struct FfiSlipstreamSnapshot {
     /// position when the pass began, or wherever the scan scope last expanded under it —
     /// up to 1000, so a resync's reading climbs from where the wallet already stood instead
     /// of restarting at 0. The stretched result is folded into the session-monotonic floor,
-    /// which only ever rises — the reason this field never regresses.
+    /// which only ever rises — the reason the session value never regresses.
     pub progress_permille: u16,
     /// Seconds without forward progress while state == Syncing; 0 otherwise — the longer of the
     /// time since the last progress and the time the block download has kept failing at the
@@ -649,10 +653,21 @@ pub fn derive_snapshot(p: &crate::events::Progress, state: SyncState) -> FfiSlip
         } else {
             unit
         };
-        let progress_permille = match state {
-            SyncState::Done => p.permille_floor(1000, unit_for_floor) as u16,
-            _ => p.permille_floor(raw_permille, unit_for_floor) as u16,
+        // The session value: the pass blend folded into the session-monotonic floor. It is
+        // computed, and the floor folded, on every snapshot, also while a catch-up run is
+        // active.
+        let session_permille = match state {
+            SyncState::Done => p.permille_floor(1000, unit_for_floor),
+            _ => p.permille_floor(raw_permille, unit_for_floor),
         };
+        // A catch-up run reports its own reading instead: the pass-local share stretched from
+        // the run's position at the latest first round. Done always reports the session 1000.
+        let progress_permille = match state {
+            SyncState::Done => session_permille,
+            _ => p
+                .catch_up_reading(pass_permille)
+                .unwrap_or(session_permille),
+        } as u16;
         // Fail-safe latch: terminal states force NOT-recovering regardless of the live flag —
         // a dead pass can never wedge a host's "Restoring" UI (previously Swift-side hardening).
         let is_recovering_u8 = match state {
@@ -1631,5 +1646,56 @@ mod tests {
             "quiescent once the pass has actually finished: {report:?}"
         );
         assert!(handle.unfinished_passes.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod catch_up_snapshot_tests {
+    use super::*;
+    use crate::events::{PASS_UNIT_BLOCKS, Progress};
+
+    #[test]
+    fn an_active_run_replaces_the_session_floor_in_the_snapshot() {
+        let p = Progress::default();
+        let _ = p.permille_floor(1000, PASS_UNIT_BLOCKS);
+        assert_eq!(
+            derive_snapshot(&p, SyncState::Syncing).progress_permille,
+            1000
+        );
+        p.begin_catch_up_run(PASS_UNIT_BLOCKS, 8_064);
+        assert_eq!(derive_snapshot(&p, SyncState::Syncing).progress_permille, 0);
+        assert_eq!(derive_snapshot(&p, SyncState::Idle).progress_permille, 0);
+        assert_eq!(
+            derive_snapshot(&p, SyncState::Error(1)).progress_permille,
+            0
+        );
+    }
+
+    #[test]
+    fn done_reports_a_thousand_even_while_a_run_is_active() {
+        let p = Progress::default();
+        p.begin_catch_up_run(PASS_UNIT_BLOCKS, 8_064);
+        assert_eq!(derive_snapshot(&p, SyncState::Done).progress_permille, 1000);
+    }
+
+    #[test]
+    fn the_session_floor_keeps_being_folded_under_an_active_run() {
+        let p = Progress::default();
+        p.begin_catch_up_run(PASS_UNIT_BLOCKS, 1_000);
+        p.set_pass_total(1_000);
+        p.set_pass_start_permille(900);
+        p.add_fetched(500);
+        p.add_scanned(500);
+        assert_eq!(
+            derive_snapshot(&p, SyncState::Syncing).progress_permille,
+            500,
+            "the run's reading: 0 + 1000 × 0.5"
+        );
+        p.end_catch_up_run();
+        assert_eq!(
+            derive_snapshot(&p, SyncState::Syncing).progress_permille,
+            950,
+            "the session value was folded underneath: 900 + 100 × 0.5"
+        );
     }
 }
