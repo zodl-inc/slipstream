@@ -1194,19 +1194,21 @@ impl Progress {
     }
 
     /// Begin a catch-up run of `total` work counted in `unit`. Call it only while no run is
-    /// active. The floor gets a new generation and restarts at 0. The total is stored LAST: it
-    /// is what makes the run active, so a reader that sees an active run also sees this run's
-    /// generation and start.
+    /// active. The run's start and unit are stored first, then the floor with a new
+    /// generation (restarting at 0) with `Release`, and the total LAST: the total is what
+    /// makes the run active. A reader that loads the new generation with `Acquire` therefore
+    /// also sees this run's start and unit, so it can never fold an earlier run's reading
+    /// under this run's generation.
     pub fn begin_catch_up_run(&self, unit: u64, total: u64) {
         let generation = (self.catch_up_floor.load(Ordering::Relaxed)
             >> Self::CATCH_UP_PERMILLE_BITS)
             .wrapping_add(1);
-        self.catch_up_floor.store(
-            generation << Self::CATCH_UP_PERMILLE_BITS,
-            Ordering::Relaxed,
-        );
         self.catch_up_start_permille.store(0, Ordering::Relaxed);
         self.catch_up_unit.store(unit, Ordering::Relaxed);
+        self.catch_up_floor.store(
+            generation << Self::CATCH_UP_PERMILLE_BITS,
+            Ordering::Release,
+        );
         self.catch_up_total.store(total.max(1), Ordering::Relaxed);
     }
 
@@ -1248,12 +1250,15 @@ impl Progress {
     /// the pass-local share of fetched and scanned work (0..=1000); the reading stretches it
     /// from the run's start up to 1000 and folds it into the run's floor.
     ///
-    /// The generation is read FIRST, before the total and the start. If a new run begins after
-    /// that read, the fold below sees another generation and stores nothing, so a reading
-    /// computed from an earlier run's start never reaches a later run's floor.
+    /// The generation is loaded FIRST, with `Acquire`, before the total and the start. It
+    /// pairs with the `Release` store in `begin_catch_up_run` (every later write to the floor
+    /// is a compare-exchange, which carries that release on), so a reader that sees a run's
+    /// generation also sees that run's start. If a new run begins after that load, the fold
+    /// below sees another generation and stores nothing. Either way a reading computed from an
+    /// earlier run's start never reaches a later run's floor.
     pub fn catch_up_reading(&self, pass_permille: u64) -> Option<u64> {
         let generation =
-            self.catch_up_floor.load(Ordering::Relaxed) >> Self::CATCH_UP_PERMILLE_BITS;
+            self.catch_up_floor.load(Ordering::Acquire) >> Self::CATCH_UP_PERMILLE_BITS;
         if self.catch_up_total.load(Ordering::Relaxed) == 0 {
             return None;
         }
