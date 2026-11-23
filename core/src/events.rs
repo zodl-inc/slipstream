@@ -161,6 +161,9 @@ pub struct Progress {
     /// changes when a run begins, so a reading computed for an earlier run can never be folded
     /// into a later one.
     catch_up_floor: AtomicU64,
+    /// Catch-up run: the chain tip at the run's latest scheduling round. Only the scheduler
+    /// writes and reads it.
+    catch_up_tip: AtomicU64,
     /// The pass's starting GLOBAL position in permille — the `global_floor_permille` seed
     /// recorded by the FIRST suggest round of the current pass (see
     /// [`Self::set_pass_start_permille_if_unset`]), or overwritten mid-pass when the scan
@@ -290,6 +293,7 @@ impl Default for Progress {
             catch_up_unit: AtomicU64::new(PASS_UNIT_UNSET),
             catch_up_start_permille: AtomicU64::new(0),
             catch_up_floor: AtomicU64::new(0),
+            catch_up_tip: AtomicU64::new(0),
             pass_start_permille: AtomicU64::new(u64::MAX),
             pass_base_fetched: AtomicU64::new(0),
             pass_base_scanned: AtomicU64::new(0),
@@ -1201,13 +1205,14 @@ impl Progress {
     /// generation (restarting at 0) with `Release`, and the total LAST: the total is what
     /// makes the run active. A reader that loads the new generation with `Acquire` therefore
     /// also sees this run's start and unit, so it can never fold an earlier run's reading
-    /// under this run's generation.
+    /// under this run's generation. It also remembers the chain tip as the run's latest round.
     pub fn begin_catch_up_run(&self, unit: u64, total: u64) {
         let generation = (self.catch_up_floor.load(Ordering::Relaxed)
             >> Self::CATCH_UP_PERMILLE_BITS)
             .wrapping_add(1);
         self.catch_up_start_permille.store(0, Ordering::Relaxed);
         self.catch_up_unit.store(unit, Ordering::Relaxed);
+        self.catch_up_tip.store(self.chain_tip(), Ordering::Relaxed);
         self.catch_up_floor.store(
             generation << Self::CATCH_UP_PERMILLE_BITS,
             Ordering::Release,
@@ -1220,15 +1225,12 @@ impl Progress {
         self.catch_up_total.store(0, Ordering::Relaxed);
     }
 
-    /// Whether a first scheduling round of the active run finds `remaining` work, counted in
-    /// `unit`, that exceeds the run's total by more than `margin` (in the same unit). Such a
-    /// round begins a new run instead of continuing this one: a long stop queued much more
-    /// work than the run began with. False when no run is active or `unit` is not the run's.
-    pub fn catch_up_run_outgrown(&self, unit: u64, remaining: u64, margin: u64) -> bool {
-        let total = self.catch_up_total.load(Ordering::Relaxed);
-        total != 0
-            && self.catch_up_unit.load(Ordering::Relaxed) == unit
-            && remaining > total.saturating_add(margin)
+    /// Blocks that arrived since the run's latest scheduling round, by the chain tip; 0 when the
+    /// tip went down. A first round that finds more than [`CATCH_UP_MIN_BLOCKS`] begins a new
+    /// run (see `scheduler::update_catch_up_progress`).
+    pub fn catch_up_blocks_since_latest_round(&self) -> u64 {
+        self.chain_tip()
+            .saturating_sub(self.catch_up_tip.load(Ordering::Relaxed))
     }
 
     /// One scheduling round of an active run: `remaining` work is left, counted in `unit`.
@@ -1237,7 +1239,8 @@ impl Progress {
     /// The total grows to `remaining` when more work appears than the run started with. A
     /// `unit` other than the run's restarts the total at `remaining`, so the position restarts
     /// at 0 while the floor keeps the reading. On a `first_round` the position becomes the
-    /// start the snapshot stretches from. The position is folded into the floor.
+    /// start the snapshot stretches from. The position is folded into the floor. The round
+    /// also remembers the chain tip.
     pub fn advance_catch_up_run(&self, unit: u64, remaining: u64, first_round: bool) -> u64 {
         let remaining_or_one = remaining.max(1);
         if self.catch_up_unit.load(Ordering::Relaxed) != unit {
@@ -1250,6 +1253,7 @@ impl Progress {
             .fetch_max(remaining_or_one, Ordering::Relaxed)
             .max(remaining_or_one);
         let position = total.saturating_sub(remaining).saturating_mul(1000) / total;
+        self.catch_up_tip.store(self.chain_tip(), Ordering::Relaxed);
         if first_round {
             self.catch_up_start_permille
                 .store(position, Ordering::Relaxed);
@@ -2391,18 +2395,24 @@ mod catch_up_run_tests {
     }
 
     #[test]
-    fn a_run_is_outgrown_only_by_more_than_the_margin_in_its_own_unit() {
+    fn blocks_since_the_latest_round_count_from_the_tip_the_run_last_saw() {
         let p = Progress::default();
-        assert!(
-            !p.catch_up_run_outgrown(PASS_UNIT_BLOCKS, 10_000, 100),
-            "no run is active"
-        );
+        p.set_chain_tip(5_000);
         p.begin_catch_up_run(PASS_UNIT_BLOCKS, 1_000);
-        assert!(!p.catch_up_run_outgrown(PASS_UNIT_BLOCKS, 1_100, 100));
-        assert!(p.catch_up_run_outgrown(PASS_UNIT_BLOCKS, 1_101, 100));
-        assert!(
-            !p.catch_up_run_outgrown(PASS_UNIT_WORK, 10_000, 100),
-            "another unit is never compared"
+        assert_eq!(p.catch_up_blocks_since_latest_round(), 0);
+        p.set_chain_tip(5_150);
+        assert_eq!(p.catch_up_blocks_since_latest_round(), 150);
+        p.advance_catch_up_run(PASS_UNIT_BLOCKS, 1_000, true);
+        assert_eq!(
+            p.catch_up_blocks_since_latest_round(),
+            0,
+            "every round remembers the tip"
+        );
+        p.set_chain_tip(5_100);
+        assert_eq!(
+            p.catch_up_blocks_since_latest_round(),
+            0,
+            "a lower tip counts as none"
         );
     }
 }
