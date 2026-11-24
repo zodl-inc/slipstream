@@ -145,6 +145,11 @@ const TOR_KEY_FETCH_RELAY_TIMEOUT: Duration = Duration::from_secs(20);
 /// back off alike from a relay that does not say for how long.
 const DEFAULT_RETRY_AFTER: Duration = Duration::from_secs(30);
 
+/// What a request refused locally with [`HttpsError::NoRelay`] is told to wait: no relay is
+/// paused, the relays this client may send to each have another request's probe out, and a
+/// probe is reported within seconds in the usual case (`RELAY_PROBE_WINDOW` bounds the rest).
+const NO_RELAY_RETRY: Duration = Duration::from_secs(2);
+
 /// The most that is read of an outer answer that is not a success (a relay or gateway error
 /// page), whatever ceiling the caller set for the sealed answer. Only its size is shown in the
 /// error, never its text. The status is the answer there, so a long error page is cut, never
@@ -295,7 +300,7 @@ struct SharedKeyId {
 }
 
 /// Every value of the configuration a client works under: its gateway's network and that
-/// network's gateway host, relay URL, keys DNS name and signing key. The cache keys hold the
+/// network's gateway host, relay URL, keys DNS name, signing key and relay weights key. The cache keys hold the
 /// values themselves (an [`OhttpConfig`] is not `Hash`), so that nothing cached under one
 /// configuration serves another, a key verified under another signer included. The Tor
 /// client's shared connections are kept with it too (`connector::TorConn`).
@@ -309,6 +314,9 @@ pub(crate) struct ConfigurationKey {
     relays: Vec<String>,
     keys_dns_name: String,
     signing_pubkey: [u8; 32],
+    /// The key that signs relay weights blocks, if one is configured: a client draws and checks
+    /// blocks under it, so a client built without it or with another must not be reused.
+    relay_weights_key: Option<[u8; 32]>,
 }
 
 /// Shows the network only, so that no log line or panic message can carry a configured value.
@@ -333,6 +341,7 @@ impl ConfigurationKey {
             relays: config.relays().iter().map(|r| r.url().to_owned()).collect(),
             keys_dns_name: config.keys_dns_name().to_owned(),
             signing_pubkey: config.signing_pubkey().to_bytes(),
+            relay_weights_key: config.relay_weights_key().map(|key| key.to_bytes()),
         })
     }
 }
@@ -1313,7 +1322,8 @@ enum HttpsError {
     RelayPaused(String),
     /// Not sent: no relay of the list can take the request now ([`OhttpClient::choose_relay`]
     /// found none that this client may send to and that is not kept for another request's
-    /// probe). The request fails locally.
+    /// probe). The request fails locally, told as a short rate limit
+    /// ([`NO_RELAY_RETRY`]): a local refusal, not a route failure.
     NoRelay(String),
     /// Not sent: the connection to the relay drawn from a relay list could not be made (TCP or
     /// TLS), so the request moves to another relay of the list, sealed afresh. At most once per
@@ -1996,6 +2006,17 @@ where
                 return Err(RoundTripError::RateLimited {
                     detail,
                     retry_after: None,
+                    relay: None,
+                });
+            }
+            // Local back-pressure, not a route failure: nothing was sent, and the request is
+            // refused only because other requests hold the relays' probes. Told as a short
+            // rate limit, which health does not record as an unreachable route and which the
+            // follow loop does not count towards a server switch.
+            Err(HttpsError::NoRelay(detail)) => {
+                return Err(RoundTripError::RateLimited {
+                    detail,
+                    retry_after: Some(NO_RELAY_RETRY),
                     relay: None,
                 });
             }
@@ -3316,12 +3337,26 @@ impl OhttpClient {
                     pick.note_last(index);
                     return Err(HttpsError::RelayPaused(relay_pause_message(wait)));
                 }
-                self.choose_relay().ok_or_else(|| {
-                    HttpsError::NoRelay(
-                        "no relay can take the request now (another request probes it): not sent"
-                            .into(),
-                    )
-                })?
+                match self.choose_relay() {
+                    Some(choice) => choice,
+                    None => {
+                        // The draw found nothing. With a relay paused for this client that is
+                        // its pause and the probes out, a rate limit like every relay being
+                        // paused (the shortest running pause). With only probes out, a local
+                        // refusal ([`HttpsError::NoRelay`]).
+                        return Err(match self.shortest_running_pause() {
+                            Some((index, wait)) => {
+                                pick.note_last(index);
+                                HttpsError::RelayPaused(relay_pause_message(wait))
+                            }
+                            None => HttpsError::NoRelay(
+                                "no relay can take the request now (another request probes it): \
+                                 not sent"
+                                    .into(),
+                            ),
+                        });
+                    }
+                }
             }
         };
         let Some(wait) = self.relay_paused(index) else {
@@ -3702,7 +3737,13 @@ impl OhttpClient {
             }
         };
         if !self.profile.outer.success.accepts(answer.status.as_u16()) {
-            if let Some(health) = health {
+            // A 429 is not classified: with a relay list the fetch goes on to another source,
+            // and how it ends (a key, every source rate limited, a transport failure, the
+            // caller's deadline) decides what is published. Classified as a rejected response
+            // it would outlive that.
+            if let Some(health) = health
+                && answer.status != StatusCode::TOO_MANY_REQUESTS
+            {
                 health.classify(classify_outer(answer.status));
             }
             return Err(RoundTripError::key_fetch_refused(
@@ -3899,6 +3940,14 @@ impl OhttpClient {
             }),
             None => Ok(()),
         }
+    }
+
+    /// The relay whose pause ends first among the relays paused for this client, and what is
+    /// left of it; `None` while no relay is paused.
+    fn shortest_running_pause(&self) -> Option<(usize, Duration)> {
+        (0..self.relay_count())
+            .filter_map(|index| Some((index, self.relay_paused(index)?)))
+            .min_by_key(|&(_, wait)| wait)
     }
 
     /// With every relay paused, the relay whose pause ends first and what is left of it; `None`
@@ -13175,6 +13224,218 @@ pub(crate) mod tests {
         );
     }
 
+    /// The relay-list key fetch whose first relay answers 429 and whose second relay (a closed
+    /// port) cannot be reached, with the DNS fallback refused: the call fails with the
+    /// transport failure, and that is the health published, not a rejected response.
+    #[tokio::test]
+    async fn a_key_fetch_429_then_a_transport_failure_publishes_the_transport_failure() {
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = closed.local_addr().expect("address").port();
+        drop(closed);
+        let relays = vec![
+            "https://relay-0-key-429-transport.invalid/relay".to_owned(),
+            format!("https://127.0.0.1:{port}/relay"),
+        ];
+        let networks = testnet_with_relays(&relays);
+        let client = list_client(&networks, SLIPSTREAM_HTTP);
+        let subscription = health_subscription(&client);
+        let dns_queries = refuse_dns_queries(&client).await;
+        serve_in_process_relay_at(&client, &relays[0], |_| async {
+            let mut response = bare_answer(StatusCode::TOO_MANY_REQUESTS);
+            response
+                .headers_mut()
+                .insert(header::RETRY_AFTER, HeaderValue::from_static("60"));
+            response
+        })
+        .await;
+        let error = client
+            .round_trip(&test_request(), None, || {})
+            .await
+            .expect_err("no key source answers with a key");
+        assert!(
+            matches!(error, RoundTripError::Transport(_)),
+            "the fetch ended with a transport failure: {error:?}"
+        );
+        assert_eq!(dns_queries.load(Ordering::SeqCst), DOH_RESOLVERS.len());
+        let observations = subscription.snapshot().observations;
+        assert!(
+            observations
+                .iter()
+                .any(|o| o.outcome == HealthOutcome::TransportUnavailable),
+            "{observations:?}"
+        );
+        assert!(
+            !observations.iter().any(|o| matches!(
+                o.outcome,
+                HealthOutcome::ResponseRejected | HealthOutcome::RateLimited { .. }
+            )),
+            "the 429 of another source does not decide the outcome: {observations:?}"
+        );
+    }
+
+    /// The first relay answers the key fetch 429 and the last, unbounded relay does not answer
+    /// before the caller's deadline: the health published is the deadline's, not a rejected
+    /// response.
+    #[tokio::test(start_paused = true)]
+    async fn a_key_fetch_429_then_the_callers_deadline_publishes_the_deadline() {
+        let relays = list_relays("key-429-deadline", 2);
+        let networks = testnet_with_relays(&relays);
+        let client = list_client(&networks, SLIPSTREAM_HTTP);
+        let subscription = health_subscription(&client);
+        for (i, relay) in relays.iter().enumerate() {
+            serve_in_process_relay_at(&client, relay, move |_| async move {
+                if i == 0 {
+                    let mut response = bare_answer(StatusCode::TOO_MANY_REQUESTS);
+                    response
+                        .headers_mut()
+                        .insert(header::RETRY_AFTER, HeaderValue::from_static("60"));
+                    response
+                } else {
+                    std::future::pending().await
+                }
+            })
+            .await;
+        }
+        let health = Arc::new(RequestHealth::new(&client));
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(60),
+            client.round_trip_observed(&test_request(), None, || {}, health.clone()),
+        )
+        .await;
+        assert!(outcome.is_err(), "the last relay never answers");
+        health.deadline(HealthStage::ResponseHead);
+        let observations = subscription.snapshot().observations;
+        assert!(
+            observations
+                .iter()
+                .any(|o| o.outcome == HealthOutcome::TransportUnavailable),
+            "{observations:?}"
+        );
+        assert!(
+            !observations.iter().any(|o| matches!(
+                o.outcome,
+                HealthOutcome::ResponseRejected | HealthOutcome::RateLimited { .. }
+            )),
+            "{observations:?}"
+        );
+    }
+
+    /// With a relay paused for this client and the other relay's probe out, a request is refused
+    /// as a rate limit (the running pause), not as a transport failure: nothing is sent, the
+    /// health published is not an unreachable route, and the error does not count as
+    /// unreachable.
+    #[tokio::test]
+    async fn a_request_with_a_relay_paused_and_the_others_probe_out_is_not_an_unreachable_route() {
+        let relays = list_relays("no-relay-paused", 2);
+        let networks = testnet_with_relays(&relays);
+        let client = list_client(&networks, SLIPSTREAM_HTTP);
+        cache_fixture_key(&client).await;
+        let subscription = health_subscription(&client);
+        let posts = Arc::new(AtomicUsize::new(0));
+        for relay in &relays {
+            let posts = posts.clone();
+            serve_in_process_relay_at(&client, relay, move |_| {
+                posts.fetch_add(1, Ordering::SeqCst);
+                async { bare_answer(StatusCode::SERVICE_UNAVAILABLE) }
+            })
+            .await;
+        }
+        // The first relay's hold has ended and another request took its probe; the second
+        // relay is paused for this client.
+        RelaySelector::global().note_failure_at(
+            &relays[0],
+            std::time::Instant::now()
+                .checked_sub(Duration::from_secs(61))
+                .expect("an instant a minute ago"),
+        );
+        RelayBackoff::global().note(&relays[1], Duration::from_secs(60));
+        let taken = client.choose_relay().expect("the probe of the first relay");
+        assert_eq!(taken.0, 0);
+        assert_ne!(taken.1, RelayProbe::NONE);
+
+        let error = client
+            .round_trip(&test_request(), None, || {})
+            .await
+            .expect_err("no relay can take the request");
+        assert!(
+            matches!(error, RoundTripError::RateLimited { .. }),
+            "{error:?}"
+        );
+        assert!(
+            !crate::error::SlipstreamError::from(error).counts_as_unreachable(),
+            "not counted towards a server switch"
+        );
+        assert_eq!(posts.load(Ordering::SeqCst), 0, "nothing was sent");
+        let observations = subscription.snapshot().observations;
+        assert!(
+            observations
+                .iter()
+                .any(|o| matches!(o.outcome, HealthOutcome::RateLimited { .. })),
+            "{observations:?}"
+        );
+        assert!(
+            !observations
+                .iter()
+                .any(|o| o.outcome == HealthOutcome::TransportUnavailable),
+            "{observations:?}"
+        );
+    }
+
+    /// With no relay paused and every relay's probe out, the request is refused locally
+    /// (`NoRelay`): a short rate limit, not an unreachable route.
+    #[tokio::test]
+    async fn a_request_with_every_probe_out_is_refused_locally_not_as_an_unreachable_route() {
+        let relays = list_relays("no-relay-probes", 2);
+        let networks = testnet_with_relays(&relays);
+        let client = list_client(&networks, SLIPSTREAM_HTTP);
+        cache_fixture_key(&client).await;
+        let subscription = health_subscription(&client);
+        let posts = Arc::new(AtomicUsize::new(0));
+        for relay in &relays {
+            let posts = posts.clone();
+            serve_in_process_relay_at(&client, relay, move |_| {
+                posts.fetch_add(1, Ordering::SeqCst);
+                async { bare_answer(StatusCode::SERVICE_UNAVAILABLE) }
+            })
+            .await;
+            RelaySelector::global().note_failure_at(
+                relay,
+                std::time::Instant::now()
+                    .checked_sub(Duration::from_secs(61))
+                    .expect("an instant a minute ago"),
+            );
+        }
+        // Two other requests hold both probes.
+        assert!(client.choose_relay().is_some());
+        assert!(client.choose_relay().is_some());
+        assert!(client.choose_relay().is_none(), "every probe is out");
+
+        let error = client
+            .round_trip(&test_request(), None, || {})
+            .await
+            .expect_err("no relay can take the request");
+        assert!(
+            matches!(error, RoundTripError::RateLimited { .. }),
+            "{error:?}"
+        );
+        assert!(
+            matches!(
+                error,
+                RoundTripError::RateLimited { retry_after: Some(wait), .. } if wait == NO_RELAY_RETRY
+            ),
+            "{error:?}"
+        );
+        assert!(!crate::error::SlipstreamError::from(error).counts_as_unreachable());
+        assert_eq!(posts.load(Ordering::SeqCst), 0, "nothing was sent");
+        let observations = subscription.snapshot().observations;
+        assert!(
+            !observations
+                .iter()
+                .any(|o| o.outcome == HealthOutcome::TransportUnavailable),
+            "{observations:?}"
+        );
+    }
+
     // The example configuration of the tests: RFC 2606 names, and the public keys of RFC 8032
     // §7.1 TEST 1 (mainnet) and TEST 2 (testnet) as signing keys.
     const MAINNET_GATEWAY: &str = "ohttp-gateway.example";
@@ -13392,6 +13653,48 @@ pub(crate) mod tests {
         };
         assert_ne!(key(&first), key(&second));
         assert_eq!(key(&first), key(&example_networks()));
+
+        // The relay weights key is part of the configuration too: none, one and another give
+        // three keys, three clients and three shared keys.
+        let weights_networks = |weights_key: &str| {
+            let testnet = OhttpConfig::new(OhttpConfigParams {
+                gateway_host: TESTNET_GATEWAY,
+                relay_url: TESTNET_RELAY,
+                keys_dns_name: TESTNET_KEYS_DNS_NAME,
+                signing_pubkey: TESTNET_SIGNING_KEY,
+            })
+            .expect("an example configuration")
+            .with_relay_weights_key(weights_key)
+            .expect("a relay weights key");
+            OhttpNetworks::new(None, Some(testnet)).expect("one network")
+        };
+        let (no_weights, weights_a, weights_b) = (
+            weights_networks(""),
+            weights_networks(MAINNET_SIGNING_KEY),
+            weights_networks(FIXTURE_SIGNING_KEY),
+        );
+        assert_ne!(key(&no_weights), key(&weights_a));
+        assert_ne!(key(&weights_a), key(&weights_b));
+        assert_eq!(key(&weights_a), key(&weights_networks(MAINNET_SIGNING_KEY)));
+        let weights_client = |networks: &OhttpNetworks| {
+            cached_or_new_client(
+                networks,
+                TESTNET_GATEWAY,
+                relay,
+                Dialer::Direct,
+                None,
+                SLIPSTREAM_HTTP,
+            )
+            .expect("client")
+        };
+        let (n, a, b) = (
+            weights_client(&no_weights),
+            weights_client(&weights_a),
+            weights_client(&weights_b),
+        );
+        assert!(!Arc::ptr_eq(&n, &a) && !Arc::ptr_eq(&a, &b) && !Arc::ptr_eq(&n, &b));
+        assert_ne!(n.shared_key(), a.shared_key());
+        assert_ne!(a.shared_key(), b.shared_key());
 
         let client = |networks: &OhttpNetworks| {
             cached_or_new_client(
