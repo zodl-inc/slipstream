@@ -56,7 +56,7 @@ and is oracle-gated. Note decryption, nullifier derivation, and tree hashing are
 | `probe.rs` | v0.7 P1: endpoint probing/racing across `EngineConfig.alternate_endpoints` — picks a healthy server before a pass and feeds the mid-pass failover loop. |
 | `throttle.rs` | v0.7 P0: local TCP throttle proxy (token bucket) — the test-only "weather machine" for simulating sick servers; never on a production path. |
 | `network.rs` | `SlipstreamNetwork` — custom consensus params / activation heights (CLI `--custom-heights`, `--network test`) for exercising Ironwood/NU6.3 against modified-parameter chains pre-activation. |
-| `error.rs` | `SlipstreamError` + `is_transient` (drives every transport retry decision) and `retries_pass` (the pass ladder: transient, or `WalletBusy`, a lock another connection held, classified from the typed SQLite error); `StoppedForWalletChange` ends a session quietly. |
+| `error.rs` | `SlipstreamError` + `is_transient` (drives every transport retry decision) and `WalletBusy` (a lock another connection held, classified from the typed SQLite error, carrying its `SqliteLock`; the pass ladder, `session::should_retry`, retries it with the transient variants); `StoppedForWalletChange` ends a session quietly. |
 
 `gpuhash/` (crate `zodl-slipstream-gpuhash`, cargo feature `gpu`, **default-off**) — wgpu Orchard Sinsemilla
 combine; byte-identical to `MerkleHashOrchard::combine` (KAT-gated). Released builds link zero wgpu.

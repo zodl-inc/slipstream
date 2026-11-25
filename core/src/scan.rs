@@ -1809,7 +1809,13 @@ mod tests {
                 SqliteClientError::DbError(busy),
             ),
         );
-        assert!(error.is_wallet_busy(), "got: {error:?}");
+        assert!(
+            matches!(
+                &error,
+                SlipstreamError::WalletBusy(busy) if busy.lock() == crate::error::SqliteLock::Busy
+            ),
+            "got: {error:?}"
+        );
         assert!(
             error
                 .to_string()

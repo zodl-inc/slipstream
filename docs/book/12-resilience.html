@@ -50,9 +50,9 @@
         <td>DB or scan logic error; retry would hit the same error</td>
       </tr>
       <tr>
-        <td><code>WalletBusy(String)</code></td>
+        <td><code>WalletBusy(WalletBusy)</code></td>
         <td>false</td>
-        <td>Another connection held SQLite's lock (<code>SQLITE_BUSY</code>, <code>SQLITE_BUSY_SNAPSHOT</code>, <code>SQLITE_LOCKED</code>, read from the typed error): not the transport's, but the pass-level retry runs the pass again (<code>retries_pass()</code>)</td>
+        <td>Another connection held SQLite's lock (<code>SQLITE_BUSY</code>, <code>SQLITE_BUSY_SNAPSHOT</code>, <code>SQLITE_LOCKED</code>, read from the typed error and kept as its <code>SqliteLock</code>): not the transport's, but the pass-level retry runs the pass again (<code>should_retry</code>)</td>
       </tr>
       <tr>
         <td><code>ScanContinuity{at}</code></td>
@@ -77,7 +77,7 @@
     </tbody>
   </table>
 
-  <p>This partition drives two separate retry systems: the per-fetch-chunk retry (reconnects on any Transport error at the worker level) and the pass-level retry (fires when <code>retries_pass() == true</code>: <code>is_transient()</code>, or a busy wallet database, <code>is_wallet_busy()</code>, MOB-1874). <code>ScanContinuity</code> being non-transient is intentional: it has its own dedicated recovery arm in the scheduler (chapter 10) and must never enter the pass-level retry path.</p>
+  <p>This partition drives two separate retry systems: the per-fetch-chunk retry (reconnects on any Transport error at the worker level) and the pass-level retry (<code>should_retry</code> fires for the <code>is_transient()</code> variants and for a busy wallet database, <code>WalletBusy</code>, MOB-1874). <code>ScanContinuity</code> being non-transient is intentional: it has its own dedicated recovery arm in the scheduler (chapter 10) and must never enter the pass-level retry path.</p>
 
   <h2>Three retry layers</h2>
 

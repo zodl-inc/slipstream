@@ -12,15 +12,15 @@ workspace.
 
 ### Added
 
-- `SlipstreamError::WalletBusy`: a wallet database operation failed because another
-  connection to the same database held SQLite's lock (`SQLITE_BUSY`, extended codes such as
-  `SQLITE_BUSY_SNAPSHOT` included, or `SQLITE_LOCKED`). It is told from the typed `rusqlite`
+- `SlipstreamError::WalletBusy(error::WalletBusy)`: a wallet database operation failed because
+  another connection to the same database held SQLite's lock (`SQLITE_BUSY`, extended codes such
+  as `SQLITE_BUSY_SNAPSHOT` included, or `SQLITE_LOCKED`). It is told from the typed `rusqlite`
   error, never from message text, and displays exactly as `SlipstreamError::Wallet` does
-  (`wallet db: <operation>: database is locked`). `SlipstreamError::wallet(context, &err)`
-  builds `WalletBusy` or `Wallet` from a typed wallet error; `is_wallet_busy()` tells it apart,
-  and `retries_pass()` is what the session's pass retry ladder now asks (`is_transient()` or
-  `is_wallet_busy()`). `is_transient()` and `counts_as_unreachable()` are unchanged: a busy
-  wallet is neither a transport failure nor a sign the server is unreachable.
+  (`wallet db: <operation>: database is locked`). `error::WalletBusy::lock()` returns which lock
+  it was, as `error::SqliteLock` (`Busy` or `Locked`, the primary result code).
+  `SlipstreamError::wallet(context, &err)` builds `WalletBusy` or `Wallet` from a typed wallet
+  error. `is_transient()` and `counts_as_unreachable()` are unchanged: a busy wallet is neither a
+  transport failure nor a sign the server is unreachable.
 - `ohttp::ThirdPartyHostLists`: the third-party hosts each configured gateway carries, as the
   gateway publishes them. It holds one `zodl-ohttp-client` 2.1.0 `ThirdPartyHosts` per configured
   network, each starting from the list the caller compiles in. `hosts(network)` is the list to

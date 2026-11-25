@@ -43,9 +43,16 @@ pub enum SlipstreamError {
     /// `WalletDb::transactionally` and `put_*_subtree_roots` open DEFERRED transactions that read
     /// before they write; when another connection commits between the two, SQLite in WAL mode
     /// fails the write at once with `SQLITE_BUSY_SNAPSHOT`, which `busy_timeout` never waits
-    /// on. See [`Self::is_wallet_busy`] for how a session handles it.
+    /// on.
+    ///
+    /// Not transient in the sense of [`Self::is_transient`] (that one is the transport's), and
+    /// never counted as unreachable ([`Self::counts_as_unreachable`]): the server is fine. The
+    /// session's pass retry ladder runs the pass again, with the same bounded attempts and
+    /// back-off as a transport failure, and keeps reporting `Syncing` meanwhile; once those
+    /// attempts are spent the error is handled as any other wallet error is (an initial pass
+    /// surfaces `Error(1)` and revives).
     #[error("wallet db: {0}")]
-    WalletBusy(String),
+    WalletBusy(WalletBusy),
 
     #[error("misbehaving server (invalid or out-of-range data in response)")]
     MisbehavingServer,
@@ -140,30 +147,10 @@ impl SlipstreamError {
         message: String,
         cause: &(dyn std::error::Error + 'static),
     ) -> Self {
-        if sqlite_busy(cause) {
-            SlipstreamError::WalletBusy(message)
-        } else {
-            SlipstreamError::Wallet(message)
+        match sqlite_busy(cause) {
+            Some(lock) => SlipstreamError::WalletBusy(WalletBusy::new(lock, message)),
+            None => SlipstreamError::Wallet(message),
         }
-    }
-
-    /// Returns `true` only for [`SlipstreamError::WalletBusy`]: a wallet write lost SQLite's lock
-    /// to another connection of the same database.
-    ///
-    /// Not transient in the sense of [`Self::is_transient`] (that one is the transport's), and
-    /// never counted as unreachable ([`Self::counts_as_unreachable`]): the server is fine. The
-    /// session's pass retry ladder runs the pass again ([`Self::retries_pass`]), with the same
-    /// bounded attempts and back-off as a transport failure; once those are spent the error is
-    /// handled as any other wallet error is (an initial pass surfaces `Error(1)` and revives).
-    pub fn is_wallet_busy(&self) -> bool {
-        matches!(self, SlipstreamError::WalletBusy(_))
-    }
-
-    /// Whether the session's bounded pass retry ladder runs a failed sync pass again: a transient
-    /// transport failure ([`Self::is_transient`]) or a busy wallet database
-    /// ([`Self::is_wallet_busy`]).
-    pub fn retries_pass(&self) -> bool {
-        self.is_transient() || self.is_wallet_busy()
     }
 
     /// Returns `true` for errors that reflect a transient transport-layer failure
@@ -174,8 +161,8 @@ impl SlipstreamError {
     /// - `Transport`       → **true**  (timeout / connect / stream stall — retry after reconnect)
     /// - `Config`          → false     (bad config; no amount of retrying fixes this)
     /// - `Wallet`          → false     (DB / scan logic error; retry would hit the same error)
-    /// - `WalletBusy`      → false     (not the transport's; the pass ladder still retries it, see
-    ///   [`Self::retries_pass`])
+    /// - `WalletBusy`      → false     (not the transport's; the session's pass ladder still
+    ///   retries it, see [`Self::WalletBusy`])
     /// - `ScanContinuity`  → false     (internally handled by the reorg recovery arm)
     /// - `Discontinuity`   → false     (fetch continuity bug; retry would loop)
     /// - `MisbehavingServer` → false   (bad proto / decode error; not a transport transient)
@@ -217,7 +204,46 @@ impl SlipstreamError {
     }
 }
 
-/// Whether `err`, or an error it wraps, is SQLite's busy or locked error: primary result code
+/// Which of SQLite's lock errors a wallet database operation failed with: its primary result
+/// code, read from the typed `rusqlite::Error`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SqliteLock {
+    /// `SQLITE_BUSY`, with every extended code (`SQLITE_BUSY_SNAPSHOT`, `SQLITE_BUSY_RECOVERY`,
+    /// `SQLITE_BUSY_TIMEOUT`): another connection held the lock, or committed after this
+    /// connection's read snapshot. The field case is `SQLITE_BUSY_SNAPSHOT`.
+    Busy,
+    /// `SQLITE_LOCKED`, with its extended codes (`SQLITE_LOCKED_SHAREDCACHE`): a lock conflict
+    /// inside the same connection or its shared cache.
+    Locked,
+}
+
+/// The payload of [`SlipstreamError::WalletBusy`]: which lock the wallet database operation lost
+/// ([`Self::lock`]), and the message it displays as, `<operation>: <SQLite's error>` — the text
+/// a [`SlipstreamError::Wallet`] would have carried.
+#[derive(Debug)]
+pub struct WalletBusy {
+    lock: SqliteLock,
+    message: String,
+}
+
+impl WalletBusy {
+    pub(crate) fn new(lock: SqliteLock, message: String) -> Self {
+        Self { lock, message }
+    }
+
+    /// Which SQLite lock error the operation failed with.
+    pub fn lock(&self) -> SqliteLock {
+        self.lock
+    }
+}
+
+impl std::fmt::Display for WalletBusy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+/// Which SQLite lock error `err`, or an error it wraps, is, if any: primary result code
 /// `SQLITE_BUSY` (with every extended code, `SQLITE_BUSY_SNAPSHOT` and `SQLITE_BUSY_RECOVERY`
 /// included) or `SQLITE_LOCKED`, read from the typed `rusqlite::Error`.
 ///
@@ -225,17 +251,18 @@ impl SlipstreamError {
 /// commitment-tree variants as a source, so those are opened here; the `ShardTreeError` and
 /// commitment-tree errors inside them do report theirs.
 #[cfg(feature = "zcash_client_sqlite")]
-pub(crate) fn sqlite_busy(err: &(dyn std::error::Error + 'static)) -> bool {
+pub(crate) fn sqlite_busy(err: &(dyn std::error::Error + 'static)) -> Option<SqliteLock> {
     use rusqlite::ErrorCode;
     use zcash_client_sqlite::error::SqliteClientError;
 
     let mut next = Some(err);
     while let Some(e) = next {
         if let Some(e) = e.downcast_ref::<rusqlite::Error>() {
-            return matches!(
-                e.sqlite_error_code(),
-                Some(ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked)
-            );
+            return match e.sqlite_error_code() {
+                Some(ErrorCode::DatabaseBusy) => Some(SqliteLock::Busy),
+                Some(ErrorCode::DatabaseLocked) => Some(SqliteLock::Locked),
+                _ => None,
+            };
         }
         if let Some(
             SqliteClientError::CommitmentTree(tree)
@@ -247,18 +274,26 @@ pub(crate) fn sqlite_busy(err: &(dyn std::error::Error + 'static)) -> bool {
         }
         next = e.source();
     }
-    false
+    None
 }
 
 /// Without the SQLite backend there is no SQLite error to find.
 #[cfg(not(feature = "zcash_client_sqlite"))]
-pub(crate) fn sqlite_busy(_err: &(dyn std::error::Error + 'static)) -> bool {
-    false
+pub(crate) fn sqlite_busy(_err: &(dyn std::error::Error + 'static)) -> Option<SqliteLock> {
+    None
 }
 
 #[cfg(test)]
 mod tests {
-    use super::SlipstreamError;
+    use super::{SlipstreamError, SqliteLock, WalletBusy};
+
+    /// The lock a `WalletBusy` carries, `None` for any other variant.
+    fn lock_of(error: &SlipstreamError) -> Option<SqliteLock> {
+        match error {
+            SlipstreamError::WalletBusy(busy) => Some(busy.lock()),
+            _ => None,
+        }
+    }
 
     #[test]
     fn discontinuity_displays_height_and_detail() {
@@ -302,15 +337,16 @@ mod tests {
 
     // ── a busy wallet database ───────────────────────────────────────────────
 
-    /// The pass ladder retries a busy wallet, but it is not the transport's: not transient (so
-    /// the per-request transport retries and the endless initial-pass retry never see it) and
-    /// never counted towards `EndpointUnreachable`.
+    /// A busy wallet is not the transport's: not transient (so the per-request transport retries
+    /// and the endless initial-pass retry never see it) and never counted towards
+    /// `EndpointUnreachable`. The session's pass ladder retries it (`session::should_retry`).
     #[test]
-    fn wallet_busy_retries_the_pass_but_is_neither_transient_nor_unreachable() {
-        let busy =
-            SlipstreamError::WalletBusy("put_sapling_subtree_roots: database is locked".into());
-        assert!(busy.is_wallet_busy());
-        assert!(busy.retries_pass());
+    fn wallet_busy_is_neither_transient_nor_unreachable() {
+        let busy = SlipstreamError::WalletBusy(WalletBusy::new(
+            SqliteLock::Busy,
+            "put_sapling_subtree_roots: database is locked".into(),
+        ));
+        assert_eq!(lock_of(&busy), Some(SqliteLock::Busy));
         assert!(!busy.is_transient());
         assert!(!busy.counts_as_unreachable());
         assert!(!busy.is_stop_for_wallet_change());
@@ -322,20 +358,16 @@ mod tests {
 
         let wallet =
             SlipstreamError::Wallet("put_sapling_subtree_roots: database is locked".into());
-        assert!(
-            !wallet.is_wallet_busy(),
+        assert_eq!(
+            lock_of(&wallet),
+            None,
             "a plain Wallet error is never reclassified by text"
         );
-        assert!(!wallet.retries_pass());
-
-        let transport = SlipstreamError::Transport("timeout".into());
-        assert!(transport.retries_pass());
-        assert!(!transport.is_wallet_busy());
     }
 
     #[cfg(feature = "zcash_client_sqlite")]
     mod sqlite {
-        use super::SlipstreamError;
+        use super::{SlipstreamError, SqliteLock, lock_of};
         use rusqlite::{Connection, ffi};
         use shardtree::error::ShardTreeError;
         use zcash_client_sqlite::error::SqliteClientError;
@@ -345,25 +377,27 @@ mod tests {
             rusqlite::Error::SqliteFailure(ffi::Error::new(code), None)
         }
 
-        /// Every busy or locked result code, extended codes included, is `WalletBusy`, through
-        /// each wrapper the wallet library puts around it; any other code is `Wallet`.
+        /// Every busy or locked result code, extended codes included, is `WalletBusy` carrying
+        /// its primary code's lock, through each wrapper the wallet library puts around it; any
+        /// other code is `Wallet`.
         #[test]
         fn busy_and_locked_codes_are_wallet_busy_through_every_wrapper() {
-            for code in [
-                ffi::SQLITE_BUSY,
-                ffi::SQLITE_BUSY_SNAPSHOT,
-                ffi::SQLITE_BUSY_RECOVERY,
-                ffi::SQLITE_BUSY_TIMEOUT,
-                ffi::SQLITE_LOCKED,
-                ffi::SQLITE_LOCKED_SHAREDCACHE,
+            for (code, lock) in [
+                (ffi::SQLITE_BUSY, SqliteLock::Busy),
+                (ffi::SQLITE_BUSY_SNAPSHOT, SqliteLock::Busy),
+                (ffi::SQLITE_BUSY_RECOVERY, SqliteLock::Busy),
+                (ffi::SQLITE_BUSY_TIMEOUT, SqliteLock::Busy),
+                (ffi::SQLITE_LOCKED, SqliteLock::Locked),
+                (ffi::SQLITE_LOCKED_SHAREDCACHE, SqliteLock::Locked),
             ] {
                 let bare = SlipstreamError::wallet("op", &failure(code));
-                assert!(bare.is_wallet_busy(), "rusqlite {code}: {bare:?}");
+                assert_eq!(lock_of(&bare), Some(lock), "rusqlite {code}: {bare:?}");
 
                 let client = SqliteClientError::DbError(failure(code));
                 let wrapped = SlipstreamError::wallet("op", &client);
-                assert!(
-                    wrapped.is_wallet_busy(),
+                assert_eq!(
+                    lock_of(&wrapped),
+                    Some(lock),
                     "SqliteClientError {code}: {wrapped:?}"
                 );
 
@@ -371,14 +405,22 @@ mod tests {
                 let tree: ShardTreeError<commitment_tree::Error> =
                     ShardTreeError::Storage(commitment_tree::Error::Query(failure(code)));
                 let roots = SlipstreamError::wallet("put_sapling_subtree_roots", &tree);
-                assert!(roots.is_wallet_busy(), "ShardTreeError {code}: {roots:?}");
+                assert_eq!(
+                    lock_of(&roots),
+                    Some(lock),
+                    "ShardTreeError {code}: {roots:?}"
+                );
 
                 // `SqliteClientError` does not report this one as its source.
                 let client_tree = SqliteClientError::CommitmentTree(ShardTreeError::Storage(
                     commitment_tree::Error::Query(failure(code)),
                 ));
                 let nested = SlipstreamError::wallet("op", &client_tree);
-                assert!(nested.is_wallet_busy(), "CommitmentTree {code}: {nested:?}");
+                assert_eq!(
+                    lock_of(&nested),
+                    Some(lock),
+                    "CommitmentTree {code}: {nested:?}"
+                );
             }
 
             for code in [
@@ -438,8 +480,7 @@ mod tests {
                 Some(ffi::SQLITE_BUSY_SNAPSHOT)
             );
             let error = SlipstreamError::wallet("put_sapling_subtree_roots", &failed);
-            assert!(error.is_wallet_busy(), "{error:?}");
-            assert!(error.retries_pass());
+            assert_eq!(lock_of(&error), Some(SqliteLock::Busy), "{error:?}");
             assert_eq!(
                 error.to_string(),
                 "wallet db: put_sapling_subtree_roots: database is locked"
@@ -487,7 +528,10 @@ mod tests {
             ),
             (SlipstreamError::Wallet("local".into()), false),
             (
-                SlipstreamError::WalletBusy("database is locked".into()),
+                SlipstreamError::WalletBusy(WalletBusy::new(
+                    SqliteLock::Busy,
+                    "database is locked".into(),
+                )),
                 false,
             ),
             (SlipstreamError::MisbehavingServer, false),
