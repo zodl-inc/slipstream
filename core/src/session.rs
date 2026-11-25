@@ -458,7 +458,11 @@ where
                     sleep_secs = sleep_dur.as_secs(),
                     "slipstream sync failed (transient) — retrying pass"
                 );
-                if let Some(r) = reporter.filter(|_| !reached_server) {
+                // Idle (Disconnected) is for a transport failure only. A busy wallet is retried on
+                // the same ladder but the server is reachable: it fails before the tip refresh
+                // (subtree roots, `update_chain_tip`), so `reached_server` alone would report it
+                // as Disconnected. It keeps Syncing through the sleep.
+                if let Some(r) = reporter.filter(|_| !reached_server && err.is_transient()) {
                     r.set_state(SyncState::Idle);
                 }
                 tokio::time::sleep(sleep_dur).await;
@@ -2053,6 +2057,38 @@ mod tests {
         .expect_err("non-transient surfaces");
         assert!(matches!(err, SlipstreamError::Wallet(_)));
         assert_eq!(attempts.get(), 1);
+        assert_eq!(r.state(), SyncState::Syncing);
+    }
+
+    /// A busy wallet is retried on the transport ladder, but it is not a connectivity problem:
+    /// it fails before the tip refresh (subtree roots, `update_chain_tip`) while the server is
+    /// reachable, so it keeps Syncing through the retry sleep and the next attempt — never Idle.
+    #[tokio::test(start_paused = true)]
+    async fn wallet_busy_keeps_syncing_through_the_retry() {
+        let r = reporter();
+        r.set_state(SyncState::Syncing);
+        let attempts = std::cell::Cell::new(0u32);
+        let started = tokio::time::Instant::now();
+        let out = retry_pass(&r.progress, Some(&r), || {
+            attempts.set(attempts.get() + 1);
+            let n = attempts.get();
+            let r = r.clone();
+            async move {
+                assert_eq!(r.state(), SyncState::Syncing, "attempt {n} starts Syncing");
+                if n == 1 {
+                    // No tip refresh: the lock was lost before `update_chain_tip` succeeded.
+                    return Err(SlipstreamError::WalletBusy(
+                        "wallet db: update_chain_tip: database is locked".into(),
+                    ));
+                }
+                assert_eq!(started.elapsed(), pass_retry_sleep(1));
+                tokio::time::sleep(RECONNECT_POLL * 5).await;
+                assert_eq!(r.state(), SyncState::Syncing, "no Idle while it runs");
+                Ok(n)
+            }
+        })
+        .await;
+        assert_eq!(out.expect("second attempt succeeds"), 2);
         assert_eq!(r.state(), SyncState::Syncing);
     }
 

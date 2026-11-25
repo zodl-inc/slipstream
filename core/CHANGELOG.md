@@ -78,7 +78,9 @@ workspace.
   then surfaced `SyncState::Error(1)` and revived only after 15 s. Such a pass is now run again
   on the bounded retry ladder a transport failure gets (5 s, then 15 s, three attempts in all)
   for the initial pass, its revivals and every follow catch-up pass. Once those attempts are
-  spent, it is handled as before.
+  spent, it is handled as before. The state stays `Syncing` through those retries: a busy
+  wallet fails before the chain tip refresh while the server is reachable, so it is never
+  reported `Idle` (Disconnected), which stays for transport failures.
 
 - Tor connections no longer fail outright while the Tor consensus omits its
   `bandwidth-weights` line. With Arti 0.43 every guard then had zero weight and no circuit
