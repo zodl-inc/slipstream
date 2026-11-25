@@ -114,6 +114,19 @@ pub(crate) const ENDPOINT_UNREACHABLE_THRESHOLD: u32 = 5;
 /// compatibility with logs, but the Error(3) transition happens first.
 pub(crate) const FOLLOW_FAILURE_CAP: u32 = 8;
 
+/// Outstanding follow failures (the same transport-failure count as
+/// [`ENDPOINT_UNREACHABLE_THRESHOLD`]) after which the follow loop reports Idle (Disconnected)
+/// instead of Done, until the wallet reaches the server tip again or the count climbs to
+/// `Error(3)`. Two, because one failure can be a single bad server response; the second declares
+/// the outage. While declared, the mempool session is skipped so recovery is seen on the next
+/// probe.
+pub(crate) const FOLLOW_OFFLINE_AFTER: u32 = 2;
+
+/// How often an attempt running after a transient failure checks whether it reached the server
+/// again (see `report_attempt`). Polling a counter keeps `Progress` free of wakeup plumbing; one
+/// second is below the host's 2s snapshot poll, so the flip back to Syncing is never visibly late.
+const RECONNECT_POLL: Duration = Duration::from_secs(1);
+
 /// Consecutive mempool-session failures that turn mempool monitoring off (T8.2). Mempool is a
 /// non-fatal convenience layer on top of following: a persistently failing stream must NOT kill
 /// the follow loop — the handle drops back to plain tip-polling and the user still syncs
@@ -373,28 +386,59 @@ pub(crate) fn catch_up_failure(err: &SlipstreamError) -> CatchUpFailure {
 /// open a new pass that writes to the wallet (subtree roots, chain tip, UTXOs) while the host is
 /// changing it.
 ///
-/// `SyncState` is NOT modified by this function — the caller sets Syncing before calling and
-/// transitions Done/Error based on the result. SyncStarted is NOT emitted here — it is the
-/// caller's responsibility (emitted once per session).
+/// With `reporter = None` (follow catch-up passes) `SyncState` is NOT modified — the caller
+/// sets Syncing before calling and transitions on the result. With `Some` (the initial pass)
+/// each attempt runs under [`report_attempt`] and a transient failure of an attempt that never
+/// reached the server reports Idle before the retry sleep, so a host shows Disconnected while the
+/// server is unreachable instead of Syncing.
+/// A non-transient failure or a wallet-change stop leaves the state alone for the caller (Error
+/// and quiet-end paths unchanged).
+/// SyncStarted is NOT emitted here — it is the caller's responsibility (emitted once per session).
 pub(crate) async fn run_pass_with_retry(
     cfg: &EngineConfig,
     accounts: &[(UnifiedFullViewingKey, BlockHeight)],
     progress: &Arc<Progress>,
     tor: Option<&TorConn>,
+    reporter: Option<&SessionReporter>,
 ) -> Result<SyncOutcome, SlipstreamError> {
+    // Boxed: the pass future is large, and moving it through `retry_pass` and
+    // `report_attempt` by value overflowed a 2 MiB thread stack in debug builds.
+    let outcome = retry_pass(progress, reporter, || {
+        Box::pin(sync_once(cfg, accounts, Some(progress.clone()), tor))
+    })
+    .await?;
+    // The engine returns a bare result; the orchestration layer owns presentation — emit the
+    // per-pass tracing summary here (covers the production/FFI initial pass and every
+    // follow-loop catch-up pass).
+    crate::report::log_pass_summary(&outcome, cfg);
+    Ok(outcome)
+}
+
+/// The retry ladder of [`run_pass_with_retry`], generic over the pass attempt so the state
+/// reporting is unit-testable without a server.
+async fn retry_pass<T, F, Fut>(
+    progress: &Progress,
+    reporter: Option<&SessionReporter>,
+    mut pass: F,
+) -> Result<T, SlipstreamError>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<T, SlipstreamError>>,
+{
     let mut attempt: u32 = 0;
     loop {
-        let result = sync_once(cfg, accounts, Some(progress.clone()), tor).await;
+        let tip_refreshes = progress.tip_refreshes();
+        let result = match reporter {
+            Some(r) => report_attempt(r, pass()).await,
+            None => pass().await,
+        };
         let err = match result {
-            Ok(outcome) => {
-                // The engine returns a bare result; the orchestration layer owns
-                // presentation — emit the per-pass tracing summary here (covers the
-                // production/FFI initial pass and every follow-loop catch-up pass).
-                crate::report::log_pass_summary(&outcome, cfg);
-                return Ok(outcome);
-            }
+            Ok(outcome) => return Ok(outcome),
             Err(err) => err,
         };
+        // An attempt that refreshed the tip reached the server: a later blip keeps Syncing
+        // through the retry sleep instead of flickering Disconnected.
+        let reached_server = progress.tip_refreshes() != tip_refreshes;
         // `attempt + 1` is the number of the attempt that just failed.
         let action = failed_pass_action(&err, attempt + 1);
         if action.counts_as_failed_attempt() {
@@ -414,11 +458,53 @@ pub(crate) async fn run_pass_with_retry(
                     sleep_secs = sleep_dur.as_secs(),
                     "slipstream sync failed (transient) — retrying pass"
                 );
+                if let Some(r) = reporter.filter(|_| !reached_server) {
+                    r.set_state(SyncState::Idle);
+                }
                 tokio::time::sleep(sleep_dur).await;
-                // Continue with SyncState::Syncing (caller owns state transitions).
             }
             FailedPassAction::GiveUp => return Err(err),
         }
+    }
+}
+
+/// Runs one initial-pass attempt under the reported state. While the server is reachable (state
+/// not Idle) the attempt reports Syncing. After a transient failure left the state Idle, the
+/// attempt keeps reporting Idle until it refreshes the chain tip — the engine's first proof that
+/// it reached the server (`Progress::note_tip_refreshed`) — and only then reports Syncing. A
+/// blackholed connect retries for minutes, so flipping to Syncing at the attempt start would hide
+/// the outage behind Syncing for almost all of it.
+async fn report_attempt<T>(
+    reporter: &SessionReporter,
+    attempt: impl std::future::Future<Output = T>,
+) -> T {
+    if reporter.state() != SyncState::Idle {
+        reporter.set_state(SyncState::Syncing);
+        return attempt.await;
+    }
+    let tip_refreshes = reporter.progress.tip_refreshes();
+    tokio::pin!(attempt);
+    loop {
+        tokio::select! {
+            out = &mut attempt => return out,
+            () = tokio::time::sleep(RECONNECT_POLL) => {
+                if reporter.progress.tip_refreshes() != tip_refreshes {
+                    reporter.set_state(SyncState::Syncing);
+                    return attempt.await;
+                }
+            }
+        }
+    }
+}
+
+/// The state the follow loop reports between passes after `failures` outstanding follow
+/// failures: Done, or Idle from [`FOLLOW_OFFLINE_AFTER`] on. From
+/// [`ENDPOINT_UNREACHABLE_THRESHOLD`] on the follow loop reports `Error(3)` instead.
+fn follow_state(failures: u32) -> SyncState {
+    if failures >= FOLLOW_OFFLINE_AFTER {
+        SyncState::Idle
+    } else {
+        SyncState::Done
     }
 }
 
@@ -437,6 +523,11 @@ impl SessionReporter {
     /// Write the sync state (poison-tolerant — a panicked holder must not wedge the session).
     pub fn set_state(&self, s: SyncState) {
         *self.state.lock().unwrap_or_else(|p| p.into_inner()) = s;
+    }
+
+    /// Read the sync state (poison-tolerant, like [`Self::set_state`]).
+    pub fn state(&self) -> SyncState {
+        *self.state.lock().unwrap_or_else(|p| p.into_inner())
     }
 
     /// Push one event onto the bounded ring. v2 ([audit ENG-4]): overflow evicts the oldest
@@ -550,6 +641,10 @@ fn remember_tor_conn(
 
 /// The bootstrap policy shared by the real session and hermetic transport fixtures.
 /// Only the network/cache operations are injected; retries retain their real backoff.
+/// Reports Idle (Disconnected) while it retries and Syncing once a client is up, so the initial
+/// pass does not start under the bootstrap's Idle. Each bootstrap attempt is bounded by
+/// `connector::TOR_BOOTSTRAP_TIMEOUT` (in [`TorConn::bootstrap`]); an overrun is transient and
+/// retried here like any other transient failure.
 async fn bootstrap_tor_with_retry<T, C, B, F>(
     reporter: &SessionReporter,
     bounded_startup: bool,
@@ -565,11 +660,13 @@ where
     loop {
         if let Some(tc) = cached() {
             tracing::info!("slipstream Tor client reused from the previous session");
+            reporter.set_state(SyncState::Syncing);
             return Ok(tc);
         }
         match bootstrap().await {
             Ok(tc) => {
                 tracing::info!("slipstream Tor bootstrapped (engine-owned isolated circuits)");
+                reporter.set_state(SyncState::Syncing);
                 return Ok(tc);
             }
             Err(err) => {
@@ -738,14 +835,19 @@ async fn run_session_body(
         // new attempt (see `Progress::begin_session`).
         reporter.progress.begin_session();
 
+        // A host stop() leaves the state Idle; a (re)started session is syncing until it learns
+        // otherwise, so a healthy Tor bootstrap never shows Disconnected.
+        reporter.set_state(SyncState::Syncing);
+
         // Notify SyncStarted (tag=1) — emitted exactly ONCE, before any retry or follow pass.
         reporter.push_event(FfiSlipstreamEvent { tag: 1, value: 0 });
 
         // ── Engine-owned Tor bootstrap ───────────────────────────────────────────
         // When Tor is enabled, bootstrap an arti client on THIS tokio runtime (Client::create binds
         // to PreferredRuntime::current(), so no block_on / no cross-runtime). Bootstrapping is
-        // RESILIENT: a transient failure shows Disconnected and retries (bounded by the opt-in
-        // startup deadline, otherwise forever) — we NEVER fall back
+        // RESILIENT: a transient failure or a timed-out attempt (`TOR_BOOTSTRAP_TIMEOUT`) shows
+        // Disconnected and retries (bounded by the opt-in startup deadline, otherwise forever)
+        // — we NEVER fall back
         // to direct, because Tor was explicitly requested and a direct fallback would silently
         // de-anonymise the sync. Once up, the client is held for the whole session (initial pass +
         // follow loop); every purpose uses the Tor circuit policy in connector.rs.
@@ -792,19 +894,20 @@ async fn run_session_body(
     // ── Initial pass: RESILIENT retry loop (T8.7) ────────────────────────────
     // A foreground wallet must NEVER surface a hard sync error for a recoverable
     // (transient/transport) failure. On a transient error we retry with a capped backoff,
-    // surfacing Disconnected (Swift maps state 0 → .disconnected) between attempts; a
-    // NON-transient error (config/logic) surfaces Error and then REVIVES with the [B4-16]
-    // capped backoff. Panics → the supervisor → Error(2), NOT revived. A stop the host asked
-    // for before a wallet change is neither: the session ends quietly (see the doc above).
+    // surfacing Disconnected (Swift maps state 0 → .disconnected) from the first transient
+    // failure until an attempt reaches the server again (`report_attempt`); a NON-transient
+    // error (config/logic) surfaces Error and then REVIVES with the [B4-16] capped backoff.
+    // Panics → the supervisor → Error(2), NOT revived. A stop the host asked for before a
+    // wallet change is neither: the session ends quietly (see the doc above).
     let mut initial_failures: u32 = 0;
     let mut revivals: u32 = 0;
     let outcome = loop {
-        reporter.set_state(SyncState::Syncing);
         match run_pass_with_retry(
             &config.engine,
             &config.accounts,
             &reporter.progress,
             tor_conn.as_ref(),
+            Some(&reporter),
         )
         .await
         {
@@ -840,7 +943,7 @@ async fn run_session_body(
                     // The revived pass re-derives everything from the committed DB (façade seed,
                     // suggest round, keys), so one-shot causes — the field case: an account
                     // deleted while a range was in flight — self-heal on the first attempt.
-                    // State stays Error for the whole wait; the next iteration flips it back to
+                    // State stays Error for the whole wait; the next attempt flips it back to
                     // Syncing. A host abort cancels the sleep like any other await.
                     tracing::error!(
                         %err,
@@ -930,9 +1033,11 @@ fn report_catch_up_failure(
             total_failures,
             last_tip,
             failed_at_utc = %wall_clock_utc(),
-            "follow catch-up pass failed — staying synced, will retry"
+            "follow catch-up pass failed — will retry"
         );
-        reporter.set_state(SyncState::Done);
+        // T8.7: the wallet keeps its data at `last_tip`; Done, or Idle (Disconnected) once
+        // the outage is declared.
+        reporter.set_state(follow_state(total_failures));
     }
 }
 
@@ -944,8 +1049,10 @@ fn report_catch_up_failure(
 /// stop()/free()/restart (tokio sleeps/awaits are abort-safe).
 ///
 /// State contract (Deviation D3): Done between passes, Syncing during real catch-up
-/// passes. Jitter (uniform [MIN, MAX] per cycle) defeats the timing fingerprint a fixed
-/// cadence would leak.
+/// passes, Idle (Disconnected) from [`FOLLOW_OFFLINE_AFTER`] outstanding transport failures
+/// until the wallet reaches the server tip again, `Error(3)` from
+/// [`ENDPOINT_UNREACHABLE_THRESHOLD`]. Jitter (uniform [MIN, MAX] per cycle) defeats the timing
+/// fingerprint a fixed cadence would leak.
 async fn follow_loop(
     config: &SessionConfig,
     reporter: &SessionReporter,
@@ -967,7 +1074,9 @@ async fn follow_loop(
         // on a new block (then we probe immediately) or its idle bound elapses
         // (`mempool::mempool_session_idle`: 60 s before NU7, 40 s from NU7); either way it
         // bounds the iteration cadence. Mempool failure is NON-FATAL (D6).
-        if mempool.should_try(Instant::now()) {
+        // While an outage is declared the session is skipped, so the next probe comes after
+        // one jitter sleep and recovery is not held back by a mempool session.
+        if failures.total() < FOLLOW_OFFLINE_AFTER && mempool.should_try(Instant::now()) {
             let idle = crate::mempool::mempool_session_idle(&config.engine.network, last_tip);
             match crate::mempool::run_session(
                 &config.engine,
@@ -1026,6 +1135,10 @@ async fn follow_loop(
         }
 
         // Fast-path probe: GetLatestBlock only (no subtree roots, no UTXO refresh).
+        // A probe success resets only the probe count: catch-up failures survive it
+        // (`FollowFailures`), so a server that answers the probe but fails every catch-up
+        // still ends up Disconnected. Reaching the tip (unchanged tip, or a completed
+        // catch-up) reports Done.
         let observed = match probe_tip(&config.engine, tor_conn).await {
             Ok(t) => t,
             Err(err) if err.is_transient() => {
@@ -1036,7 +1149,8 @@ async fn follow_loop(
                 // (see `Progress::note_attempt_failed`).
                 reporter.progress.note_attempt_failed();
                 // After N consecutive failures, surface Error(3) so hosts can react (e.g., switch
-                // servers). Before the threshold, log and retry.
+                // servers). Before the threshold, report Disconnected once the outage is
+                // declared (`follow_state`), log and retry.
                 let total_failures = failures.total();
                 if total_failures >= ENDPOINT_UNREACHABLE_THRESHOLD {
                     tracing::error!(
@@ -1049,13 +1163,15 @@ async fn follow_loop(
                     reporter.set_state(SyncState::Error(3));
                     reporter.push_event(FfiSlipstreamEvent { tag: 4, value: 3 });
                     continue;
-                } else if total_failures > FOLLOW_FAILURE_CAP {
+                }
+                reporter.set_state(follow_state(total_failures));
+                if total_failures > FOLLOW_FAILURE_CAP {
                     tracing::warn!(
                         %err,
                         probe_failures = failures.probe,
                         catchup_failures = failures.catchup,
                         total_failures,
-                        "follow tip probe failing repeatedly — wallet stays synced, still retrying (check connectivity)"
+                        "follow tip probe failing repeatedly — still retrying (check connectivity)"
                     );
                 } else {
                     tracing::warn!(
@@ -1088,11 +1204,12 @@ async fn follow_loop(
                     reporter.push_event(FfiSlipstreamEvent { tag: 4, value: 3 });
                     continue;
                 }
+                reporter.set_state(follow_state(total_failures));
                 tracing::warn!(
                     %err,
                     probe_failures = failures.probe,
                     catchup_failures = failures.catchup,
-                    "follow tip probe failed (non-transient) — staying synced, will retry"
+                    "follow tip probe failed (non-transient) — will retry"
                 );
                 continue;
             }
@@ -1111,6 +1228,8 @@ async fn follow_loop(
 
         if !should_resync(last_tip, observed) {
             tracing::debug!(last_tip, observed, "follow: tip unchanged, no pass needed");
+            // The wallet is at the server tip: synced, whatever an earlier outage reported.
+            reporter.set_state(SyncState::Done);
             continue;
         }
 
@@ -1124,7 +1243,7 @@ async fn follow_loop(
         // keyless (empty accounts) — the accounts are already imported; passing any would
         // waste a GetTreeState RPC on every catch-up pass.
         reporter.set_state(SyncState::Syncing);
-        match run_pass_with_retry(&config.engine, &[], &reporter.progress, tor_conn).await {
+        match run_pass_with_retry(&config.engine, &[], &reporter.progress, tor_conn, None).await {
             Ok(o) => {
                 last_tip = o.chain_tip;
                 failures.catchup_ok();
@@ -1148,8 +1267,9 @@ async fn follow_loop(
                     );
                     return;
                 }
-                // T8.7: a failed catch-up pass is RECOVERABLE — the wallet is still synced
-                // to last_tip. Track failures and surface Error(3) after the threshold.
+                // T8.7: a failed catch-up pass is RECOVERABLE — the wallet keeps its data at
+                // last_tip. Track failures: Done, Idle once the outage is declared, and
+                // Error(3) after the threshold.
                 CatchUpFailure::StaySynced => {
                     report_catch_up_failure(&err, &mut failures, reporter, last_tip);
                 }
@@ -1443,6 +1563,34 @@ mod tests {
         };
     }
 
+    /// One failed follow iteration never flips the banner; a real outage is declared before the
+    /// escalated log and within about two minutes of poll jitter.
+    #[test]
+    fn follow_offline_after_is_sane() {
+        const {
+            assert!(
+                FOLLOW_OFFLINE_AFTER >= 2,
+                "a single failed probe must not flicker Disconnected"
+            );
+            assert!(
+                FOLLOW_OFFLINE_AFTER <= FOLLOW_FAILURE_CAP,
+                "the outage is declared no later than the escalated warning"
+            );
+            assert!(
+                FOLLOW_OFFLINE_AFTER < ENDPOINT_UNREACHABLE_THRESHOLD,
+                "Disconnected comes before the endpoint-unreachable Error(3)"
+            );
+            assert!(
+                FOLLOW_OFFLINE_AFTER as u64 * FOLLOW_POLL_MAX_SECS <= 120,
+                "jitter alone must not delay Disconnected past two minutes"
+            );
+            assert!(
+                RECONNECT_POLL.as_millis() <= 2000 && RECONNECT_POLL.as_millis() > 0,
+                "the reconnect check must be below the host's 2s poll"
+            );
+        }
+    }
+
     #[test]
     fn mempool_failure_cap_is_sane() {
         const {
@@ -1666,10 +1814,14 @@ mod tests {
         let reporter = reporter();
         let mut failures = FollowFailures::default();
         let err = SlipstreamError::Transport("offline".into());
-        for _ in 1..ENDPOINT_UNREACHABLE_THRESHOLD {
+        for pass in 1..ENDPOINT_UNREACHABLE_THRESHOLD {
             failures.probe_ok();
             report_catch_up_failure(&err, &mut failures, &reporter, 1);
-            assert_eq!(*reporter.state.lock().unwrap(), SyncState::Done);
+            assert_eq!(
+                *reporter.state.lock().unwrap(),
+                follow_state(pass),
+                "Done, then Disconnected from FOLLOW_OFFLINE_AFTER on"
+            );
             assert!(reporter.events.lock().unwrap().is_empty());
         }
         failures.probe_ok();
@@ -1741,13 +1893,214 @@ mod tests {
             crate::ohttp::OhttpNetworks::default(),
         );
         cfg.fetch_streams = 0; // `validate()` rejects this before any I/O
-        let err = run_pass_with_retry(&cfg, &[], &progress, None)
+        let err = run_pass_with_retry(&cfg, &[], &progress, None, None)
             .await
             .expect_err("an invalid configuration fails the pass");
         assert!(matches!(err, SlipstreamError::Config(_)), "got: {err}");
         assert!(
             progress.download_failures().is_empty(),
             "a pass that failed without a give-up ends every run"
+        );
+    }
+
+    // ── Tor bootstrap state (MOB-2182) ───────────────────────────────────────
+
+    /// A bootstrap that never completes is cut at the deadline, the session reports Idle while
+    /// it retries, and the next attempt's success ends the loop.
+    #[tokio::test(start_paused = true)]
+    async fn stuck_tor_bootstrap_times_out_reports_idle_and_retries() {
+        use crate::connector::{TOR_BOOTSTRAP_TIMEOUT, with_deadline};
+        let r = reporter();
+        r.set_state(SyncState::Syncing);
+        let attempts = std::cell::Cell::new(0u32);
+        let started = tokio::time::Instant::now();
+        let boot = bootstrap_tor_with_retry(
+            &r,
+            false,
+            || None,
+            || {
+                attempts.set(attempts.get() + 1);
+                let first = attempts.get() == 1;
+                let state = r.state();
+                with_deadline(async move {
+                    if first {
+                        std::future::pending::<()>().await;
+                    }
+                    assert_eq!(state, SyncState::Idle, "the retry runs while Idle");
+                    7u8
+                })
+            },
+        );
+        let out = tokio::time::timeout(Duration::from_secs(600), boot)
+            .await
+            .expect("a stuck bootstrap must be cut by the deadline, not hang");
+        assert_eq!(out.expect("the retry succeeds"), 7);
+        assert_eq!(
+            r.state(),
+            SyncState::Syncing,
+            "Syncing again once Tor is up"
+        );
+        assert_eq!(attempts.get(), 2, "the loop retried after the timeout");
+        assert_eq!(
+            started.elapsed(),
+            TOR_BOOTSTRAP_TIMEOUT + sync_retry_backoff(1),
+            "deadline, then the first bootstrap backoff"
+        );
+    }
+
+    // ── initial-pass state (MOB-2182) ────────────────────────────────────────
+
+    fn transient() -> SlipstreamError {
+        SlipstreamError::Transport("connect refused".into())
+    }
+
+    /// Attempt 1 fails transiently: Idle before the retry sleep. Attempt 2 fails again without
+    /// reaching the server: Idle throughout, no Syncing flicker. Attempt 3 refreshes the tip:
+    /// back to Syncing from that moment.
+    #[tokio::test(start_paused = true)]
+    async fn transient_failure_reports_idle_until_an_attempt_reaches_the_server() {
+        let r = reporter();
+        r.set_state(SyncState::Syncing);
+        let attempts = std::cell::Cell::new(0u32);
+        let started = tokio::time::Instant::now();
+        let out = retry_pass(&r.progress, Some(&r), || {
+            attempts.set(attempts.get() + 1);
+            let n = attempts.get();
+            let r = r.clone();
+            async move {
+                match n {
+                    1 => {
+                        assert_eq!(r.state(), SyncState::Syncing);
+                        Err(transient())
+                    }
+                    2 => {
+                        assert_eq!(started.elapsed(), pass_retry_sleep(1));
+                        assert_eq!(r.state(), SyncState::Idle, "Idle through the retry sleep");
+                        tokio::time::sleep(RECONNECT_POLL * 30).await;
+                        assert_eq!(r.state(), SyncState::Idle, "a failing connect stays Idle");
+                        Err(transient())
+                    }
+                    _ => {
+                        assert_eq!(r.state(), SyncState::Idle);
+                        tokio::time::sleep(RECONNECT_POLL * 5).await;
+                        assert_eq!(r.state(), SyncState::Idle, "no tip refresh yet");
+                        r.progress.note_tip_refreshed();
+                        tokio::time::sleep(RECONNECT_POLL * 2).await;
+                        assert_eq!(r.state(), SyncState::Syncing, "reached the server");
+                        Ok(n)
+                    }
+                }
+            }
+        })
+        .await;
+        assert_eq!(out.expect("third attempt succeeds"), 3);
+        assert_eq!(r.state(), SyncState::Syncing);
+    }
+
+    /// An attempt that reached the server (refreshed the tip) and then failed transiently keeps
+    /// Syncing through the retry sleep — a momentary blip does not flicker Disconnected.
+    #[tokio::test(start_paused = true)]
+    async fn an_attempt_that_reached_the_server_keeps_syncing_through_the_retry() {
+        let r = reporter();
+        r.set_state(SyncState::Syncing);
+        let attempts = std::cell::Cell::new(0u32);
+        let out = retry_pass(&r.progress, Some(&r), || {
+            attempts.set(attempts.get() + 1);
+            let n = attempts.get();
+            let r = r.clone();
+            async move {
+                if n == 1 {
+                    r.progress.note_tip_refreshed();
+                    return Err(transient());
+                }
+                assert_eq!(r.state(), SyncState::Syncing, "no Idle during the sleep");
+                Ok(n)
+            }
+        })
+        .await;
+        assert_eq!(out.expect("second attempt succeeds"), 2);
+    }
+
+    /// The reconnect check compares against the count at the attempt start, so a tip refreshed
+    /// by an earlier pass does not end Disconnected.
+    #[tokio::test(start_paused = true)]
+    async fn report_attempt_ignores_tip_refreshes_from_earlier_passes() {
+        let r = reporter();
+        for _ in 0..5 {
+            r.progress.note_tip_refreshed();
+        }
+        r.set_state(SyncState::Idle);
+        let state = report_attempt(&r, async {
+            tokio::time::sleep(RECONNECT_POLL * 10).await;
+            r.state()
+        })
+        .await;
+        assert_eq!(state, SyncState::Idle);
+    }
+
+    /// A wallet-class failure is not a connectivity problem: no Idle, no retry — the state is
+    /// left to the caller's Error path, exactly as before.
+    #[tokio::test(start_paused = true)]
+    async fn non_transient_failure_never_reports_idle() {
+        let r = reporter();
+        r.set_state(SyncState::Syncing);
+        let attempts = std::cell::Cell::new(0u32);
+        let err = retry_pass(&r.progress, Some(&r), || {
+            attempts.set(attempts.get() + 1);
+            async { Err::<(), _>(SlipstreamError::Wallet("continuity".into())) }
+        })
+        .await
+        .expect_err("non-transient surfaces");
+        assert!(matches!(err, SlipstreamError::Wallet(_)));
+        assert_eq!(attempts.get(), 1);
+        assert_eq!(r.state(), SyncState::Syncing);
+    }
+
+    /// Revival after a non-transient Error: the next attempt reports Syncing at once (the
+    /// pre-existing behaviour), it does not wait for a tip refresh.
+    #[tokio::test(start_paused = true)]
+    async fn an_attempt_after_error_reports_syncing_immediately() {
+        let r = reporter();
+        r.set_state(SyncState::Error(1));
+        let state = report_attempt(&r, async { r.state() }).await;
+        assert_eq!(state, SyncState::Syncing);
+    }
+
+    /// Follow catch-up passes (`reporter = None`) leave the state to the follow loop, so a
+    /// retried blip inside a catch-up never flips the banner.
+    #[tokio::test(start_paused = true)]
+    async fn retry_without_a_reporter_leaves_state_alone() {
+        let r = reporter();
+        r.set_state(SyncState::Syncing);
+        let attempts = std::cell::Cell::new(0u32);
+        let out = retry_pass(&r.progress, None, || {
+            attempts.set(attempts.get() + 1);
+            let n = attempts.get();
+            async move { if n == 1 { Err(transient()) } else { Ok(n) } }
+        })
+        .await;
+        assert_eq!(out.expect("retried"), 2);
+        assert_eq!(r.state(), SyncState::Syncing);
+    }
+
+    // ── follow-phase state (MOB-2182) ────────────────────────────────────────
+
+    /// Below FOLLOW_OFFLINE_AFTER failures the follow loop stays Done; from the threshold on it
+    /// reports Idle, however many failures follow; a reset count (tip reached) is Done again.
+    #[test]
+    fn follow_state_declares_an_outage_at_the_threshold() {
+        for failures in 0..FOLLOW_OFFLINE_AFTER {
+            assert_eq!(
+                follow_state(failures),
+                SyncState::Done,
+                "a blip keeps synced"
+            );
+        }
+        assert_eq!(follow_state(FOLLOW_OFFLINE_AFTER), SyncState::Idle);
+        assert_eq!(
+            follow_state(FOLLOW_OFFLINE_AFTER + 1),
+            SyncState::Idle,
+            "a failed catch-up after the threshold stays Idle"
         );
     }
 
