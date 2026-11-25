@@ -262,14 +262,28 @@ pub(crate) fn wedge_revival_backoff(attempt: u32) -> Duration {
     }
 }
 
-/// Returns the sleep duration to wait before retry `attempt` (1-based), or `None` if the error is
-/// non-transient or all retries are exhausted. Extracted as a pure function so unit tests can
-/// exercise the decision logic without running a full sync (T6.8-H2 test requirement).
+/// Returns the sleep duration to wait before retry `attempt` (1-based), or `None` if the pass is
+/// not one to run again (a transient transport failure — the variants
+/// [`SlipstreamError::is_transient`] accepts — or a busy wallet database) or all retries are
+/// exhausted. Extracted as a pure function so unit tests can exercise the decision logic without
+/// running a full sync (T6.8-H2 test requirement).
+///
+/// A busy wallet ([`SlipstreamError::WalletBusy`]: another connection wrote to the wallet
+/// database while the pass did) gets the same bounded ladder as a transport failure: the same
+/// pass usually succeeds at once when run again. Every pass goes through this ladder: the
+/// initial pass, each revival of it, and every follow catch-up pass.
 pub(crate) fn should_retry(err: &SlipstreamError, attempt: u32) -> Option<Duration> {
-    if err.is_transient() && attempt <= PASS_RETRY_MAX {
-        Some(pass_retry_sleep(attempt))
-    } else {
-        None
+    match err {
+        // `Transport | RateLimited` is `is_transient()`'s set; the test
+        // `should_retry_is_transient_or_wallet_busy` keeps the two in step.
+        SlipstreamError::Transport(_)
+        | SlipstreamError::RateLimited(_)
+        | SlipstreamError::WalletBusy(_)
+            if attempt <= PASS_RETRY_MAX =>
+        {
+            Some(pass_retry_sleep(attempt))
+        }
+        _ => None,
     }
 }
 
@@ -334,6 +348,11 @@ pub(crate) enum InitialPassFailure {
 
 /// Classifies a failed initial pass for [`run_session`]: the wallet-change stop first, then
 /// transient against non-transient.
+///
+/// A busy wallet ([`SlipstreamError::WalletBusy`]) reaches this only once
+/// [`run_pass_with_retry`] has spent its retries on it, and is handled as before it was told
+/// apart: not transient, so the session surfaces `Error(1)` and revives. Retrying it here too,
+/// without end and without `Error`, would hide a wallet some other writer keeps locked.
 pub(crate) fn initial_pass_failure(err: &SlipstreamError) -> InitialPassFailure {
     if err.is_stop_for_wallet_change() {
         InitialPassFailure::EndQuietly
@@ -447,7 +466,11 @@ where
                     sleep_secs = sleep_dur.as_secs(),
                     "slipstream sync failed (transient) — retrying pass"
                 );
-                if let Some(r) = reporter.filter(|_| !reached_server) {
+                // Idle (Disconnected) is for a transport failure only. A busy wallet is retried on
+                // the same ladder but the server is reachable: it fails before the tip refresh
+                // (subtree roots, `update_chain_tip`), so `reached_server` alone would report it
+                // as Disconnected. It keeps Syncing through the sleep.
+                if let Some(r) = reporter.filter(|_| !reached_server && err.is_transient()) {
                     r.set_state(SyncState::Idle);
                 }
                 tokio::time::sleep(sleep_dur).await;
@@ -1271,6 +1294,12 @@ async fn follow_loop(
 mod tests {
     use super::*;
     use crate::error::SlipstreamError;
+    use crate::error::{SqliteLock, WalletBusy};
+
+    /// A busy wallet error, as `SlipstreamError::wallet` builds it from `SQLITE_BUSY_SNAPSHOT`.
+    fn wallet_busy(message: &str) -> SlipstreamError {
+        SlipstreamError::WalletBusy(WalletBusy::new(SqliteLock::Busy, message.into()))
+    }
 
     // ── should_retry pure logic (T6.8-H2) ───────────────────────────────────
 
@@ -1306,6 +1335,50 @@ mod tests {
         // did ask, the answer is no.
         let stop = SlipstreamError::StoppedForWalletChange;
         assert!(should_retry(&stop, 1).is_none());
+    }
+
+    /// A busy wallet is retried on the same ladder as a transport failure, and only as long.
+    #[test]
+    fn should_retry_wallet_busy_on_the_transient_ladder() {
+        let busy = wallet_busy("put_orchard_subtree_roots: database is locked");
+        assert_eq!(should_retry(&busy, 1), Some(Duration::from_secs(5)));
+        assert_eq!(should_retry(&busy, 2), Some(Duration::from_secs(15)));
+        assert!(should_retry(&busy, PASS_RETRY_MAX + 1).is_none());
+    }
+
+    /// `should_retry` names `is_transient()`'s variants itself: every variant is retried exactly
+    /// when it is transient or a busy wallet.
+    #[test]
+    fn should_retry_is_transient_or_wallet_busy() {
+        let cases = [
+            SlipstreamError::Config("invalid".into()),
+            SlipstreamError::Transport("timeout".into()),
+            SlipstreamError::Discontinuity {
+                at: 1,
+                detail: "prev-hash mismatch".into(),
+            },
+            SlipstreamError::Wallet("local".into()),
+            wallet_busy("database is locked"),
+            SlipstreamError::MisbehavingServer,
+            SlipstreamError::PolicyDenied("inner 403".into()),
+            SlipstreamError::RateLimited("outer 429".into()),
+            SlipstreamError::RequestTooLarge("outer 413".into()),
+            SlipstreamError::Stopped,
+            SlipstreamError::StoppedForWalletChange,
+            SlipstreamError::ScanContinuity { at: 1 },
+            SlipstreamError::WireCollapse {
+                measured_mbps: 0.0,
+                floor_mbps: 1.0,
+            },
+            SlipstreamError::EndpointUnreachable {
+                attempts: 5,
+                last: "offline".into(),
+            },
+        ];
+        for err in cases {
+            let expected = err.is_transient() || matches!(err, SlipstreamError::WalletBusy(_));
+            assert_eq!(should_retry(&err, 1).is_some(), expected, "{err:?}");
+        }
     }
 
     #[test]
@@ -1369,6 +1442,24 @@ mod tests {
                 GiveUp,
                 true,
             ),
+            (
+                wallet_busy("put_sapling_subtree_roots: database is locked"),
+                1,
+                RetryAfter(Duration::from_secs(5)),
+                true,
+            ),
+            (
+                wallet_busy("put_sapling_subtree_roots: database is locked"),
+                2,
+                RetryAfter(Duration::from_secs(15)),
+                true,
+            ),
+            (
+                wallet_busy("put_sapling_subtree_roots: database is locked"),
+                PASS_RETRY_MAX + 1,
+                GiveUp,
+                true,
+            ),
         ];
         for (err, attempt, action, counted) in &table {
             let decided = failed_pass_action(err, *attempt);
@@ -1392,6 +1483,8 @@ mod tests {
                 RetryTransient,
             ),
             (SlipstreamError::Wallet("database is locked".into()), Revive),
+            // Reaches the session only once the pass ladder spent its retries on it.
+            (wallet_busy("database is locked"), Revive),
             (SlipstreamError::Config("bad birthday".into()), Revive),
             (SlipstreamError::MisbehavingServer, Revive),
             (SlipstreamError::ScanContinuity { at: 663_195 }, Revive),
@@ -1415,6 +1508,7 @@ mod tests {
                 SlipstreamError::Wallet("database is locked".into()),
                 StaySynced,
             ),
+            (wallet_busy("database is locked"), StaySynced),
             (SlipstreamError::Config("bad birthday".into()), StaySynced),
             (SlipstreamError::MisbehavingServer, StaySynced),
             (SlipstreamError::ScanContinuity { at: 663_195 }, StaySynced),
@@ -1737,6 +1831,7 @@ mod tests {
         for err in [
             SlipstreamError::Config("invalid".into()),
             SlipstreamError::Wallet("database is locked".into()),
+            wallet_busy("database is locked"),
             SlipstreamError::Discontinuity {
                 at: 1,
                 detail: "prev-hash mismatch".into(),
@@ -2004,6 +2099,38 @@ mod tests {
         .expect_err("non-transient surfaces");
         assert!(matches!(err, SlipstreamError::Wallet(_)));
         assert_eq!(attempts.get(), 1);
+        assert_eq!(r.state(), SyncState::Syncing);
+    }
+
+    /// A busy wallet is retried on the transport ladder, but it is not a connectivity problem:
+    /// it fails before the tip refresh (subtree roots, `update_chain_tip`) while the server is
+    /// reachable, so it keeps Syncing through the retry sleep and the next attempt — never Idle.
+    #[tokio::test(start_paused = true)]
+    async fn wallet_busy_keeps_syncing_through_the_retry() {
+        let r = reporter();
+        r.set_state(SyncState::Syncing);
+        let attempts = std::cell::Cell::new(0u32);
+        let started = tokio::time::Instant::now();
+        let out = retry_pass(&r.progress, Some(&r), || {
+            attempts.set(attempts.get() + 1);
+            let n = attempts.get();
+            let r = r.clone();
+            async move {
+                assert_eq!(r.state(), SyncState::Syncing, "attempt {n} starts Syncing");
+                if n == 1 {
+                    // No tip refresh: the lock was lost before `update_chain_tip` succeeded.
+                    return Err(wallet_busy(
+                        "wallet db: update_chain_tip: database is locked",
+                    ));
+                }
+                assert_eq!(started.elapsed(), pass_retry_sleep(1));
+                tokio::time::sleep(RECONNECT_POLL * 5).await;
+                assert_eq!(r.state(), SyncState::Syncing, "no Idle while it runs");
+                Ok(n)
+            }
+        })
+        .await;
+        assert_eq!(out.expect("second attempt succeeds"), 2);
         assert_eq!(r.state(), SyncState::Syncing);
     }
 

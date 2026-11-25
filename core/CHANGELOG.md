@@ -12,6 +12,15 @@ workspace.
 
 ### Added
 
+- `SlipstreamError::WalletBusy(error::WalletBusy)`: a wallet database operation failed because
+  another connection to the same database held SQLite's lock (`SQLITE_BUSY`, extended codes such
+  as `SQLITE_BUSY_SNAPSHOT` included, or `SQLITE_LOCKED`). It is told from the typed `rusqlite`
+  error, never from message text, and displays exactly as `SlipstreamError::Wallet` does
+  (`wallet db: <operation>: database is locked`). `error::WalletBusy::lock()` returns which lock
+  it was, as `error::SqliteLock` (`Busy` or `Locked`, the primary result code).
+  `SlipstreamError::wallet(context, &err)` builds `WalletBusy` or `Wallet` from a typed wallet
+  error. `is_transient()` and `counts_as_unreachable()` are unchanged: a busy wallet is neither a
+  transport failure nor a sign the server is unreachable.
 - `ohttp::ThirdPartyHostLists`: the third-party hosts each configured gateway carries, as the
   gateway publishes them. It holds one `zodl-ohttp-client` 2.1.0 `ThirdPartyHosts` per configured
   network, each starting from the list the caller compiles in. `hosts(network)` is the list to
@@ -61,6 +70,17 @@ workspace.
   count are followed by the count of mined transactions and the sum of their mined heights.
 
 ### Fixed
+
+- A sync pass no longer fails as soon as the host writes to the wallet database from its own
+  connection while the pass writes (Linear MOB-1874). Upstream opens DEFERRED transactions that
+  read before they write, so a host commit between the two failed the pass at once with
+  `SQLITE_BUSY_SNAPSHOT`, which `busy_timeout` does not wait on; the first pass after a start
+  then surfaced `SyncState::Error(1)` and revived only after 15 s. Such a pass is now run again
+  on the bounded retry ladder a transport failure gets (5 s, then 15 s, three attempts in all)
+  for the initial pass, its revivals and every follow catch-up pass. Once those attempts are
+  spent, it is handled as before. The state stays `Syncing` through those retries: a busy
+  wallet fails before the chain tip refresh while the server is reachable, so it is never
+  reported `Idle` (Disconnected), which stays for transport failures.
 
 - Tor connections no longer fail outright while the Tor consensus omits its
   `bandwidth-weights` line. With Arti 0.43 every guard then had zero weight and no circuit
