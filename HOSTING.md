@@ -286,13 +286,14 @@ ones that were already fixed.
   climb.
   This case relies on the wallet's accounts carrying a recovery height (`recover_until`); for
   an account created without one, a restore or an import's backfill reads as a catch-up.
-- **Catch-up** (`is_recovering` = 0, and more than 100 blocks queued, `CATCH_UP_MIN_BLOCKS`,
-  when a pass's first scheduling round or `open()` looks at the queue; that includes a rewind
-  above the recovery height): the catch-up's own progress. It starts at 0 and climbs to 1000
-  as the queued work is fetched and scanned, also once fewer than 100 blocks are left. It
-  **never regresses within one catch-up**, and it continues across stop and start on the same
-  handle. A new handle starts again from 0 for the work that is left, and so does a resume
-  after a stop during which more than 100 new blocks arrived (about two hours).
+- **Catch-up** (`is_recovering` = 0, and more than 100 blocks queued, when a pass's first
+  scheduling round or `open()` looks at the queue; that includes a rewind above the recovery
+  height): the catch-up's own progress. It starts at 0 and climbs to 1000 as the queued work is
+  fetched and scanned, also once fewer than 100 blocks are left. It **never regresses within
+  one catch-up**, and it continues across stop and start on the same handle. A new handle
+  starts again from 0 for the work that is left, and so does a resume that finds more than 100
+  new blocks since the stopped pass began (about two hours, that pass's own running time
+  included).
 - **A shorter catch-up** (100 blocks or fewer, which includes the pass for every new block)
   keeps reading ~1000, so there is no 0% flash.
 
