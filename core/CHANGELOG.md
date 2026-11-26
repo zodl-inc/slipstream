@@ -38,7 +38,8 @@ workspace.
   finds more than 100 new blocks since the stopped pass began starts a new one), but it is no
   longer monotonic for the whole life of the handle: a synced wallet reads 1000 after `open()`
   and drops once the first scheduling round learns the gap. A restore, an import, a catch-up
-  of 100 blocks or fewer and `Done` report what they did before. Hosts that assumed the value never drops must be updated; see HOSTING.md §5.1.
+  of 100 blocks or fewer and `Done` report what they did
+  before. Hosts that assumed the value never drops must be updated; see HOSTING.md §5.1.
 - MSRV is now 1.91.
 - **Breaking:** `zodl-ohttp-client` is updated to 2.1.0 (see its changelog, sections "2.0.0"
   to "2.1.0"). The re-exported `ohttp::{OhttpConfig, OhttpConfigParams, OhttpNetworks,
