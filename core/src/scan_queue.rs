@@ -68,8 +68,8 @@ use crate::wallet_session::Db;
 /// changed (deleted, demoted, or trimmed); `Ok(0)` when there are no accounts or nothing
 /// qualifies (the common case — a read-only probe, no write lock).
 pub fn prune_orphaned_historic_ranges(db: &mut Db) -> Result<u64, SlipstreamError> {
-    let err = |context: &str, e: &dyn std::fmt::Display| {
-        SlipstreamError::Wallet(format!("scan-queue prune {context}: {e}"))
+    let err = |context: &str, e: &(dyn std::error::Error + 'static)| {
+        SlipstreamError::wallet(format_args!("scan-queue prune {context}"), e)
     };
     let Some(floor) = db
         .get_wallet_birthday()

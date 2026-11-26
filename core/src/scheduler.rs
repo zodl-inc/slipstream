@@ -439,9 +439,15 @@ pub fn seed_progress_from_wallet(
         .is_some_and(|ru| ranges.iter().any(|r| u64::from(r.block_range().start) < ru));
     progress.set_recovering(recovering);
 
-    let recent_pending = ranges
-        .iter()
-        .any(|r| matches!(r.priority(), ScanPriority::ChainTip | ScanPriority::Verify));
+    // `Anchor` (librustzcash#2333): the unscanned part of the chain-tip pruning window after
+    // the tip advanced or the anchor was disturbed — value is spendable again only once it is
+    // scanned, so it is pending tip work like `ChainTip`.
+    let recent_pending = ranges.iter().any(|r| {
+        matches!(
+            r.priority(),
+            ScanPriority::ChainTip | ScanPriority::Anchor | ScanPriority::Verify
+        )
+    });
     if !recent_pending {
         progress.set_spendable();
     }
@@ -635,6 +641,17 @@ pub async fn run_to_completion(
     tor: Option<&TorConn>,
 ) -> Result<SyncReport, SlipstreamError> {
     let mut report = SyncReport::default();
+    // [API v2.1 E-4] Attempt-start tx-set signature check, against the last signature this
+    // handle published (kept on `Progress`, not per attempt). The scan commits as it goes, so
+    // an earlier attempt may have ended after committing the block that mines a stored tx but
+    // before reaching a range boundary (a scan or fetch error, a failover, a failed pass, a
+    // host or wallet-change stop); this check publishes that change even when this attempt
+    // finds the queue empty and never reaches a boundary. Read failure = skip.
+    if let Some(ref p) = progress
+        && let Ok(sig) = session.tx_set_signature()
+    {
+        p.note_tx_set_signature(sig);
+    }
     // v0.4 Plan A: before any range plans, build (or queue a rescan of) the graft-buffer
     // runs no range will resume: a range stopped between its last commit and its range-end
     // build leaves them, and Historic ranges run newest first, so none comes back for them.
@@ -643,12 +660,14 @@ pub async fn run_to_completion(
     // rows at positions it does not feed) for the next pass's sweep, and the pass runs.
     // Its SQLite and tree work blocks, so it runs off the async worker, as the range-end
     // finish does (`block_in_place`, which a current-thread runtime does not offer).
+    let anchor_retention =
+        crate::persist::anchor_retention(&*session.db_mut(), config.anchor_retention.as_ref())?;
     let mut sweep = || {
         crate::persist::sweep_stranded_graft_rows(
             session.db_mut(),
             &config.wallet_db_path,
             config.graft_subtree,
-            config.anchor_retention.as_ref(),
+            anchor_retention.as_ref(),
         )
     };
     let swept = match tokio::runtime::Handle::current().runtime_flavor() {
@@ -678,10 +697,6 @@ pub async fn run_to_completion(
     // backfill window). A read failure degrades to "not recovering" rather than failing the
     // pass — the flag is presentation state, never correctness state.
     let recover_until: Option<u64> = session.max_recover_until().unwrap_or_default();
-    // [API v2.1 E-4] Pass-start baseline for the boundary tx-set signature check (see the
-    // range-boundary block at the bottom of the loop). `None` (read failure) = the first
-    // successful boundary read becomes the baseline without bumping.
-    let mut last_tx_sig: Option<(u64, u64)> = session.tx_set_signature().ok();
     loop {
         let ranges = session.suggest_scan_ranges()?;
         // [API v2 §4.4] Recompute the recovery flag on every suggest round: still recovering
@@ -1093,11 +1108,14 @@ pub async fn run_to_completion(
         // B1: accumulate scanned work when using work-based progress.
         scanned_work_so_far_in_pass += scan_stats.work;
 
-        // Spendable latch: if this range was ChainTip priority, funds are now likely
-        // spendable (SBS semantics — the tip-priority range covers the most-recent
-        // blocks where the wallet's own notes appear as spendable).
-        if range.priority() == ScanPriority::ChainTip
-            && let Some(ref p) = progress
+        // Spendable latch: if this range was ChainTip (or Anchor: the pruning window
+        // re-established after the tip moved) priority, funds are now likely spendable
+        // (SBS semantics — the tip-priority range covers the most-recent blocks where
+        // the wallet's own notes appear as spendable).
+        if matches!(
+            range.priority(),
+            ScanPriority::ChainTip | ScanPriority::Anchor
+        ) && let Some(ref p) = progress
         {
             p.set_spendable();
         }
@@ -1161,15 +1179,12 @@ pub async fn run_to_completion(
             // [API v2.1 E-4] Boundary tx-set signature check: catches set changes that arrive
             // WITHOUT an enhancement write — e.g. scanning a historic block stores the received
             // note that LINKS an already-stored dangling spend (reconciled flips with no new
-            // tx). Direct writes (enhance/mempool) bump the version at their own sites; this
-            // closes the scan-driven linkage class. Read failure = skip (presentation state).
-            if let Ok(sig) = session.tx_set_signature()
-                && last_tx_sig != Some(sig)
-            {
-                if last_tx_sig.is_some() {
-                    p.bump_tx_set_version();
-                }
-                last_tx_sig = Some(sig);
+            // tx), or scanning the block that mines the wallet's own stored send (only its
+            // mined_height moves). Direct writes (enhance/mempool) bump the version at their
+            // own sites; this closes the scan-driven linkage and mining classes. Read
+            // failure = skip (presentation state).
+            if let Ok(sig) = session.tx_set_signature() {
+                p.note_tx_set_signature(sig);
             }
         }
     }
@@ -1202,6 +1217,95 @@ mod tests {
         assert_eq!(r.enhance.txs_stored, 0);
         assert_eq!(r.enhance.statuses_set, 0);
         assert_eq!(r.enhance.skipped, 0);
+    }
+
+    /// MOB-2374 review case: an attempt commits the block that mines the wallet's stored send
+    /// and then ends before its range boundary (scan error, failover, failed pass, host stop).
+    /// The next attempt finds nothing left to scan, so it never reaches a boundary; it must
+    /// still bump `tx_set_version`, because the handle remembers the signature it last
+    /// published instead of re-baselining from the already-mined database.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn mining_committed_by_an_interrupted_attempt_bumps_tx_set_version_on_the_next() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("data.db");
+        let mut session =
+            WalletSession::open(zcash_protocol::consensus::Network::MainNetwork, &path)
+                .expect("open wallet");
+        let config = EngineConfig::new(
+            crate::Network::MainNetwork,
+            path.clone(),
+            crate::config::Endpoint {
+                host: "localhost".into(),
+                port: 9067,
+                tls: false,
+            },
+            crate::ohttp::OhttpNetworks::default(),
+        );
+        let progress = Arc::new(Progress::default());
+        let mut skipped_keys = HashSet::new();
+
+        let conn = rusqlite::Connection::open(&path).expect("side conn");
+        conn.pragma_update(None, "foreign_keys", false)
+            .expect("fk off");
+        conn.execute(
+            "INSERT INTO transactions (id_tx, txid, min_observed_height, expiry_height)
+             VALUES (1, ?1, 400, 440)",
+            rusqlite::params![vec![0x01u8; 32]],
+        )
+        .expect("insert pending send");
+
+        run_to_completion(
+            &config,
+            &mut session,
+            Some(Arc::clone(&progress)),
+            &mut skipped_keys,
+            None,
+        )
+        .await
+        .expect("first attempt");
+        assert_eq!(
+            progress.tx_set_version(),
+            0,
+            "the first signature is the baseline"
+        );
+
+        // What the interrupted attempt committed: the mining block set mined_height on the
+        // stored row, and the attempt ended before any range boundary read the signature.
+        conn.execute(
+            "UPDATE transactions SET mined_height = 410, tx_index = 0 WHERE id_tx = 1",
+            [],
+        )
+        .expect("mine send");
+
+        run_to_completion(
+            &config,
+            &mut session,
+            Some(Arc::clone(&progress)),
+            &mut skipped_keys,
+            None,
+        )
+        .await
+        .expect("next attempt");
+        assert_eq!(
+            progress.tx_set_version(),
+            1,
+            "the next attempt publishes the mining the interrupted one committed"
+        );
+
+        run_to_completion(
+            &config,
+            &mut session,
+            Some(Arc::clone(&progress)),
+            &mut skipped_keys,
+            None,
+        )
+        .await
+        .expect("idle attempt");
+        assert_eq!(
+            progress.tx_set_version(),
+            1,
+            "an unchanged set does not bump again"
+        );
     }
 
     /// [API v2 §4.4 / Phase E] Cold-launch catch-up: a 99.9%-synced wallet must seed a
@@ -4382,9 +4486,12 @@ mod tests {
         );
         // Wiring proof: the spendable latch mirrors the actual queue contents.
         let ranges = s.suggest_scan_ranges().expect("ranges");
-        let recent_pending = ranges
-            .iter()
-            .any(|r| matches!(r.priority(), ScanPriority::ChainTip | ScanPriority::Verify));
+        let recent_pending = ranges.iter().any(|r| {
+            matches!(
+                r.priority(),
+                ScanPriority::ChainTip | ScanPriority::Anchor | ScanPriority::Verify
+            )
+        });
         assert_eq!(
             p.spendable() == 1,
             !recent_pending,

@@ -147,6 +147,10 @@ name = "stop_for_wallet_change"
 required-features = ["zcash_client_sqlite"]
 
 [[test]]
+name = "wallet_busy_retry"
+required-features = ["zcash_client_sqlite"]
+
+[[test]]
 name = "darkside_follow"
 required-features = ["darkside"]
 
