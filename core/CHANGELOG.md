@@ -30,6 +30,16 @@ workspace.
   built on the same Arti. The Arti types in the public API (the client inside `TorConn`, and
   the Tor transport variant in `ohttp`) are now the 0.44 types, so a caller that builds or
   passes them must depend on `arti-client 0.44` too.
+- **Behaviour change:** `FfiSlipstreamSnapshot::progress_permille` (and `derive_snapshot`)
+  report a catch-up's own progress. When the wallet is not recovering and more than 100 blocks
+  are queued, the value starts at 0 and climbs to 1000 over the catch-up, where it used to stay
+  at the session floor (1000 for a wallet that was synced when it was last closed). It does not
+  regress within one catch-up and continues across passes on the same handle (a resume that
+  finds more than 100 new blocks since the stopped pass began starts a new one), but it is no
+  longer monotonic for the whole life of the handle: a synced wallet reads 1000 after `open()`
+  and drops once the first scheduling round learns the gap. A restore, an import, a catch-up
+  of 100 blocks or fewer and `Done` report what they did before. Hosts that assumed the value
+  never drops must be updated; see HOSTING.md §5.1.
 - MSRV is now 1.91.
 - **Breaking:** `zodl-ohttp-client` is updated to 2.1.0 (see its changelog, sections "2.0.0"
   to "2.1.0"). The re-exported `ohttp::{OhttpConfig, OhttpConfigParams, OhttpNetworks,
