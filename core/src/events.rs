@@ -142,8 +142,9 @@ pub struct Progress {
     /// The blend stretches the pass-local ratio of fetched+scanned blocks between the pass's
     /// starting GLOBAL position (see [`Progress::pass_start_permille`]) and 1000, instead of
     /// the raw `scanned / pass_total` ratio this field used to be fed directly.
-    /// A catch-up run (see `catch_up_total`) reports its own reading in the snapshot while it
-    /// is active; this floor keeps being folded underneath.
+    /// A catch-up run (a catch-up of more than 100 blocks on a wallet that is not recovering)
+    /// reports its own reading in the snapshot while it is active; this floor keeps being
+    /// folded underneath.
     pub progress_permille_floor: AtomicU64,
     /// Catch-up run: total work of the run, counted in `catch_up_unit`. 0 means no run is
     /// active. A run is a catch-up of more than [`CATCH_UP_MIN_BLOCKS`] blocks on a wallet
@@ -329,7 +330,7 @@ pub const PASS_UNIT_WORK: u64 = 2;
 /// `progress_permille` starts at 0 and climbs to 1000 over the catch-up (a "catch-up run").
 /// A shorter catch-up keeps reporting the session floor, so the pass the engine runs for every
 /// new block never reads 0.
-pub const CATCH_UP_MIN_BLOCKS: u64 = 100;
+pub(crate) const CATCH_UP_MIN_BLOCKS: BlockCount = BlockCount::new(100);
 
 impl Progress {
     /// Bump `fetched_blocks` by `n` (Relaxed — poll-only, no ordering guarantee).
@@ -722,7 +723,7 @@ impl Progress {
 
     /// Fold `raw` (0..=1000) into the session-monotonic floor and return the floor.
     /// fetch_max keeps this session value from ever regressing while the handle lives (a
-    /// catch-up run reports its own reading instead; see [`Progress::catch_up_reading`]).
+    /// catch-up run reports its own reading instead).
     /// Promotes floor_unit only when the floor advances, retaining WORK provenance across
     /// BLOCKS fallback readings.
     #[inline]
@@ -1187,8 +1188,143 @@ pub enum Event {
     Failed { message: String },
 }
 
-/// Catch-up run bookkeeping (see [`CATCH_UP_MIN_BLOCKS`]). The scheduler is the only writer of
-/// the run's total, unit, start and generation. The snapshot reader only folds into the floor.
+/// A reading in permille, 0 to 1000. A value outside that range cannot be built, so a reading
+/// always fits the snapshot's `u16`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct Permille(u16);
+
+impl Permille {
+    /// The reading of a finished catch-up: a thousand permille.
+    const SCALE: u16 = 1000;
+    /// No progress yet.
+    pub(crate) const ZERO: Permille = Permille(0);
+    /// Everything done, [`Self::SCALE`].
+    pub(crate) const FULL: Permille = Permille(Self::SCALE);
+
+    /// The reading `value`, or [`Self::FULL`] when `value` is above it.
+    pub(crate) fn saturating_from(value: u64) -> Permille {
+        match u16::try_from(value) {
+            Ok(value) if value < Self::SCALE => Permille(value),
+            _ => Self::FULL,
+        }
+    }
+
+    /// `done` of `total`, rounded down and clamped at [`Self::FULL`]. [`Self::ZERO`] when
+    /// `total` is 0.
+    pub(crate) fn of(done: u64, total: u64) -> Permille {
+        done.saturating_mul(u64::from(Self::SCALE))
+            .checked_div(total)
+            .map_or(Self::ZERO, Permille::saturating_from)
+    }
+
+    /// The reading `share` of the way from `self` up to [`Self::FULL`]:
+    /// `self + (SCALE − self) × share / SCALE`, rounded down.
+    pub(crate) fn climb(self, share: Permille) -> Permille {
+        let start = u64::from(self.0);
+        let scale = u64::from(Self::SCALE);
+        Permille::saturating_from(start + (scale - start) * u64::from(share.0) / scale)
+    }
+}
+
+impl From<Permille> for u16 {
+    fn from(permille: Permille) -> u16 {
+        permille.0
+    }
+}
+
+impl From<Permille> for u64 {
+    fn from(permille: Permille) -> u64 {
+        u64::from(permille.0)
+    }
+}
+
+/// A number of blocks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct BlockCount(u64);
+
+impl BlockCount {
+    pub(crate) const fn new(blocks: u64) -> BlockCount {
+        BlockCount(blocks)
+    }
+}
+
+impl From<BlockCount> for u64 {
+    fn from(blocks: BlockCount) -> u64 {
+        blocks.0
+    }
+}
+
+/// An amount of scan work in work units: blocks plus shielded outputs/actions, the pass's
+/// work unit ([`PASS_UNIT_WORK`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct WorkUnits(u64);
+
+impl WorkUnits {
+    pub(crate) const fn new(units: u64) -> WorkUnits {
+        WorkUnits(units)
+    }
+}
+
+impl From<WorkUnits> for u64 {
+    fn from(units: WorkUnits) -> u64 {
+        units.0
+    }
+}
+
+/// An amount of catch-up work and the unit it is counted in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CatchUpWork {
+    /// Counted in blocks ([`PASS_UNIT_BLOCKS`]).
+    Blocks(BlockCount),
+    /// Counted in work units ([`PASS_UNIT_WORK`]).
+    Work(WorkUnits),
+}
+
+impl CatchUpWork {
+    /// The work of a round: `work` when it is `Some` and more than 0, otherwise `blocks`.
+    pub(crate) fn queued(blocks: BlockCount, work: Option<WorkUnits>) -> CatchUpWork {
+        match work {
+            Some(work) if u64::from(work) > 0 => CatchUpWork::Work(work),
+            _ => CatchUpWork::Blocks(blocks),
+        }
+    }
+
+    /// The stored unit code: [`PASS_UNIT_BLOCKS`] or [`PASS_UNIT_WORK`].
+    fn unit_code(self) -> u64 {
+        match self {
+            CatchUpWork::Blocks(_) => PASS_UNIT_BLOCKS,
+            CatchUpWork::Work(_) => PASS_UNIT_WORK,
+        }
+    }
+
+    /// The stored count, in the unit of [`Self::unit_code`].
+    fn count(self) -> u64 {
+        match self {
+            CatchUpWork::Blocks(blocks) => u64::from(blocks),
+            CatchUpWork::Work(units) => u64::from(units),
+        }
+    }
+}
+
+/// Which scheduling round of a pass a catch-up update belongs to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SchedulingRound {
+    /// The first round after the scheduler is entered, or the open-time seed.
+    First,
+    /// Any later round of the same scheduler entry.
+    Later,
+}
+
+/// Whether a catch-up run is active.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CatchUpRun {
+    Active,
+    Inactive,
+}
+
+/// Catch-up run bookkeeping (a catch-up of more than 100 blocks). The scheduler is the only
+/// writer of the run's total, unit, start and generation. The snapshot reader only folds into
+/// the floor.
 impl Progress {
     /// Bits of `catch_up_floor` that hold the permille. The generation sits above them.
     const CATCH_UP_PERMILLE_BITS: u32 = 16;
@@ -1196,32 +1332,38 @@ impl Progress {
 
     /// Whether a catch-up run is active.
     #[inline]
-    pub fn catch_up_run_active(&self) -> bool {
-        self.catch_up_total.load(Ordering::Relaxed) != 0
+    pub(crate) fn catch_up_run(&self) -> CatchUpRun {
+        if self.catch_up_total.load(Ordering::Relaxed) != 0 {
+            CatchUpRun::Active
+        } else {
+            CatchUpRun::Inactive
+        }
     }
 
-    /// Begin a catch-up run of `total` work counted in `unit`, replacing the active run, if
-    /// any. The run's start and unit are stored first, then the floor with a new
+    /// Begin a catch-up run of `total` work, replacing the active run, if any. The run's start
+    /// and unit are stored first, then the floor with a new
     /// generation (restarting at 0) with `Release`, and the total LAST: the total is what
     /// makes the run active. A reader that loads the new generation with `Acquire` therefore
     /// also sees this run's start and unit, so it can never fold an earlier run's reading
     /// under this run's generation. It also remembers the chain tip as the run's latest round.
-    pub fn begin_catch_up_run(&self, unit: u64, total: u64) {
+    pub(crate) fn begin_catch_up_run(&self, total: CatchUpWork) {
         let generation = (self.catch_up_floor.load(Ordering::Relaxed)
             >> Self::CATCH_UP_PERMILLE_BITS)
             .wrapping_add(1);
         self.catch_up_start_permille.store(0, Ordering::Relaxed);
-        self.catch_up_unit.store(unit, Ordering::Relaxed);
+        self.catch_up_unit
+            .store(total.unit_code(), Ordering::Relaxed);
         self.catch_up_tip.store(self.chain_tip(), Ordering::Relaxed);
         self.catch_up_floor.store(
             generation << Self::CATCH_UP_PERMILLE_BITS,
             Ordering::Release,
         );
-        self.catch_up_total.store(total.max(1), Ordering::Relaxed);
+        self.catch_up_total
+            .store(total.count().max(1), Ordering::Relaxed);
     }
 
     /// End the catch-up run, if any. The snapshot reports the session floor again.
-    pub fn end_catch_up_run(&self) {
+    pub(crate) fn end_catch_up_run(&self) {
         self.catch_up_total.store(0, Ordering::Relaxed);
     }
 
@@ -1229,20 +1371,28 @@ impl Progress {
     /// when the tip went down. The engine fetches the tip once per pass, so on a first round
     /// this counts the blocks since the previous pass began. More than [`CATCH_UP_MIN_BLOCKS`]
     /// begins a new run (see `scheduler::update_catch_up_progress`).
-    pub fn catch_up_blocks_since_latest_round(&self) -> u64 {
-        self.chain_tip()
-            .saturating_sub(self.catch_up_tip.load(Ordering::Relaxed))
+    pub(crate) fn catch_up_blocks_since_latest_round(&self) -> BlockCount {
+        BlockCount::new(
+            self.chain_tip()
+                .saturating_sub(self.catch_up_tip.load(Ordering::Relaxed)),
+        )
     }
 
-    /// One scheduling round of an active run: `remaining` work is left, counted in `unit`.
-    /// Returns the run's position in permille.
+    /// One scheduling round of an active run: `remaining` work is left. Returns the run's
+    /// position.
     ///
     /// The total grows to `remaining` when more work appears than the run started with. A
-    /// `unit` other than the run's restarts the total at `remaining`, so the position restarts
-    /// at 0 while the floor keeps the reading. On a `first_round` the position becomes the
-    /// start the snapshot stretches from. The position is folded into the floor. The round
-    /// also remembers the chain tip.
-    pub fn advance_catch_up_run(&self, unit: u64, remaining: u64, first_round: bool) -> u64 {
+    /// `remaining` counted in another unit than the run's restarts the total at `remaining`, so
+    /// the position restarts at 0 while the floor keeps the reading. On a
+    /// [`SchedulingRound::First`] the position becomes the start the snapshot stretches from.
+    /// The position is folded into the floor. The round also remembers the chain tip.
+    pub(crate) fn advance_catch_up_run(
+        &self,
+        remaining: CatchUpWork,
+        round: SchedulingRound,
+    ) -> Permille {
+        let unit = remaining.unit_code();
+        let remaining = remaining.count();
         let remaining_or_one = remaining.max(1);
         if self.catch_up_unit.load(Ordering::Relaxed) != unit {
             self.catch_up_unit.store(unit, Ordering::Relaxed);
@@ -1253,11 +1403,11 @@ impl Progress {
             .catch_up_total
             .fetch_max(remaining_or_one, Ordering::Relaxed)
             .max(remaining_or_one);
-        let position = total.saturating_sub(remaining).saturating_mul(1000) / total;
+        let position = Permille::of(total.saturating_sub(remaining), total);
         self.catch_up_tip.store(self.chain_tip(), Ordering::Relaxed);
-        if first_round {
+        if round == SchedulingRound::First {
             self.catch_up_start_permille
-                .store(position, Ordering::Relaxed);
+                .store(u64::from(position), Ordering::Relaxed);
         }
         let generation =
             self.catch_up_floor.load(Ordering::Relaxed) >> Self::CATCH_UP_PERMILLE_BITS;
@@ -1265,8 +1415,8 @@ impl Progress {
         position
     }
 
-    /// The run's reading for a snapshot, or `None` when no run is active. `pass_permille` is
-    /// the pass-local share of fetched and scanned work (0..=1000); the reading stretches it
+    /// The run's reading for a snapshot, or `None` when no run is active. `pass_share` is
+    /// the pass-local share of fetched and scanned work; the reading stretches it
     /// from the run's start up to 1000 and folds it into the run's floor.
     ///
     /// The generation is loaded FIRST, with `Acquire`, before the total and the start. It
@@ -1277,27 +1427,24 @@ impl Progress {
     /// below sees another generation and stores nothing. Either way a reading computed from an
     /// earlier run's start never reaches a later run's floor.
     ///
-    /// `pass_permille` is computed by the caller from the pass counters, which carry no run
+    /// `pass_share` is computed by the caller from the pass counters, which carry no run
     /// generation: a poll that races a first round can stretch a share computed before that
     /// round from the new start. The floor then holds that reading until the work passes it.
-    pub fn catch_up_reading(&self, pass_permille: u64) -> Option<u64> {
+    pub(crate) fn catch_up_reading(&self, pass_share: Permille) -> Option<Permille> {
         let generation =
             self.catch_up_floor.load(Ordering::Acquire) >> Self::CATCH_UP_PERMILLE_BITS;
         if self.catch_up_total.load(Ordering::Relaxed) == 0 {
             return None;
         }
-        let start = self
-            .catch_up_start_permille
-            .load(Ordering::Relaxed)
-            .min(1000);
-        let raw = start + (1000 - start) * pass_permille.min(1000) / 1000;
+        let start = Permille::saturating_from(self.catch_up_start_permille.load(Ordering::Relaxed));
+        let raw = start.climb(pass_share);
         Some(self.fold_catch_up_floor(generation, raw))
     }
 
     /// Raise the floor of the run with `generation` to `permille`, then return the current
     /// floor. A floor that belongs to another generation is left as it is.
-    fn fold_catch_up_floor(&self, generation: u64, permille: u64) -> u64 {
-        let permille = permille.min(1000);
+    fn fold_catch_up_floor(&self, generation: u64, permille: Permille) -> Permille {
+        let permille = u64::from(permille);
         // An explicit compare-exchange loop: `fetch_update` is deprecated on current toolchains
         // and its replacement is newer than the crate's minimum Rust version.
         let mut packed = self.catch_up_floor.load(Ordering::Relaxed);
@@ -1317,7 +1464,9 @@ impl Progress {
                 Err(actual) => packed = actual,
             }
         }
-        self.catch_up_floor.load(Ordering::Relaxed) & Self::CATCH_UP_PERMILLE_MASK
+        Permille::saturating_from(
+            self.catch_up_floor.load(Ordering::Relaxed) & Self::CATCH_UP_PERMILLE_MASK,
+        )
     }
 }
 
@@ -2296,51 +2445,110 @@ mod catch_up_run_tests {
     #[test]
     fn no_run_reports_no_reading() {
         let p = Progress::default();
-        assert!(!p.catch_up_run_active());
-        assert_eq!(p.catch_up_reading(500), None);
+        assert_eq!(p.catch_up_run(), CatchUpRun::Inactive);
+        assert_eq!(
+            p.catch_up_reading(Permille::saturating_from(500))
+                .map(u16::from),
+            None
+        );
     }
 
     #[test]
     fn a_run_reads_from_zero_to_a_thousand_and_never_lower() {
         let p = Progress::default();
-        p.begin_catch_up_run(PASS_UNIT_BLOCKS, 8_064);
-        assert!(p.catch_up_run_active());
-        assert_eq!(p.catch_up_reading(0), Some(0));
-        assert_eq!(p.catch_up_reading(250), Some(250));
+        p.begin_catch_up_run(CatchUpWork::Blocks(BlockCount::new(8_064)));
+        assert_eq!(p.catch_up_run(), CatchUpRun::Active);
         assert_eq!(
-            p.catch_up_reading(100),
+            p.catch_up_reading(Permille::saturating_from(0))
+                .map(u16::from),
+            Some(0)
+        );
+        assert_eq!(
+            p.catch_up_reading(Permille::saturating_from(250))
+                .map(u16::from),
+            Some(250)
+        );
+        assert_eq!(
+            p.catch_up_reading(Permille::saturating_from(100))
+                .map(u16::from),
             Some(250),
             "the reading never goes down within a run"
         );
-        assert_eq!(p.catch_up_reading(1000), Some(1000));
-        assert_eq!(p.catch_up_reading(5000), Some(1000), "clamped to 1000");
+        assert_eq!(
+            p.catch_up_reading(Permille::saturating_from(1000))
+                .map(u16::from),
+            Some(1000)
+        );
+        assert_eq!(
+            p.catch_up_reading(Permille::saturating_from(5000))
+                .map(u16::from),
+            Some(1000),
+            "clamped to 1000"
+        );
     }
 
     #[test]
     fn a_first_round_takes_the_run_position_as_the_new_start() {
         let p = Progress::default();
-        p.begin_catch_up_run(PASS_UNIT_BLOCKS, 8_064);
-        assert_eq!(p.catch_up_reading(400), Some(400));
+        p.begin_catch_up_run(CatchUpWork::Blocks(BlockCount::new(8_064)));
+        assert_eq!(
+            p.catch_up_reading(Permille::saturating_from(400))
+                .map(u16::from),
+            Some(400)
+        );
         // A later pass of the same run: 6,048 of 8,064 blocks are left.
-        assert_eq!(p.advance_catch_up_run(PASS_UNIT_BLOCKS, 6_048, true), 250);
-        assert_eq!(p.catch_up_reading(0), Some(400), "held at the earlier high");
-        assert_eq!(p.catch_up_reading(200), Some(400), "250 + 750 × 0.2 = 400");
-        assert_eq!(p.catch_up_reading(600), Some(700), "250 + 750 × 0.6 = 700");
-        assert_eq!(p.catch_up_reading(1000), Some(1000));
+        assert_eq!(
+            u16::from(p.advance_catch_up_run(
+                CatchUpWork::Blocks(BlockCount::new(6_048)),
+                SchedulingRound::First
+            )),
+            250
+        );
+        assert_eq!(
+            p.catch_up_reading(Permille::saturating_from(0))
+                .map(u16::from),
+            Some(400),
+            "held at the earlier high"
+        );
+        assert_eq!(
+            p.catch_up_reading(Permille::saturating_from(200))
+                .map(u16::from),
+            Some(400),
+            "250 + 750 × 0.2 = 400"
+        );
+        assert_eq!(
+            p.catch_up_reading(Permille::saturating_from(600))
+                .map(u16::from),
+            Some(700),
+            "250 + 750 × 0.6 = 700"
+        );
+        assert_eq!(
+            p.catch_up_reading(Permille::saturating_from(1000))
+                .map(u16::from),
+            Some(1000)
+        );
     }
 
     #[test]
     fn a_later_round_folds_its_position_but_keeps_the_start() {
         let p = Progress::default();
-        p.begin_catch_up_run(PASS_UNIT_BLOCKS, 1_000);
-        assert_eq!(p.advance_catch_up_run(PASS_UNIT_BLOCKS, 400, false), 600);
+        p.begin_catch_up_run(CatchUpWork::Blocks(BlockCount::new(1_000)));
         assert_eq!(
-            p.catch_up_reading(0),
+            u16::from(p.advance_catch_up_run(
+                CatchUpWork::Blocks(BlockCount::new(400)),
+                SchedulingRound::Later
+            )),
+            600
+        );
+        assert_eq!(
+            p.catch_up_reading(Permille::saturating_from(0))
+                .map(u16::from),
             Some(600),
             "the round's position is folded into the floor"
         );
         assert_eq!(
-            p.catch_up_reading(700),
+            p.catch_up_reading(Permille::saturating_from(700))
+                .map(u16::from),
             Some(700),
             "the start is still 0: 0 + 1000 × 0.7"
         );
@@ -2349,32 +2557,72 @@ mod catch_up_run_tests {
     #[test]
     fn the_total_grows_when_more_work_appears() {
         let p = Progress::default();
-        p.begin_catch_up_run(PASS_UNIT_BLOCKS, 1_000);
-        assert_eq!(p.advance_catch_up_run(PASS_UNIT_BLOCKS, 2_000, true), 0);
-        assert_eq!(p.advance_catch_up_run(PASS_UNIT_BLOCKS, 1_500, false), 250);
+        p.begin_catch_up_run(CatchUpWork::Blocks(BlockCount::new(1_000)));
+        assert_eq!(
+            u16::from(p.advance_catch_up_run(
+                CatchUpWork::Blocks(BlockCount::new(2_000)),
+                SchedulingRound::First
+            )),
+            0
+        );
+        assert_eq!(
+            u16::from(p.advance_catch_up_run(
+                CatchUpWork::Blocks(BlockCount::new(1_500)),
+                SchedulingRound::Later
+            )),
+            250
+        );
     }
 
     #[test]
     fn a_unit_change_restarts_the_position_and_keeps_the_reading() {
         let p = Progress::default();
-        p.begin_catch_up_run(PASS_UNIT_WORK, 10_000);
-        assert_eq!(p.catch_up_reading(300), Some(300));
-        assert_eq!(p.advance_catch_up_run(PASS_UNIT_BLOCKS, 500, true), 0);
-        assert_eq!(p.catch_up_reading(100), Some(300), "held until passed");
-        assert_eq!(p.catch_up_reading(900), Some(900));
+        p.begin_catch_up_run(CatchUpWork::Work(WorkUnits::new(10_000)));
+        assert_eq!(
+            p.catch_up_reading(Permille::saturating_from(300))
+                .map(u16::from),
+            Some(300)
+        );
+        assert_eq!(
+            u16::from(p.advance_catch_up_run(
+                CatchUpWork::Blocks(BlockCount::new(500)),
+                SchedulingRound::First
+            )),
+            0
+        );
+        assert_eq!(
+            p.catch_up_reading(Permille::saturating_from(100))
+                .map(u16::from),
+            Some(300),
+            "held until passed"
+        );
+        assert_eq!(
+            p.catch_up_reading(Permille::saturating_from(900))
+                .map(u16::from),
+            Some(900)
+        );
     }
 
     #[test]
     fn ending_a_run_stops_the_reading_and_a_new_run_starts_at_zero() {
         let p = Progress::default();
-        p.begin_catch_up_run(PASS_UNIT_BLOCKS, 1_000);
-        assert_eq!(p.catch_up_reading(900), Some(900));
-        p.end_catch_up_run();
-        assert!(!p.catch_up_run_active());
-        assert_eq!(p.catch_up_reading(900), None);
-        p.begin_catch_up_run(PASS_UNIT_BLOCKS, 2_000);
+        p.begin_catch_up_run(CatchUpWork::Blocks(BlockCount::new(1_000)));
         assert_eq!(
-            p.catch_up_reading(0),
+            p.catch_up_reading(Permille::saturating_from(900))
+                .map(u16::from),
+            Some(900)
+        );
+        p.end_catch_up_run();
+        assert_eq!(p.catch_up_run(), CatchUpRun::Inactive);
+        assert_eq!(
+            p.catch_up_reading(Permille::saturating_from(900))
+                .map(u16::from),
+            None
+        );
+        p.begin_catch_up_run(CatchUpWork::Blocks(BlockCount::new(2_000)));
+        assert_eq!(
+            p.catch_up_reading(Permille::saturating_from(0))
+                .map(u16::from),
             Some(0),
             "a new run does not inherit the old floor"
         );
@@ -2383,37 +2631,104 @@ mod catch_up_run_tests {
     #[test]
     fn a_fold_for_an_earlier_run_does_not_reach_a_later_one() {
         let p = Progress::default();
-        p.begin_catch_up_run(PASS_UNIT_BLOCKS, 1_000);
+        p.begin_catch_up_run(CatchUpWork::Blocks(BlockCount::new(1_000)));
         let earlier = p.catch_up_floor.load(Ordering::Relaxed) >> Progress::CATCH_UP_PERMILLE_BITS;
         p.end_catch_up_run();
-        p.begin_catch_up_run(PASS_UNIT_BLOCKS, 1_000);
+        p.begin_catch_up_run(CatchUpWork::Blocks(BlockCount::new(1_000)));
         assert_eq!(
-            p.fold_catch_up_floor(earlier, 990),
+            u16::from(p.fold_catch_up_floor(earlier, Permille::saturating_from(990))),
             0,
             "a stale generation folds nothing"
         );
-        assert_eq!(p.catch_up_reading(0), Some(0));
+        assert_eq!(
+            p.catch_up_reading(Permille::saturating_from(0))
+                .map(u16::from),
+            Some(0)
+        );
     }
 
     #[test]
     fn blocks_since_the_latest_round_count_from_the_tip_the_run_last_saw() {
         let p = Progress::default();
         p.set_chain_tip(5_000);
-        p.begin_catch_up_run(PASS_UNIT_BLOCKS, 1_000);
-        assert_eq!(p.catch_up_blocks_since_latest_round(), 0);
+        p.begin_catch_up_run(CatchUpWork::Blocks(BlockCount::new(1_000)));
+        assert_eq!(u64::from(p.catch_up_blocks_since_latest_round()), 0);
         p.set_chain_tip(5_150);
-        assert_eq!(p.catch_up_blocks_since_latest_round(), 150);
-        p.advance_catch_up_run(PASS_UNIT_BLOCKS, 1_000, true);
+        assert_eq!(u64::from(p.catch_up_blocks_since_latest_round()), 150);
+        p.advance_catch_up_run(
+            CatchUpWork::Blocks(BlockCount::new(1_000)),
+            SchedulingRound::First,
+        );
         assert_eq!(
-            p.catch_up_blocks_since_latest_round(),
+            u64::from(p.catch_up_blocks_since_latest_round()),
             0,
             "every round remembers the tip"
         );
         p.set_chain_tip(5_100);
         assert_eq!(
-            p.catch_up_blocks_since_latest_round(),
+            u64::from(p.catch_up_blocks_since_latest_round()),
             0,
             "a lower tip counts as none"
+        );
+    }
+
+    #[test]
+    fn permille_clamps_at_a_thousand() {
+        assert_eq!(u16::from(Permille::saturating_from(999)), 999);
+        assert_eq!(Permille::saturating_from(1000), Permille::FULL);
+        assert_eq!(Permille::saturating_from(1001), Permille::FULL);
+        assert_eq!(Permille::saturating_from(u64::MAX), Permille::FULL);
+        assert_eq!(u64::from(Permille::FULL), 1000);
+    }
+
+    #[test]
+    fn permille_of_rounds_down_clamps_and_reads_zero_without_a_total() {
+        assert_eq!(u16::from(Permille::of(2_016, 8_064)), 250);
+        assert_eq!(u16::from(Permille::of(1, 3)), 333);
+        assert_eq!(Permille::of(10, 10), Permille::FULL);
+        assert_eq!(Permille::of(20, 10), Permille::FULL);
+        assert_eq!(Permille::of(5, 0), Permille::ZERO);
+    }
+
+    #[test]
+    fn permille_climb_stretches_a_share_from_the_start_to_a_thousand() {
+        let pm = Permille::saturating_from;
+        assert_eq!(pm(250).climb(pm(200)), pm(400));
+        assert_eq!(pm(250).climb(pm(600)), pm(700));
+        assert_eq!(pm(250).climb(Permille::FULL), Permille::FULL);
+        assert_eq!(Permille::ZERO.climb(pm(700)), pm(700));
+        assert_eq!(Permille::FULL.climb(Permille::ZERO), Permille::FULL);
+        assert_eq!(
+            pm(35).climb(pm(741)),
+            pm(750),
+            "35 + 965 × 0.741, rounded down"
+        );
+    }
+
+    #[test]
+    fn catch_up_work_counts_work_units_only_when_there_are_some() {
+        let blocks = BlockCount::new(500);
+        assert_eq!(
+            CatchUpWork::queued(blocks, Some(WorkUnits::new(40_000))),
+            CatchUpWork::Work(WorkUnits::new(40_000))
+        );
+        assert_eq!(
+            CatchUpWork::queued(blocks, Some(WorkUnits::new(0))),
+            CatchUpWork::Blocks(blocks)
+        );
+        assert_eq!(
+            CatchUpWork::queued(blocks, None),
+            CatchUpWork::Blocks(blocks)
+        );
+    }
+
+    #[test]
+    fn the_catch_up_threshold_is_more_than_a_hundred_blocks() {
+        assert_eq!(u64::from(CATCH_UP_MIN_BLOCKS), 100);
+        assert!(BlockCount::new(101) > CATCH_UP_MIN_BLOCKS);
+        assert!(
+            BlockCount::new(100) <= CATCH_UP_MIN_BLOCKS,
+            "100 blocks are not more than the threshold"
         );
     }
 }

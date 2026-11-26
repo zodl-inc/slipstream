@@ -42,7 +42,10 @@ use std::{
 };
 use tokio::{runtime::Runtime, task::AbortHandle};
 
-use crate::{config::Endpoint, events::Progress};
+use crate::{
+    config::Endpoint,
+    events::{Permille, Progress},
+};
 
 /// C-compatible snapshot struct. All fields are C-safe integers.
 /// Maps to `FfiSlipstreamSnapshot` in `zcashlc.h` (cbindgen generates this).
@@ -85,7 +88,7 @@ pub struct FfiSlipstreamSnapshot {
     /// Blessed progress value, 0..=1000. Done forces 1000. Replaces host-side % math.
     ///
     /// While a catch-up run is active (the wallet is not recovering and began the catch-up
-    /// with more than `CATCH_UP_MIN_BLOCKS` blocks queued) this is the run's own reading: 0 at
+    /// with more than 100 blocks queued) this is the run's own reading: 0 at
     /// its start, 1000 when its work is done, never regressing within the run. Otherwise it is
     /// the session value described next.
     ///
@@ -663,14 +666,13 @@ pub fn derive_snapshot(p: &crate::events::Progress, state: SyncState) -> FfiSlip
         };
         // A catch-up run reports its own reading instead: the pass-local share stretched from
         // the run's position at the latest first round. Done always reports the session 1000.
-        // Both values are clamped to 1000 (the run's fold and `permille_floor`), so `as u16`
-        // is lossless.
-        let progress_permille = match state {
+        let session_permille = Permille::saturating_from(session_permille);
+        let progress_permille = u16::from(match state {
             SyncState::Done => session_permille,
             _ => p
-                .catch_up_reading(pass_permille)
+                .catch_up_reading(Permille::saturating_from(pass_permille))
                 .unwrap_or(session_permille),
-        } as u16;
+        });
         // Fail-safe latch: terminal states force NOT-recovering regardless of the live flag —
         // a dead pass can never wedge a host's "Restoring" UI (previously Swift-side hardening).
         let is_recovering_u8 = match state {
@@ -1655,7 +1657,7 @@ mod tests {
 #[cfg(test)]
 mod catch_up_snapshot_tests {
     use super::*;
-    use crate::events::{PASS_UNIT_BLOCKS, Progress};
+    use crate::events::{BlockCount, CatchUpWork, PASS_UNIT_BLOCKS, Progress};
 
     #[test]
     fn an_active_run_replaces_the_session_floor_in_the_snapshot() {
@@ -1665,7 +1667,7 @@ mod catch_up_snapshot_tests {
             derive_snapshot(&p, SyncState::Syncing).progress_permille,
             1000
         );
-        p.begin_catch_up_run(PASS_UNIT_BLOCKS, 8_064);
+        p.begin_catch_up_run(CatchUpWork::Blocks(BlockCount::new(8_064)));
         assert_eq!(derive_snapshot(&p, SyncState::Syncing).progress_permille, 0);
         assert_eq!(derive_snapshot(&p, SyncState::Idle).progress_permille, 0);
         assert_eq!(
@@ -1677,14 +1679,14 @@ mod catch_up_snapshot_tests {
     #[test]
     fn done_reports_a_thousand_even_while_a_run_is_active() {
         let p = Progress::default();
-        p.begin_catch_up_run(PASS_UNIT_BLOCKS, 8_064);
+        p.begin_catch_up_run(CatchUpWork::Blocks(BlockCount::new(8_064)));
         assert_eq!(derive_snapshot(&p, SyncState::Done).progress_permille, 1000);
     }
 
     #[test]
     fn the_session_floor_keeps_being_folded_under_an_active_run() {
         let p = Progress::default();
-        p.begin_catch_up_run(PASS_UNIT_BLOCKS, 1_000);
+        p.begin_catch_up_run(CatchUpWork::Blocks(BlockCount::new(1_000)));
         p.set_pass_total(1_000);
         p.set_pass_start_permille(900);
         p.add_fetched(500);
