@@ -10,6 +10,69 @@ workspace.
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-11-26
+
+### Added
+
+- `ohttp::ThirdPartyHostLists`: the third-party hosts each configured gateway carries, as the
+  gateway publishes them. It holds one `zodl-ohttp-client` 2.1.0 `ThirdPartyHosts` per configured
+  network, each starting from the list the caller compiles in. `hosts(network)` is the list to
+  ask (`carried_authority`, `filter_servers`, `report_unknown_authority`, and `begin_refresh` /
+  `finish_refresh` / `fail_refresh` for a caller with a transport of its own).
+  `refresh(network, dialer)` runs one due refresh over this crate's OHTTP client, through that
+  network's relay and gateway, within `ohttp::HOST_LIST_REFRESH_TIMEOUT` (30 s). Nothing
+  refreshes by itself, a failed refresh keeps the list held, and a host that is not carried is
+  never reached another way. The crate's host-list types are re-exported from `ohttp`.
+
+### Changed
+
+- Migrated to `arti-client 0.44` and `tor-rtcompat 0.44`, and to `zcash_client_backend 0.25.0`
+  built on the same Arti. The Arti types in the public API (the client inside `TorConn`, and
+  the Tor transport variant in `ohttp`) are now the 0.44 types, so a caller that builds or
+  passes them must depend on `arti-client 0.44` too.
+- **Behaviour change:** `FfiSlipstreamSnapshot::progress_permille` (and `derive_snapshot`)
+  report a catch-up's own progress. When the wallet is not recovering and more than 100 blocks
+  are queued, the value starts at 0 and climbs to 1000 over the catch-up, where it used to stay
+  at the session floor (1000 for a wallet that was synced when it was last closed). It does not
+  regress within one catch-up and continues across passes on the same handle (a resume that
+  finds more than 100 new blocks since the stopped pass began starts a new one), but it is no
+  longer monotonic for the whole life of the handle: a synced wallet reads 1000 after `open()`
+  and drops once the first scheduling round learns the gap. A restore, an import, a catch-up
+  of 100 blocks or fewer and `Done` report what they did before. Hosts that assumed the value
+  never drops must be updated; see HOSTING.md §5.1.
+- MSRV is now 1.91.
+- **Breaking:** `zodl-ohttp-client` is updated to 2.1.0 (see its changelog, sections "2.0.0"
+  to "2.1.0"). The re-exported `ohttp::{OhttpConfig, OhttpConfigParams, OhttpNetworks,
+  ConfigError, ConfigField}` are now the 2.0 types, so `EngineConfig::new` and the other
+  functions that take an `OhttpNetworks` need a configuration built with `zodl-ohttp-client`
+  2.1.0 or later (or through these re-exports). Callers that build the configuration with
+  `zodl-ohttp-client` 1.x must move to 2.1.0 or later with this release.
+- OHTTP configurations are checked more strictly by `OhttpConfig::new` and
+  `OhttpNetworks::new`. Refused: a relay URL on either network's gateway host; a relay URL
+  with non-ASCII text, an encoded `/` or `\`, an empty path segment or a malformed
+  percent-escape; and two networks sharing one relay under different spellings (relay URLs
+  are compared by canonical host, port and path, the path ignoring ASCII case). A gateway
+  host written as a numeric IPv4 alias (`0xc0000201`) is read as the address it names, and a
+  relay on an IPv6 literal embedding an IPv4 address (IPv4-mapped, IPv4-compatible or NAT64
+  `64:ff9b::/96`) as on that address: a relay on a gateway's address in any of these
+  spellings is refused, and so are two networks whose gateway hosts, or whose relays, are
+  spellings of one address. Such a gateway host is still accepted on its own. Requests go to
+  the canonical form of the relay URL (`OhttpConfig::relay_url()`: one trailing `/` removed,
+  host in lower case, no `:443`, dot segments resolved).
+- Every request to an OHTTP relay (the encapsulated post and the key-configuration fetch)
+  and every DNS-over-HTTPS key fetch also sends `Accept-Language: en`, the set of fixed
+  headers all Zodl clients send. Encapsulated request headers are unchanged.
+- Key-configuration errors (from the signed envelope and the DNS-over-HTTPS answer) no longer
+  quote what the relay or resolver sent: a network mismatch reads `signed for another network,
+  not <expected network>`, without the envelope's network or key id. Callers that match on
+  these messages must be updated.
+
+### Fixed
+
+- Tor connections no longer fail outright while the Tor consensus omits its
+  `bandwidth-weights` line. With Arti 0.43 every guard then had zero weight and no circuit
+  could be built; Arti 0.44 picks guards at random in that case.
+
 ## [0.6.0] - 2026-11-13
 
 ### Fixed

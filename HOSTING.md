@@ -277,12 +277,31 @@ first-N-seconds special cases; they solve a problem that no longer exists and re
 ones that were already fixed.
 
 ### 5.1 `progress_permille` — render it, never derive it
-0..=1000. Guarantees: **never regresses** while the handle lives; a synced wallet's
-catch-up starts ~1000 (no 0% flash); an interrupted restore **resumes at its true
-position**; when the scan scope *expands* (an account with an older birthday is imported,
-a rewind re-grows the queue) the floor **re-baselines itself** so the re-scan reads as a
-genuine 0→100% climb. Every height-ratio formula a host invents is wrong in at least one
-of those cases — that is why this field exists. `state == 3` forces 1000.
+0..=1000. It reports how far the engine is through what it is doing now.
+
+- **Restore, import, rewind below the recovery height** (`is_recovering` = 1): the wallet's
+  position in its whole history. An interrupted restore **resumes at its true position**;
+  when the scan scope *expands* (an account with an older birthday is imported, a rewind
+  re-grows the queue) the floor **re-baselines itself** so the re-scan reads as a genuine
+  climb.
+  This case relies on the wallet's accounts carrying a recovery height (`recover_until`); for
+  an account created without one, a restore or an import's backfill reads as a catch-up.
+- **Catch-up** (`is_recovering` = 0, and more than 100 blocks queued, when a pass's first
+  scheduling round or `open()` looks at the queue; that includes a rewind above the recovery
+  height): the catch-up's own progress. It starts at 0 and climbs to 1000 as the queued work is
+  fetched and scanned, also once fewer than 100 blocks are left. It **never regresses within
+  one catch-up**, and it continues across stop and start on the same handle. A new handle
+  starts again from 0 for the work that is left, and so does a resume that finds more than 100
+  new blocks since the stopped pass began (about two hours, that pass's own running time
+  included).
+- **A shorter catch-up** (100 blocks or fewer, which includes the pass for every new block)
+  keeps reading ~1000, so there is no 0% flash.
+
+Two things a host must expect. After `open()` a wallet that was synced when it was last
+closed reads 1000 until the first scheduling round of the pass learns the gap, and then
+drops to the catch-up's low reading. And the value is not monotonic from one catch-up to the
+next. Every height-ratio formula a host invents is wrong in at least one of these cases —
+that is why this field exists. `state == 3` forces 1000.
 
 ### 5.2 `is_recovering` — the restore flag
 1 while queued scan work remains below the account's `recover_until` height (a restore or
