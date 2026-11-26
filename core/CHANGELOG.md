@@ -10,6 +10,8 @@ workspace.
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-11-26
+
 ### Added
 
 - `ohttp::ThirdPartyHostLists`: the third-party hosts each configured gateway carries, as the
