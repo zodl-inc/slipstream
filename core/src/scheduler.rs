@@ -308,7 +308,9 @@ pub(crate) fn update_pass_progress(
 /// Whether the wallet is inside its recovery (restore backfill) window.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum WalletRecovery {
+    /// The wallet is inside its recovery window.
     Recovering,
+    /// The wallet is not inside its recovery window.
     NotRecovering,
 }
 
@@ -328,27 +330,28 @@ pub(crate) enum WalletRecovery {
 /// began, that pass's own running time included. A smaller gap, and a failover re-entry in the
 /// same pass, continue the run.
 ///
-/// `remaining` is the queued work, in work units when the round counts them, otherwise in
-/// blocks (see [`CatchUpWork::queued`]).
+/// `queued_blocks` is the number of blocks queued. `queued_work` is the queued work in work
+/// units when the pass counts them, otherwise `None`; the run is then counted in work units, or
+/// in blocks when there are none (see [`CatchUpWork::queued`]).
 pub(crate) fn update_catch_up_progress(
     p: &Progress,
     recovery: WalletRecovery,
     round: SchedulingRound,
     queued_blocks: BlockCount,
-    remaining: CatchUpWork,
+    queued_work: Option<WorkUnits>,
 ) {
     if recovery == WalletRecovery::Recovering {
         p.end_catch_up_run();
         return;
     }
-    let first_round = round == SchedulingRound::First;
+    let remaining = CatchUpWork::queued(queued_blocks, queued_work);
     if p.catch_up_run() == CatchUpRun::Inactive {
-        if first_round && queued_blocks > CATCH_UP_MIN_BLOCKS {
+        if round == SchedulingRound::First && queued_blocks > CATCH_UP_MIN_BLOCKS {
             p.begin_catch_up_run(remaining);
         }
         return;
     }
-    if first_round
+    if round == SchedulingRound::First
         && queued_blocks > CATCH_UP_MIN_BLOCKS
         && p.catch_up_blocks_since_latest_round() > CATCH_UP_MIN_BLOCKS
     {
@@ -501,7 +504,7 @@ pub fn seed_progress_from_wallet(
         },
         SchedulingRound::First,
         queued_blocks,
-        CatchUpWork::queued(queued_blocks, open_work),
+        open_work,
     );
     tracing::info!(
         tip,
@@ -752,11 +755,8 @@ pub async fn run_to_completion(
                 },
                 scheduling_round,
                 queued_blocks,
-                CatchUpWork::queued(
-                    queued_blocks,
-                    p.pass_unit_is_work()
-                        .then(|| WorkUnits::new(sum_remaining_work)),
-                ),
+                p.pass_unit_is_work()
+                    .then(|| WorkUnits::new(sum_remaining_work)),
             );
         }
         scheduling_round = SchedulingRound::Later;
@@ -4650,13 +4650,7 @@ mod catch_up_progress_tests {
         let pending: Vec<_> = std::iter::once((tip + 1 - gap)..(tip + 1)).collect();
         p.set_recovering(recovery == WalletRecovery::Recovering);
         update_pass_progress(p, scanned_so_far, &pending, Some(BIRTHDAY), &mut 0, 0, None);
-        update_catch_up_progress(
-            p,
-            recovery,
-            scheduling_round,
-            BlockCount::new(gap),
-            CatchUpWork::Blocks(BlockCount::new(gap)),
-        );
+        update_catch_up_progress(p, recovery, scheduling_round, BlockCount::new(gap), None);
     }
 
     fn reading(p: &Progress) -> u16 {
@@ -4948,14 +4942,14 @@ mod catch_up_progress_tests {
             WalletRecovery::NotRecovering,
             SchedulingRound::First,
             BlockCount::new(1_000),
-            CatchUpWork::Work(WorkUnits::new(40_000)),
+            Some(WorkUnits::new(40_000)),
         );
         update_catch_up_progress(
             &p,
             WalletRecovery::NotRecovering,
             SchedulingRound::Later,
             BlockCount::new(500),
-            CatchUpWork::Work(WorkUnits::new(20_000)),
+            Some(WorkUnits::new(20_000)),
         );
         assert_eq!(
             p.catch_up_reading(Permille::saturating_from(0))
@@ -4968,7 +4962,7 @@ mod catch_up_progress_tests {
             WalletRecovery::NotRecovering,
             SchedulingRound::First,
             BlockCount::new(560),
-            CatchUpWork::Work(WorkUnits::new(22_400)),
+            Some(WorkUnits::new(22_400)),
         );
         p.set_chain_tip(1_000_120);
         update_catch_up_progress(
@@ -4976,7 +4970,7 @@ mod catch_up_progress_tests {
             WalletRecovery::NotRecovering,
             SchedulingRound::First,
             BlockCount::new(620),
-            CatchUpWork::Work(WorkUnits::new(24_800)),
+            Some(WorkUnits::new(24_800)),
         );
         assert_eq!(
             p.catch_up_reading(Permille::saturating_from(0))
@@ -4990,7 +4984,7 @@ mod catch_up_progress_tests {
             WalletRecovery::NotRecovering,
             SchedulingRound::First,
             BlockCount::new(720),
-            CatchUpWork::Work(WorkUnits::new(28_800)),
+            Some(WorkUnits::new(28_800)),
         );
         assert_eq!(
             p.catch_up_reading(Permille::saturating_from(0))
@@ -5004,7 +4998,7 @@ mod catch_up_progress_tests {
             WalletRecovery::NotRecovering,
             SchedulingRound::First,
             BlockCount::new(821),
-            CatchUpWork::Work(WorkUnits::new(32_840)),
+            Some(WorkUnits::new(32_840)),
         );
         assert_eq!(
             p.catch_up_reading(Permille::saturating_from(0))
@@ -5054,7 +5048,7 @@ mod catch_up_progress_tests {
             WalletRecovery::NotRecovering,
             SchedulingRound::First,
             BlockCount::new(500),
-            CatchUpWork::Work(WorkUnits::new(40_000)),
+            Some(WorkUnits::new(40_000)),
         );
         assert_eq!(p.catch_up_run(), CatchUpRun::Active);
         update_catch_up_progress(
@@ -5062,7 +5056,7 @@ mod catch_up_progress_tests {
             WalletRecovery::NotRecovering,
             SchedulingRound::Later,
             BlockCount::new(250),
-            CatchUpWork::Work(WorkUnits::new(10_000)),
+            Some(WorkUnits::new(10_000)),
         );
         assert_eq!(
             p.catch_up_reading(Permille::saturating_from(0))

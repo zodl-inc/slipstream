@@ -1182,7 +1182,7 @@ pub(crate) mod catch_up {
         /// Catch-up run: total work of the run, counted in `unit`. 0 means no run is
         /// active. A run is a catch-up of more than [`CATCH_UP_MIN_BLOCKS`] blocks on a wallet
         /// that is not recovering. While it is active the snapshot reports the run's own reading
-        /// instead of the session floor above, which keeps being folded underneath. The run state
+        /// instead of the session floor ([`Progress::progress_permille_floor`]), which keeps being folded underneath. The run state
         /// lives as long as the handle, so a run continues across passes.
         total: AtomicU64,
         /// Catch-up run: the unit `total` is counted in ([`PASS_UNIT_BLOCKS`] or
@@ -1235,7 +1235,8 @@ pub(crate) mod catch_up {
         }
 
         /// `done` of `total`, rounded down and clamped at [`Self::FULL`]. [`Self::ZERO`] when
-        /// `total` is 0.
+        /// `total` is 0. The product `done × SCALE` saturates, so a `done` above
+        /// `u64::MAX / 1000` under-reads.
         pub(crate) fn of(done: u64, total: u64) -> Permille {
             done.saturating_mul(u64::from(Self::SCALE))
                 .checked_div(total)
@@ -1245,6 +1246,8 @@ pub(crate) mod catch_up {
         /// The reading `share` of the way from `self` up to [`Self::FULL`]:
         /// `self + (SCALE − self) × share / SCALE`, rounded down.
         pub(crate) fn climb(self, share: Permille) -> Permille {
+            // `self.0 ≤ SCALE` and `share.0 ≤ SCALE` by construction, so the subtraction cannot
+            // underflow, the product is at most 10⁶ and the sum at most `SCALE`: nothing overflows.
             let start = u64::from(self.0);
             let scale = u64::from(Self::SCALE);
             Permille::saturating_from(start + (scale - start) * u64::from(share.0) / scale)
@@ -1268,6 +1271,7 @@ pub(crate) mod catch_up {
     pub(crate) struct BlockCount(u64);
 
     impl BlockCount {
+        /// A count of `blocks` blocks.
         pub(crate) const fn new(blocks: u64) -> BlockCount {
             BlockCount(blocks)
         }
@@ -1285,6 +1289,7 @@ pub(crate) mod catch_up {
     pub(crate) struct WorkUnits(u64);
 
     impl WorkUnits {
+        /// An amount of `units` work units.
         pub(crate) const fn new(units: u64) -> WorkUnits {
             WorkUnits(units)
         }
@@ -1343,7 +1348,9 @@ pub(crate) mod catch_up {
     /// Whether a catch-up run is active.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub(crate) enum CatchUpRun {
+        /// A run is active.
         Active,
+        /// No run is active.
         Inactive,
     }
 
@@ -1366,11 +1373,11 @@ pub(crate) mod catch_up {
         }
 
         /// Begin a catch-up run of `total` work, replacing the active run, if any. The run's start
-        /// and unit are stored first, then the floor with a new
-        /// generation (restarting at 0) with `Release`, and the total LAST: the total is what
-        /// makes the run active. A reader that loads the new generation with `Acquire` therefore
-        /// also sees this run's start and unit, so it can never fold an earlier run's reading
-        /// under this run's generation. It also remembers the chain tip as the run's latest round.
+        /// and unit are stored first, then the floor with a new generation (restarting at 0) with
+        /// `Release`, and the total LAST: the total is what makes the run active. A reader that
+        /// loads the new generation with `Acquire` therefore also sees this run's start and unit,
+        /// so it can never fold an earlier run's reading under this run's generation. It also
+        /// remembers the chain tip as the run's latest round.
         pub(crate) fn begin_catch_up_run(&self, total: CatchUpWork) {
             let generation = (self.catch_up.floor.load(Ordering::Relaxed)
                 >> Self::CATCH_UP_PERMILLE_BITS)

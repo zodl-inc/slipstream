@@ -87,10 +87,10 @@ pub struct FfiSlipstreamSnapshot {
     pub is_recovering: u8,
     /// Blessed progress value, 0..=1000. Done forces 1000. Replaces host-side % math.
     ///
-    /// While a catch-up run is active (the wallet is not recovering and began the catch-up
-    /// with more than 100 blocks queued) this is the run's own reading: 0 at
-    /// its start, 1000 when its work is done, never regressing within the run. Otherwise it is
-    /// the session value described next.
+    /// While a catch-up run is active (the wallet is not recovering and began the catch-up with
+    /// more than 100 blocks queued) this is the run's own reading: 0 at its start, 1000 when its
+    /// work is done, never regressing within the run. Otherwise it is the session value
+    /// described next.
     ///
     /// Computed as a two-stage blend: the pass's own progress is `fetched_blocks` and
     /// `scanned_blocks`, each relative to the pass's per-round baseline and clamped to
