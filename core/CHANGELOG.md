@@ -21,6 +21,56 @@ workspace.
   `SlipstreamError::wallet(context, &err)` builds `WalletBusy` or `Wallet` from a typed wallet
   error. `is_transient()` and `counts_as_unreachable()` are unchanged: a busy wallet is neither a
   transport failure nor a sign the server is unreachable.
+- `events::Progress::note_tx_set_signature` folds a tx-set signature into `tx_set_version`:
+  it bumps the version when the signature differs from the last one noted on the handle.
+
+### Changed
+
+- **Breaking:** `wallet_session::WalletSession::tx_set_signature` returns
+  `(u64, u64, u64, u64)` (was `(u64, u64)`): the transaction count and the unreconciled
+  count are followed by the count of mined transactions and the sum of their mined heights.
+
+### Fixed
+
+- A sync pass no longer fails as soon as the host writes to the wallet database from its own
+  connection while the pass writes (Linear MOB-1874). Upstream opens DEFERRED transactions that
+  read before they write, so a host commit between the two failed the pass at once with
+  `SQLITE_BUSY_SNAPSHOT`, which `busy_timeout` does not wait on; the first pass after a start
+  then surfaced `SyncState::Error(1)` and revived only after 15 s. Such a pass is now run again
+  on the bounded retry ladder a transport failure gets (5 s, then 15 s, three attempts in all)
+  for the initial pass, its revivals and every follow catch-up pass. Once those attempts are
+  spent, it is handled as before. The state stays `Syncing` through those retries: a busy
+  wallet fails before the chain tip refresh while the server is reachable, so it is never
+  reported `Idle` (Disconnected), which stays for transport failures.
+- `tx_set_version` now moves when a stored transaction is mined, or un-mined by a reorg or
+  truncate. Before, scanning the block that mines the wallet's own stored send only set the
+  mined height on the existing row, the version stayed put, and a host that re-reads
+  transactions only when the version moves kept the row unmined and showed it as expired
+  once the tip passed its expiry height. The last signature published is kept for the life
+  of the handle and checked at the start of every sync attempt as well as at each range
+  boundary, so a change committed by an attempt that ended early (a scan or fetch error, a
+  failover, a failed pass, a host or wallet-change stop) is published by the next one.
+- A session that cannot reach the server reports `SyncState::Idle` (hosts show
+  Disconnected) instead of `Syncing` or `Done` (MOB-2182):
+  - Each Tor bootstrap attempt, and each re-bootstrap before a Tor connect, is cut
+    after 60 seconds with a transient `Transport` error. The session's bootstrap
+    loop reports `Idle` while it retries and `Syncing` once Tor is up; it still never
+    falls back to a direct connection.
+  - The initial pass reports `Idle` from the first transient failure of an attempt
+    that never refreshed the chain tip, and `Syncing` again once an attempt refreshes
+    it. An attempt that reached the server keeps `Syncing` through its retry.
+  - The follow phase reports `Idle` from two outstanding tip-probe or catch-up
+    transport failures until the wallet is back at the server tip; `Error(3)` at five
+    is unchanged. While `Idle`, the mempool session is skipped so recovery shows
+    within one poll.
+  - A started session reports `Syncing` at once, so a restart after a host stop does
+    not show the previous `Idle`. `SessionReporter::state()` reads the state. The
+    `SyncState` values and the FFI are unchanged.
+
+## [0.7.0] - 2026-11-26
+
+### Added
+
 - `ohttp::ThirdPartyHostLists`: the third-party hosts each configured gateway carries, as the
   gateway publishes them. It holds one `zodl-ohttp-client` 2.1.0 `ThirdPartyHosts` per configured
   network, each starting from the list the caller compiles in. `hosts(network)` is the list to
@@ -30,8 +80,6 @@ workspace.
   network's relay and gateway, within `ohttp::HOST_LIST_REFRESH_TIMEOUT` (30 s). Nothing
   refreshes by itself, a failed refresh keeps the list held, and a host that is not carried is
   never reached another way. The crate's host-list types are re-exported from `ohttp`.
-- `events::Progress::note_tx_set_signature` folds a tx-set signature into `tx_set_version`:
-  it bumps the version when the signature differs from the last one noted on the handle.
 
 ### Changed
 
@@ -39,6 +87,16 @@ workspace.
   built on the same Arti. The Arti types in the public API (the client inside `TorConn`, and
   the Tor transport variant in `ohttp`) are now the 0.44 types, so a caller that builds or
   passes them must depend on `arti-client 0.44` too.
+- **Behaviour change:** `FfiSlipstreamSnapshot::progress_permille` (and `derive_snapshot`)
+  report a catch-up's own progress. When the wallet is not recovering and more than 100 blocks
+  are queued, the value starts at 0 and climbs to 1000 over the catch-up, where it used to stay
+  at the session floor (1000 for a wallet that was synced when it was last closed). It does not
+  regress within one catch-up and continues across passes on the same handle (a resume that
+  finds more than 100 new blocks since the stopped pass began starts a new one), but it is no
+  longer monotonic for the whole life of the handle: a synced wallet reads 1000 after `open()`
+  and drops once the first scheduling round learns the gap. A restore, an import, a catch-up
+  of 100 blocks or fewer and `Done` report what they did before. Hosts that assumed the value
+  never drops must be updated; see HOSTING.md §5.1.
 - MSRV is now 1.91.
 - **Breaking:** `zodl-ohttp-client` is updated to 2.1.0 (see its changelog, sections "2.0.0"
   to "2.1.0"). The re-exported `ohttp::{OhttpConfig, OhttpConfigParams, OhttpNetworks,
@@ -65,50 +123,12 @@ workspace.
   quote what the relay or resolver sent: a network mismatch reads `signed for another network,
   not <expected network>`, without the envelope's network or key id. Callers that match on
   these messages must be updated.
-- **Breaking:** `wallet_session::WalletSession::tx_set_signature` returns
-  `(u64, u64, u64, u64)` (was `(u64, u64)`): the transaction count and the unreconciled
-  count are followed by the count of mined transactions and the sum of their mined heights.
 
 ### Fixed
-
-- A sync pass no longer fails as soon as the host writes to the wallet database from its own
-  connection while the pass writes (Linear MOB-1874). Upstream opens DEFERRED transactions that
-  read before they write, so a host commit between the two failed the pass at once with
-  `SQLITE_BUSY_SNAPSHOT`, which `busy_timeout` does not wait on; the first pass after a start
-  then surfaced `SyncState::Error(1)` and revived only after 15 s. Such a pass is now run again
-  on the bounded retry ladder a transport failure gets (5 s, then 15 s, three attempts in all)
-  for the initial pass, its revivals and every follow catch-up pass. Once those attempts are
-  spent, it is handled as before. The state stays `Syncing` through those retries: a busy
-  wallet fails before the chain tip refresh while the server is reachable, so it is never
-  reported `Idle` (Disconnected), which stays for transport failures.
 
 - Tor connections no longer fail outright while the Tor consensus omits its
   `bandwidth-weights` line. With Arti 0.43 every guard then had zero weight and no circuit
   could be built; Arti 0.44 picks guards at random in that case.
-- `tx_set_version` now moves when a stored transaction is mined, or un-mined by a reorg or
-  truncate. Before, scanning the block that mines the wallet's own stored send only set the
-  mined height on the existing row, the version stayed put, and a host that re-reads
-  transactions only when the version moves kept the row unmined and showed it as expired
-  once the tip passed its expiry height. The last signature published is kept for the life
-  of the handle and checked at the start of every sync attempt as well as at each range
-  boundary, so a change committed by an attempt that ended early (a scan or fetch error, a
-  failover, a failed pass, a host or wallet-change stop) is published by the next one.
-- A session that cannot reach the server reports `SyncState::Idle` (hosts show
-  Disconnected) instead of `Syncing` or `Done` (MOB-2182):
-  - Each Tor bootstrap attempt, and each re-bootstrap before a Tor connect, is cut
-    after 60 seconds with a transient `Transport` error. The session's bootstrap
-    loop reports `Idle` while it retries and `Syncing` once Tor is up; it still never
-    falls back to a direct connection.
-  - The initial pass reports `Idle` from the first transient failure of an attempt
-    that never refreshed the chain tip, and `Syncing` again once an attempt refreshes
-    it. An attempt that reached the server keeps `Syncing` through its retry.
-  - The follow phase reports `Idle` from two outstanding tip-probe or catch-up
-    transport failures until the wallet is back at the server tip; `Error(3)` at five
-    is unchanged. While `Idle`, the mempool session is skipped so recovery shows
-    within one poll.
-  - A started session reports `Syncing` at once, so a restart after a host stop does
-    not show the previous `Idle`. `SessionReporter::state()` reads the state. The
-    `SyncState` values and the FFI are unchanged.
 
 ## [0.6.0] - 2026-11-13
 
