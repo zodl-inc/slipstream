@@ -44,7 +44,7 @@ use tokio::{runtime::Runtime, task::AbortHandle};
 
 use crate::{
     config::Endpoint,
-    events::{Permille, Progress},
+    events::{Progress, catch_up::Permille},
 };
 
 /// C-compatible snapshot struct. All fields are C-safe integers.
@@ -1657,7 +1657,10 @@ mod tests {
 #[cfg(test)]
 mod catch_up_snapshot_tests {
     use super::*;
-    use crate::events::{BlockCount, CatchUpWork, PASS_UNIT_BLOCKS, Progress};
+    use crate::events::{
+        PASS_UNIT_BLOCKS, Progress,
+        catch_up::{BlockCount, CatchUpWork},
+    };
 
     #[test]
     fn an_active_run_replaces_the_session_floor_in_the_snapshot() {

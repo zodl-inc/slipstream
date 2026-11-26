@@ -33,8 +33,10 @@ use crate::{
     enhance::{EnhanceStats, enhancement_connection, run_enhancement_lazily_isolated},
     error::SlipstreamError,
     events::{
-        BlockCount, CATCH_UP_MIN_BLOCKS, CatchUpRun, CatchUpWork, PASS_UNIT_BLOCKS, PASS_UNIT_WORK,
-        Progress, SchedulingRound, WorkUnits,
+        PASS_UNIT_BLOCKS, PASS_UNIT_WORK, Progress,
+        catch_up::{
+            BlockCount, CATCH_UP_MIN_BLOCKS, CatchUpRun, CatchUpWork, SchedulingRound, WorkUnits,
+        },
     },
     fetch::{FetchPlan, FetchStats, run_fetch},
     scan::{ScanStats, local_treestate_active, needs_server_boundary_state, scan_chunks},
@@ -4615,7 +4617,7 @@ fn unit_guard_one_directional() {
 #[cfg(test)]
 mod catch_up_progress_tests {
     use super::*;
-    use crate::events::Permille;
+    use crate::events::catch_up::Permille;
     use crate::ffi_handle::{SyncState, derive_snapshot};
 
     const BIRTHDAY: u64 = 2_300_000;
