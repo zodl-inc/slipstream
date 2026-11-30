@@ -172,6 +172,17 @@ pub struct ThreadCpuSample {
     pub cpu_ns: u64,
 }
 
+impl ThreadCpuSample {
+    /// Compute delta in milliseconds.
+    ///
+    /// Plain arithmetic on two samples, so it is the same on every platform: only taking a
+    /// sample ([`ThreadCpuSample::now`]) is platform-specific. Where samples are always zero,
+    /// every delta is zero.
+    pub fn delta_ms(self, earlier: Self) -> u64 {
+        self.cpu_ns.saturating_sub(earlier.cpu_ns) / 1_000_000
+    }
+}
+
 #[cfg(any(target_os = "linux", target_os = "android"))]
 impl ThreadCpuSample {
     /// Sample current thread's CPU time (user + system) via CLOCK_THREAD_CPUTIME_ID.
@@ -188,11 +199,6 @@ impl ThreadCpuSample {
             Self { cpu_ns: 0 }
         }
     }
-
-    /// Compute delta in milliseconds.
-    pub fn delta_ms(self, earlier: Self) -> u64 {
-        self.cpu_ns.saturating_sub(earlier.cpu_ns) / 1_000_000
-    }
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "android")))]
@@ -200,11 +206,6 @@ impl ThreadCpuSample {
     /// No-op on non-Linux platforms.
     pub fn now() -> Self {
         Self { cpu_ns: 0 }
-    }
-
-    /// No-op delta.
-    pub fn delta_ms(self, _earlier: Self) -> u64 {
-        0
     }
 }
 
