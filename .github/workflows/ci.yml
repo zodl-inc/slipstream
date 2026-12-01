@@ -27,7 +27,7 @@ concurrency:
 jobs:
   test:
     name: Test (default features)
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.LINUX_RUNNER || 'ubuntu-latest' }}
     permissions:
       contents: read
     steps:
@@ -42,7 +42,7 @@ jobs:
 
   check-all-features:
     name: Check (all features — darkside + gpu)
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.LINUX_RUNNER || 'ubuntu-latest' }}
     permissions:
       contents: read
     steps:
@@ -87,7 +87,7 @@ jobs:
 
   doc-links:
     name: Intra-doc links
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.LINUX_RUNNER || 'ubuntu-latest' }}
     permissions:
       contents: read
     steps:
@@ -111,7 +111,7 @@ jobs:
       - clippy
       - doc-links
     if: ${{ always() }}
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.LINUX_RUNNER || 'ubuntu-latest' }}
     permissions: {}
     steps:
       - name: Determine whether all required jobs succeeded
