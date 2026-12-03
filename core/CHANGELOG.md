@@ -25,9 +25,37 @@ workspace.
   transport failure nor a sign the server is unreachable.
 - `events::Progress::note_tx_set_signature` folds a tx-set signature into `tx_set_version`:
   it bumps the version when the signature differs from the last one noted on the handle.
+- `tls::install_default_crypto_provider()` installs Slipstream's rustls provider (aws-lc-rs,
+  X25519MLKEM768 offered first) as the process-wide default unless a default is installed
+  already, and returns `tls::ProcessDefault`: `Slipstream`, or `Other { post_quantum }` for a
+  provider installed earlier, which stays in place. Every call returns the same answer; the
+  outcome is logged once.
 
 ### Changed
 
+- **Breaking (host action, ships in 0.8.0):** Slipstream's TLS moves from the ring to the
+  aws-lc-rs provider of rustls, and `zcash_client_backend`'s Tor support keeps ring compiled
+  in. With both providers in the graph, rustls no longer picks a process-wide default by
+  itself, and every `rustls::ClientConfig::builder()` in the host process panics until one is
+  installed; Arti and `zcash_client_backend`'s Tor HTTP client take that path. Hosts call
+  `tls::install_default_crypto_provider()` once at start-up, before any other TLS use (the
+  Swift and Android SDKs in their library-load init), or install a provider of their own.
+  Slipstream also calls it when a session starts and first thing in `TorConn::bootstrap`; a
+  Tor client handed to `TorConn::from_client` must be created after a default is installed.
+  The build compiles aws-lc-sys from C: a C compiler for the target, no CMake or NASM; iOS
+  builds must set `IPHONEOS_DEPLOYMENT_TARGET`. aws-lc-rs 1.19.0 and aws-lc-sys 0.47.0 are
+  pinned exactly; this is the non-FIPS build.
+- The OHTTP client (relay requests, key configuration fetches, DNS-over-HTTPS) and lightwalletd
+  gRPC over TLS (direct and over Tor) offer the hybrid post-quantum key exchange X25519MLKEM768,
+  whatever the process-wide default provider is: they pass Slipstream's provider explicitly, and
+  gRPC TLS now runs in Slipstream's connector instead of tonic's `ClientTlsConfig`. TLS 1.3
+  handshakes offer X25519MLKEM768 first with an X25519 share alongside, so a server without it
+  completes in one round trip on X25519; TLS 1.2 is unchanged. Trust anchors, hostname checks
+  and the verification policy are unchanged; the cryptographic backend under them changes. The
+  post-quantum key exchange protects the TLS connection only: the OHTTP (HPKE) encapsulation
+  and certificate signatures stay classical. Arti's TLS to Tor relays uses the process-wide
+  default, so it offers X25519MLKEM768 only when Slipstream's provider is the default, which
+  also changes that ClientHello.
 - **Breaking:** `wallet_session::WalletSession::tx_set_signature` returns
   `(u64, u64, u64, u64)` (was `(u64, u64)`): the transaction count and the unreconciled
   count are followed by the count of mined transactions and the sum of their mined heights.

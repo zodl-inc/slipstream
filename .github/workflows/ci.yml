@@ -3,7 +3,8 @@ name: CI
 # Adapted from the librustzcash CI breakdown, pared down to what applies to this
 # workspace. Slipstream is a std, tokio/sqlite/gRPC sync engine consuming published
 # librustzcash crates, so the librustzcash-specific jobs are intentionally omitted:
-#   - cross-target builds (wasm32 / thumbv7 no_std)      — not a target here
+#   - cross-target builds (wasm32 / thumbv7 no_std)      — not a target here (the mobile
+#     targets the SDKs ship get one Android and one iOS cross-build below)
 #   - the pool/consensus feature matrix (Orchard/NU7/…)  — not features here
 #   - uuid / readme-graph / protobuf-regen consistency   — librustzcash-specific
 #   - macOS/Windows test legs, benches (bitrot), mutants — deferred
@@ -102,6 +103,48 @@ jobs:
         env:
           RUSTDOCFLAGS: -D warnings
 
+  # aws-lc-sys (TLS cryptography) is compiled from C for every target. One Android and one iOS
+  # target catch a cross-compile or link break; AWS_LC_SYS_CMAKE_BUILDER=0 keeps the build on
+  # the `cc` builder (no CMake). iOS needs the deployment target the SDKs build with.
+  cross-android:
+    name: Cross-build (aarch64-linux-android)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    env:
+      AWS_LC_SYS_CMAKE_BUILDER: "0"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+      - name: Build the CLI for aarch64-linux-android
+        run: |
+          rustup target add aarch64-linux-android
+          bin="${ANDROID_NDK_LATEST_HOME:?no Android NDK on the runner}/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          export CC_aarch64_linux_android="$bin/aarch64-linux-android24-clang"
+          export AR_aarch64_linux_android="$bin/llvm-ar"
+          export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$CC_aarch64_linux_android"
+          cargo build --locked -p slipstream-cli --target aarch64-linux-android
+
+  cross-ios:
+    name: Cross-build (aarch64-apple-ios)
+    runs-on: ${{ vars.MACOS_RUNNER || 'macos-latest' }}
+    permissions:
+      contents: read
+    env:
+      AWS_LC_SYS_CMAKE_BUILDER: "0"
+      IPHONEOS_DEPLOYMENT_TARGET: "16.0"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+      - name: Build the CLI for aarch64-apple-ios
+        run: |
+          rustup target add aarch64-apple-ios
+          cargo build --locked -p slipstream-cli --target aarch64-apple-ios
+
   required-checks:
     name: Required status checks have passed
     needs:
@@ -110,6 +153,8 @@ jobs:
       - fmt
       - clippy
       - doc-links
+      - cross-android
+      - cross-ios
     if: ${{ always() }}
     runs-on: ${{ vars.LINUX_RUNNER || 'ubuntu-latest' }}
     permissions: {}

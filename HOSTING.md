@@ -453,6 +453,15 @@ Feed the result into account creation (your `zcash_client_sqlite` calls, or
 ## 9. Host responsibilities — the contract in one list
 
 **You must:**
+- **(Breaking since 0.8.0)** Call `zodl_slipstream::tls::install_default_crypto_provider()`
+  once at start-up (library-load init), before any other TLS use in the process, or install a
+  rustls provider of your own. Two rustls providers are compiled in, so rustls picks no default
+  by itself, and `ClientConfig::builder()` (Arti, `zcash_client_backend`'s Tor HTTP client)
+  panics without one. Create any Tor client you hand to `TorConn::from_client` after that call.
+  Slipstream's OHTTP and lightwalletd TLS offer the post-quantum key exchange whichever
+  provider wins; Arti's TLS to Tor relays does only when Slipstream's provider is the default
+  (`zcash_client_backend::tor::Client::create` installs ring if it runs first). The returned
+  `ProcessDefault` tells which provider won.
 - Poll snapshot + drain events on a steady tick (1–2 s) while the UI is visible.
 - Serialize all calls on one handle; `stop()` on background, `start()` on foreground
   (position is durable — restarts are cheap and resume).

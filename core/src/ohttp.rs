@@ -2748,13 +2748,12 @@ impl OhttpClient {
         drop(client_trace_prefix);
         let roots =
             rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-        let mut tls = rustls::ClientConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
-        ))
-        .with_safe_default_protocol_versions()
-        .map_err(|e| format!("tls versions: {e}"))?
-        .with_root_certificates(roots)
-        .with_no_client_auth();
+        let mut tls =
+            rustls::ClientConfig::builder_with_provider(Arc::new(crate::tls::crypto_provider()))
+                .with_safe_default_protocol_versions()
+                .map_err(|e| format!("tls versions: {e}"))?
+                .with_root_certificates(roots)
+                .with_no_client_auth();
         tls.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
         // Fresh connections must not carry a TLS session identity across connection rotations
         // or isolated Tor circuits. Keep normal certificate and hostname verification.
@@ -2816,6 +2815,10 @@ impl OhttpClient {
             .connect(server_name, io)
             .await
             .map_err(|e| HttpsError::classify_tls_error(e, &target.host, label))?;
+        tracing::debug!(
+            key_exchange = ?tls.get_ref().1.negotiated_key_exchange_group().map(|g| g.name()),
+            "OHTTP TLS established"
+        );
         let is_h2 = tls.get_ref().1.alpn_protocol() == Some(b"h2");
         Ok((tls, is_h2))
     }
@@ -7501,9 +7504,7 @@ pub(crate) mod tests {
         HealthRoute,
         Arc<AtomicUsize>,
     ) {
-        let tor = arti_client::TorClient::builder()
-            .create_unbootstrapped()
-            .unwrap();
+        let tor = unbootstrapped_tor_client();
         let client = Arc::new(
             OhttpClient::new(
                 &example_networks(),
@@ -7760,11 +7761,7 @@ pub(crate) mod tests {
             let mut client =
                 health_fixture_client(&format!("health-tracked-cancel-{via_tor}"), true).await;
             if via_tor {
-                client.dialer = Dialer::Tor(
-                    arti_client::TorClient::builder()
-                        .create_unbootstrapped()
-                        .unwrap(),
-                );
+                client.dialer = Dialer::Tor(unbootstrapped_tor_client());
             }
             let client = Arc::new(client);
             let subscription = health_subscription(&client);
@@ -9582,6 +9579,14 @@ pub(crate) mod tests {
     fn loopback_tls_acceptor(
         version: &'static rustls::SupportedProtocolVersion,
     ) -> tokio_rustls::TlsAcceptor {
+        loopback_tls_acceptor_with(version, crate::tls::crypto_provider())
+    }
+
+    /// [`loopback_tls_acceptor`] whose server uses `provider` (its key exchange groups included).
+    pub(crate) fn loopback_tls_acceptor_with(
+        version: &'static rustls::SupportedProtocolVersion,
+        provider: rustls::crypto::CryptoProvider,
+    ) -> tokio_rustls::TlsAcceptor {
         use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 
         let certificate =
@@ -9590,29 +9595,32 @@ pub(crate) mod tests {
         let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
             include_bytes!("../tests/fixtures/ohttp-tls/server-key.der").to_vec(),
         ));
-        let mut server = rustls::ServerConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
-        ))
-        .with_protocol_versions(&[version])
-        .expect("fixture TLS version")
-        .with_no_client_auth()
-        .with_single_cert(vec![certificate], key)
-        .expect("fixture certificate and key");
+        let mut server = rustls::ServerConfig::builder_with_provider(Arc::new(provider))
+            .with_protocol_versions(&[version])
+            .expect("fixture TLS version")
+            .with_no_client_auth()
+            .with_single_cert(vec![certificate], key)
+            .expect("fixture certificate and key");
         server.alpn_protocols = vec![b"h2".to_vec()];
         // The default server session cache and TLS 1.3 tickets offer resumption.
         tokio_rustls::TlsAcceptor::from(Arc::new(server))
     }
 
-    fn trust_loopback_tls_ca(config: &rustls::ClientConfig) -> rustls::ClientConfig {
+    /// The fixture CA as the only trust anchor.
+    pub(crate) fn fixture_ca_roots() -> Arc<rustls::RootCertStore> {
         let mut roots = rustls::RootCertStore::empty();
         roots
             .add(rustls::pki_types::CertificateDer::from(
                 include_bytes!("../tests/fixtures/ohttp-tls/ca.der").to_vec(),
             ))
             .expect("fixture CA");
+        Arc::new(roots)
+    }
+
+    fn trust_loopback_tls_ca(config: &rustls::ClientConfig) -> rustls::ClientConfig {
         let verifier = rustls::client::WebPkiServerVerifier::builder_with_provider(
-            Arc::new(roots),
-            Arc::new(rustls::crypto::ring::default_provider()),
+            fixture_ca_roots(),
+            Arc::new(crate::tls::crypto_provider()),
         )
         .build()
         .expect("fixture certificate verifier");
@@ -9631,9 +9639,7 @@ pub(crate) mod tests {
         use tokio::net::{TcpListener, TcpStream};
 
         tokio::time::timeout(Duration::from_secs(10), async {
-            let tor = arti_client::TorClient::builder()
-                .create_unbootstrapped()
-                .expect("unbootstrapped Tor client");
+            let tor = unbootstrapped_tor_client();
             let mut observed = Vec::new();
             for version in [&rustls::version::TLS13, &rustls::version::TLS12] {
                 for via_tor in [false, true] {
@@ -9780,6 +9786,170 @@ pub(crate) mod tests {
         .expect("loopback certificate rejection deadline");
     }
 
+    /// The OHTTP client's TLS offers the hybrid post-quantum group first, with X25519 kept for
+    /// servers without it.
+    #[test]
+    fn ohttp_tls_prefers_post_quantum_key_exchange() {
+        use rustls::NamedGroup;
+
+        let client = OhttpClient::new(
+            &example_networks(),
+            "tls-kx.example",
+            "https://localhost/relay",
+            Dialer::Direct,
+            None,
+            SLIPSTREAM_HTTP,
+        )
+        .expect("OHTTP client");
+        let groups: Vec<NamedGroup> = client
+            .tls
+            .crypto_provider()
+            .kx_groups
+            .iter()
+            .map(|group| group.name())
+            .collect();
+        assert_eq!(
+            groups.first(),
+            Some(&NamedGroup::X25519MLKEM768),
+            "{groups:?}"
+        );
+        assert!(groups.contains(&NamedGroup::X25519), "{groups:?}");
+    }
+
+    /// One handshake of the OHTTP client's TLS (`OhttpClient::tls_connect`, the relay POST's
+    /// path) against a loopback server on `version` with `provider`. Returns the key exchange
+    /// group each side negotiated, and the client's protocol version and handshake kind.
+    async fn ohttp_tls_handshake(
+        version: &'static rustls::SupportedProtocolVersion,
+        provider: rustls::crypto::CryptoProvider,
+    ) -> (
+        Option<rustls::NamedGroup>,
+        Option<rustls::NamedGroup>,
+        Option<rustls::ProtocolVersion>,
+        Option<rustls::HandshakeKind>,
+    ) {
+        use tokio::io::AsyncReadExt;
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind TLS");
+        let port = listener.local_addr().expect("TLS address").port();
+        let acceptor = loopback_tls_acceptor_with(version, provider);
+        let server = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.expect("accept TLS TCP");
+            let mut tls = acceptor.accept(tcp).await.expect("server handshake");
+            let group = tls
+                .get_ref()
+                .1
+                .negotiated_key_exchange_group()
+                .map(|group| group.name());
+            // Wait for the client to close, so its side of the handshake completes.
+            let _ = tls.read_to_end(&mut Vec::new()).await;
+            group
+        });
+        let mut client = OhttpClient::new(
+            &example_networks(),
+            "tls-kx.example",
+            &format!("https://localhost:{port}/relay"),
+            Dialer::Direct,
+            None,
+            SLIPSTREAM_HTTP,
+        )
+        .expect("OHTTP client");
+        client.tls = Arc::new(trust_loopback_tls_ca(&client.tls));
+        let target = parse_https(&format!("https://localhost:{port}/relay")).expect("target");
+        let (tls, _) = client
+            .tls_connect(&target)
+            .await
+            .unwrap_or_else(|e| panic!("client handshake: {}", e.into_message()));
+        let connection = tls.get_ref().1;
+        let client_group = connection
+            .negotiated_key_exchange_group()
+            .map(|group| group.name());
+        let protocol = connection.protocol_version();
+        let kind = connection.handshake_kind();
+        drop(tls);
+        (
+            client_group,
+            server.await.expect("TLS server"),
+            protocol,
+            kind,
+        )
+    }
+
+    /// The OHTTP client's TLS negotiates `expected` against a loopback server that offers
+    /// X25519MLKEM768, whatever the process-wide default provider is.
+    pub(crate) async fn assert_ohttp_tls_negotiates(expected: rustls::NamedGroup) {
+        let (client, server, _, kind) =
+            ohttp_tls_handshake(&rustls::version::TLS13, crate::tls::crypto_provider()).await;
+        assert_eq!((client, server), (Some(expected), Some(expected)));
+        assert_eq!(kind, Some(rustls::HandshakeKind::Full));
+    }
+
+    /// A handshake of the OHTTP client's TLS against a local server negotiates X25519MLKEM768
+    /// when the server offers it. Against an X25519-only server, a ring server (no post-quantum
+    /// groups) and a TLS 1.2 server it negotiates X25519 in one round trip: the client sends an
+    /// X25519 share alongside. A server with neither (P-256 only) costs a HelloRetryRequest.
+    #[tokio::test]
+    #[allow(clippy::disallowed_methods)] // the ring server case
+    async fn ohttp_tls_negotiates_post_quantum_and_falls_back() {
+        use rustls::{HandshakeKind, NamedGroup};
+
+        let only =
+            |group: &'static dyn rustls::crypto::SupportedKxGroup| rustls::crypto::CryptoProvider {
+                kx_groups: vec![group],
+                ..crate::tls::crypto_provider()
+            };
+        let cases = [
+            (
+                "hybrid",
+                &rustls::version::TLS13,
+                crate::tls::crypto_provider(),
+                NamedGroup::X25519MLKEM768,
+                HandshakeKind::Full,
+            ),
+            (
+                "x25519-only",
+                &rustls::version::TLS13,
+                only(rustls::crypto::aws_lc_rs::kx_group::X25519),
+                NamedGroup::X25519,
+                HandshakeKind::Full,
+            ),
+            // ring is in the graph through zcash_client_backend's Tor support.
+            (
+                "ring",
+                &rustls::version::TLS13,
+                rustls::crypto::ring::default_provider(),
+                NamedGroup::X25519,
+                HandshakeKind::Full,
+            ),
+            (
+                "p256-only",
+                &rustls::version::TLS13,
+                only(rustls::crypto::aws_lc_rs::kx_group::SECP256R1),
+                NamedGroup::secp256r1,
+                HandshakeKind::FullWithHelloRetryRequest,
+            ),
+            (
+                "tls12",
+                &rustls::version::TLS12,
+                crate::tls::crypto_provider(),
+                NamedGroup::X25519,
+                HandshakeKind::Full,
+            ),
+        ];
+        tokio::time::timeout(Duration::from_secs(10), async {
+            for (label, version, provider, expected, expected_kind) in cases {
+                let (client, server, protocol, kind) = ohttp_tls_handshake(version, provider).await;
+                assert_eq!(client, Some(expected), "{label}: client");
+                assert_eq!(server, Some(expected), "{label}: server");
+                assert_eq!(protocol, Some(version.version), "{label}: protocol version");
+                assert_eq!(kind, Some(expected_kind), "{label}: handshake kind");
+            }
+        })
+        .await
+        .expect("loopback key exchange deadline");
+    }
+
     /// Privacy: Tor-dialer clients are NEVER cached. A cached Direct client must not be returned
     /// to a Tor call (would leak device IP when caller asked for Tor), and Tor clients must not
     /// be cached (would link requests across isolated circuits).
@@ -9809,11 +9979,7 @@ pub(crate) mod tests {
             &example_networks(),
             "test-gateway-tor-privacy.example",
             "https://relay.example/relay",
-            Dialer::Tor(
-                arti_client::TorClient::builder()
-                    .create_unbootstrapped()
-                    .expect("unbootstrapped tor client"),
-            ),
+            Dialer::Tor(unbootstrapped_tor_client()),
             None,
             SLIPSTREAM_HTTP,
         )
@@ -9841,11 +10007,7 @@ pub(crate) mod tests {
             &example_networks(),
             "test-gateway-tor-privacy.example",
             "https://relay.example/relay",
-            Dialer::Tor(
-                arti_client::TorClient::builder()
-                    .create_unbootstrapped()
-                    .expect("unbootstrapped tor client"),
-            ),
+            Dialer::Tor(unbootstrapped_tor_client()),
             None,
             SLIPSTREAM_HTTP,
         )
@@ -11778,11 +11940,7 @@ pub(crate) mod tests {
             &example_networks(),
             testnet_gateway(),
             relay,
-            Dialer::Tor(
-                arti_client::TorClient::builder()
-                    .create_unbootstrapped()
-                    .expect("unbootstrapped tor client"),
-            ),
+            Dialer::Tor(unbootstrapped_tor_client()),
             None,
             SLIPSTREAM,
         )
@@ -12889,6 +13047,8 @@ pub(crate) mod tests {
             dir.path().join("cache"),
         );
         config.storage().permissions().dangerously_trust_everyone();
+        // Arti builds its TLS from the process-wide default provider (see unbootstrapped_tor_client).
+        crate::tls::install_default_crypto_provider();
         let tor = arti_client::TorClient::builder()
             .config(config.build().expect("Tor test configuration"))
             .create_unbootstrapped()
@@ -13452,6 +13612,16 @@ pub(crate) mod tests {
     const FIXTURE_SIGNING_KEY: &str =
         "a09aa5f47a6759802ff955f8dc2d2a14a5c99d23be97f864127ff9383455a4f0";
 
+    /// An unbootstrapped Tor client. Arti builds its TLS configuration from the process-wide
+    /// default provider, so the test installs it first, as Slipstream does before a bootstrap.
+    pub(crate) fn unbootstrapped_tor_client()
+    -> Arc<arti_client::TorClient<tor_rtcompat::PreferredRuntime>> {
+        crate::tls::install_default_crypto_provider();
+        arti_client::TorClient::builder()
+            .create_unbootstrapped()
+            .expect("unbootstrapped Tor client")
+    }
+
     /// Both networks on, with the example configuration.
     pub(crate) fn example_networks() -> OhttpNetworks {
         example_networks_signed_by(TESTNET_SIGNING_KEY)
@@ -13598,13 +13768,7 @@ pub(crate) mod tests {
     /// error for any other host does not repeat it.
     #[tokio::test]
     async fn connector_refuses_unconfigured_gateway() {
-        let tor = || {
-            Dialer::Tor(
-                arti_client::TorClient::builder()
-                    .create_unbootstrapped()
-                    .expect("unbootstrapped tor client"),
-            )
-        };
+        let tor = || Dialer::Tor(unbootstrapped_tor_client());
         let configured = example_networks();
         let off = OhttpNetworks::default();
         for (networks, host) in [
