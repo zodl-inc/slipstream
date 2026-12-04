@@ -1146,9 +1146,26 @@ async fn spendability_gate_body(sparse: bool, write_behind: bool) {
     )
     .expect("trusted <= untrusted is a valid policy");
 
+    let spend_authority = zcash_client_backend::data_api::spend_authority::SpendAuthority::new(
+        session
+            .db_mut()
+            .get_account_ids()
+            .expect("fixture accounts")
+            .into_iter()
+            .map(|account| {
+                (
+            account,
+            zcash_client_backend::data_api::spend_authority::AccountSpendAuthority::for_pools(
+                [zcash_protocol::PoolType::Shielded(zcash_protocol::ShieldedPool::Sapling)]
+                    .into_iter().collect(),
+            ),
+        )
+            })
+            .collect(),
+    );
     let summary = session
         .db_mut()
-        .get_wallet_summary(policy)
+        .get_wallet_summary(policy, &spend_authority)
         .expect("get_wallet_summary")
         .expect("wallet summary must be available after a full sync");
 

@@ -156,7 +156,9 @@ impl<H: Clone> ShardAccumulator<H> {
     }
 
     /// Feed one contiguous slice of the commitment stream plus the owned-note
-    /// positions discovered in the same put_blocks call.
+    /// positions discovered in the same put_blocks call. Positions needed by a
+    /// checkpoint also force their rows to be built, including a buffered prefix
+    /// when a block adds no commitment.
     pub fn feed(
         &mut self,
         start_position: u64,
@@ -168,6 +170,15 @@ impl<H: Clone> ShardAccumulator<H> {
             "commitment stream must be contiguous"
         );
         let mut actions = vec![];
+        if let Some(open) = self.open.as_mut()
+            && open
+                .rows
+                .iter()
+                .any(|(position, ..)| note_positions.contains(position))
+        {
+            open.passthrough = true;
+            actions.push(FeedAction::Build(std::mem::take(&mut open.rows)));
+        }
         let mut pos = start_position;
         let mut items = items.into_iter();
         let end = start_position + items.len() as u64;
@@ -264,6 +275,21 @@ mod tests {
     use super::*;
 
     type H = u32; // the accumulator is hash-agnostic; a tiny stand-in keeps tests readable
+
+    #[test]
+    fn checkpoint_on_buffered_prefix_flushes_without_new_commitments() {
+        let mut acc = ShardAccumulator::seed(0, vec![], false);
+        assert!(matches!(
+            acc.feed(0, items(3), &[]).as_slice(),
+            [FeedAction::Buffer(_)]
+        ));
+        let actions = acc.feed(3, vec![], &[2]);
+        assert!(matches!(actions.as_slice(), [FeedAction::Build(rows)] if rows.len() == 3));
+        assert!(
+            acc.finish().is_none(),
+            "checkpoint rows must not remain deferred"
+        );
+    }
 
     const SHARD: u64 = 1 << 16;
 

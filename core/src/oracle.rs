@@ -1146,6 +1146,192 @@ mod tests {
         );
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn recent_empty_blocks_checkpoint_every_pool_on_all_persistence_paths() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut blocks = super::testkit::synth_blocks(120, 1);
+        for block in blocks.iter_mut().skip(1) {
+            block.vtx[0].outputs.clear();
+            block
+                .chain_metadata
+                .as_mut()
+                .unwrap()
+                .sapling_commitment_tree_size = 1;
+        }
+        let first = blocks.first().unwrap().height;
+        let tip = blocks.last().unwrap().height;
+        for (name, sparse, deferred, graft) in [
+            ("upstream", false, false, false),
+            ("sparse", true, false, false),
+            ("deferred", true, true, false),
+            ("graft", true, true, true),
+        ] {
+            let path = dir.path().join(name);
+            std::fs::create_dir_all(&path).unwrap();
+            if deferred {
+                super::testkit::scan_synthetic_windows_write_behind(
+                    &path,
+                    blocks.clone(),
+                    &[1, 59, 60],
+                    graft,
+                )
+                .await
+                .expect("deferred scan");
+            } else {
+                super::testkit::scan_synthetic_windows(&path, blocks.clone(), &[1, 59, 60], sparse)
+                    .expect("inline scan");
+            }
+            let conn = rusqlite::Connection::open(path.join("data.db")).unwrap();
+            for pool in ["sapling", "orchard", "ironwood"] {
+                let mut stmt = conn
+                    .prepare(&format!(
+                        "SELECT checkpoint_id FROM {pool}_tree_checkpoints ORDER BY checkpoint_id"
+                    ))
+                    .unwrap();
+                let actual = stmt
+                    .query_map([], |row| row.get::<_, u32>(0))
+                    .unwrap()
+                    .collect::<Result<Vec<_>, _>>()
+                    .unwrap();
+                let expected = ((first.max(tip - 99))..=tip)
+                    .map(|h| h as u32)
+                    .collect::<Vec<_>>();
+                assert_eq!(actual, expected, "{name}: {pool}");
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn sparse_summary_uses_the_callers_authority() {
+        use zcash_client_backend::data_api::{
+            WalletRead,
+            spend_authority::{AccountSpendAuthority, SpendAuthority},
+            wallet::ConfirmationsPolicy,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let network = zcash_protocol::consensus::MAIN_NETWORK;
+        let ufvk = zcash_keys::keys::UnifiedFullViewingKey::decode(
+            &network,
+            crate::wallet_session::TEST_UFVK,
+        )
+        .unwrap();
+        let owned = super::testkit::owned_orchard_action(&ufvk, 500_000, 3);
+        let blocks = super::testkit::synth_blocks_orchard(8, 1, Some((0, &owned)));
+        super::testkit::scan_synthetic_windows_write_behind(dir.path(), blocks, &[8], true)
+            .await
+            .unwrap();
+        let mut session = crate::wallet_session::WalletSession::open(
+            crate::Network::MainNetwork,
+            &dir.path().join("data.db"),
+        )
+        .unwrap();
+        let account = session.db_mut().get_account_ids().unwrap()[0];
+        let mut sparse = crate::persist::SparseTreeState::default();
+        let facade = crate::persist::SparseFacade {
+            inner: session.db_mut(),
+            sparse: &mut sparse,
+        };
+        let authority = SpendAuthority::new(std::collections::HashMap::from([(
+            account,
+            AccountSpendAuthority::for_pools(
+                [zcash_protocol::PoolType::Shielded(
+                    zcash_protocol::ShieldedPool::Orchard,
+                )]
+                .into_iter()
+                .collect(),
+            ),
+        )]));
+        let denied = facade
+            .get_wallet_summary(ConfirmationsPolicy::default(), &SpendAuthority::none())
+            .unwrap()
+            .unwrap();
+        let allowed = facade
+            .get_wallet_summary(ConfirmationsPolicy::default(), &authority)
+            .unwrap()
+            .unwrap();
+        let denied = &denied.account_balances()[&account];
+        let allowed = &allowed.account_balances()[&account];
+        assert_eq!(u64::from(denied.watch_only_value()), 500_000);
+        assert_eq!(u64::from(allowed.watch_only_value()), 0);
+        assert_eq!(denied.total(), allowed.total());
+    }
+
+    #[test]
+    fn sparse_conflicting_block_hash_rolls_back_the_entire_batch() {
+        use incrementalmerkletree::frontier::Frontier;
+        use zcash_client_backend::data_api::{
+            WalletRead,
+            chain::{ChainState, scan_cached_blocks},
+        };
+        use zcash_primitives::block::BlockHash;
+        use zcash_protocol::consensus::BlockHeight;
+        let dir = tempfile::tempdir().unwrap();
+        let mut blocks = super::testkit::synth_blocks(2, 0);
+        super::testkit::scan_synthetic(dir.path(), blocks.clone(), 2, true).unwrap();
+        let db_path = dir.path().join("data.db");
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        let before: i64 = conn
+            .query_row(
+                "SELECT time FROM blocks WHERE height = ?1",
+                [blocks[0].height],
+                |row| row.get(0),
+            )
+            .unwrap();
+        blocks[0].time += 1;
+        blocks[1].hash = vec![0x44; 32];
+        let mut session =
+            crate::wallet_session::WalletSession::open(crate::Network::MainNetwork, &db_path)
+                .unwrap();
+        let before_summary = session
+            .db_mut()
+            .block_fully_scanned()
+            .unwrap()
+            .map(|b| b.block_height());
+        let mut sparse = crate::persist::SparseTreeState::default();
+        let mut facade = crate::persist::SparseFacade {
+            inner: session.db_mut(),
+            sparse: &mut sparse,
+        };
+        let state = ChainState::new(
+            BlockHeight::from((super::testkit::SYNTH_START - 1) as u32),
+            BlockHash([0; 32]),
+            Frontier::empty(),
+            Frontier::empty(),
+            Frontier::empty(),
+        );
+        let chunk = crate::chunk::Chunk::from_blocks(0, blocks);
+        let source = crate::block_source::MemBlockSource::new(&chunk);
+        let error = scan_cached_blocks(
+            &zcash_protocol::consensus::MAIN_NETWORK,
+            &source,
+            &mut facade,
+            BlockHeight::from(super::testkit::SYNTH_START as u32),
+            &state,
+            2,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(error, zcash_client_backend::data_api::chain::error::Error::Scan(ref e)
+            if e.is_continuity_error())
+        );
+        let after: i64 = conn
+            .query_row(
+                "SELECT time FROM blocks WHERE height = ?1",
+                [super::testkit::SYNTH_START],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(before, after, "the earlier block's update must roll back");
+        assert_eq!(
+            session
+                .db_mut()
+                .block_fully_scanned()
+                .unwrap()
+                .map(|b| b.block_height()),
+            before_summary
+        );
+    }
+
     /// T6.3b hermetic identity proof: the SAME synthetic chain scanned through
     /// the upstream path (A) and the sparse facade with the checkpoint
     /// downgrade (B) must produce semantically identical databases. 3 chunks of
@@ -1956,6 +2142,16 @@ mod tests {
             ),
         );
         let input_selector = GreedyInputSelector::new();
+        let spend_authority = zcash_client_backend::data_api::spend_authority::SpendAuthority::new(
+            std::collections::HashMap::from([(
+                account_id,
+                zcash_client_backend::data_api::spend_authority::AccountSpendAuthority::for_pools(
+                    [zcash_protocol::PoolType::Shielded(ShieldedPool::Orchard)]
+                        .into_iter()
+                        .collect(),
+                ),
+            )]),
+        );
 
         let proposal = propose_transfer::<_, _, _, _, std::convert::Infallible>(
             db,
@@ -1968,6 +2164,7 @@ mod tests {
             &zcash_client_backend::data_api::wallet::input_selection::SpendPolicy::default(),
             None,
             None,
+            &spend_authority,
         )
         .expect("propose_transfer must select the owned note from the grafted wallet");
 
@@ -2068,7 +2265,7 @@ mod tests {
         use shardtree::error::ShardTreeError;
         use zcash_client_backend::data_api::chain::{ChainState, scan_cached_blocks};
         use zcash_client_backend::data_api::{
-            AccountBirthday, AccountPurpose, WalletCommitmentTrees as _, WalletWrite as _,
+            AccountBirthday, WalletCommitmentTrees as _, WalletWrite as _,
         };
         use zcash_client_backend::proto::compact_formats::{
             ChainMetadata, CompactBlock, CompactOrchardAction, CompactSaplingOutput, CompactTx,
@@ -2216,7 +2413,7 @@ mod tests {
                 .expect("ufvk");
             let birthday = AccountBirthday::from_parts(birthday, None);
             s.db_mut()
-                .import_account_ufvk("gap", &ufvk, &birthday, AccountPurpose::ViewOnly, None)
+                .import_account_ufvk("gap", &ufvk, &birthday, None, None)
                 .expect("import the restored account");
             s.update_chain_tip(tip).expect("chain tip");
         }
@@ -2242,7 +2439,7 @@ mod tests {
                     "imported",
                     &usk.to_unified_full_viewing_key(),
                     &birthday,
-                    AccountPurpose::ViewOnly,
+                    None,
                     None,
                 )
                 .expect("import the second account");

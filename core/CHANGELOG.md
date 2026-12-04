@@ -26,6 +26,11 @@ workspace.
 
 ### Changed
 
+- Wallet facade summaries and transparent balances take the caller's spend authority;
+  UFVK imports take optional ZIP 32 derivation metadata instead of an account purpose.
+- Migrated public transparent types to `zcash_transparent 0.12` and transparent key
+  types to `zcash_keys::keys::transparent`.
+
 - Migrated to `arti-client 0.44` and `tor-rtcompat 0.44`, and to `zcash_client_backend 0.25.0`
   built on the same Arti. The Arti types in the public API (the client inside `TorConn`, and
   the Tor transport variant in `ohttp`) are now the 0.44 types, so a caller that builds or
@@ -69,6 +74,8 @@ workspace.
 
 ### Fixed
 
+- Sparse and deferred persistence retain checkpoints for every recent block, including
+  blocks with no note commitments, and preserve continuity errors for reorg recovery.
 - Tor connections no longer fail outright while the Tor consensus omits its
   `bandwidth-weights` line. With Arti 0.43 every guard then had zero weight and no circuit
   could be built; Arti 0.44 picks guards at random in that case.
