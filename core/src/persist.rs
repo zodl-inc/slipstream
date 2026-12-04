@@ -120,6 +120,21 @@ fn assign_sparse_retention<H>(
     (before - count(commitments)) as u64
 }
 
+fn prune_sparse_checkpoints<H, const DEPTH: u8, const SHARD_HEIGHT: u8>(
+    tree: &mut ShardTree<SparseShardStore<H>, DEPTH, SHARD_HEIGHT>,
+) -> Result<(), ShardTreeError<SparseStoreError>>
+where
+    H: incrementalmerkletree::Hashable + Clone + PartialEq + Send + Sync,
+{
+    // An empty insertion changes no nodes and invokes shardtree's checkpoint
+    // pruning after update_tree's direct additions for commitment-free blocks.
+    tree.insert_tree(
+        LocatedPrunableTree::empty(Address::from_parts(Level::from(SHARD_HEIGHT), 0)),
+        BTreeMap::new(),
+    )
+    .map(|_| ())
+}
+
 /// Mirror of upstream's checkpoint retention bound
 /// (zcash_client_backend ll/wallet.rs:52 PRUNING_DEPTH = 100, used as
 /// max_checkpoints at zcash_client_sqlite lib.rs:2213).
@@ -1747,6 +1762,8 @@ pub fn sparse_put_blocks(
                         sap_tree, anchor_floor, sapling_subtrees.into_iter(),
                         missing_sapling.into_iter(),
                     ).map_err(|e| sparse_tree_error(ShieldedPool::Sapling, frontier_id + 1, e))?;
+                    prune_sparse_checkpoints(sap_tree)
+                        .map_err(|e| sparse_tree_error(ShieldedPool::Sapling, frontier_id + 1, e))?;
                     timers.insert_ms = t.elapsed().as_millis();
                     // Task 10 audit: sampled grafts were built + inserted above —
                     // recompute each audited shard's root and compare to the server's.
@@ -1835,6 +1852,8 @@ pub fn sparse_put_blocks(
                         orch_tree, anchor_floor, orchard_subtrees.into_iter(),
                         missing_orchard.into_iter(),
                     ).map_err(|e| sparse_tree_error(ShieldedPool::Orchard, frontier_id + 1, e))?;
+                    prune_sparse_checkpoints(orch_tree)
+                        .map_err(|e| sparse_tree_error(ShieldedPool::Orchard, frontier_id + 1, e))?;
                     timers.insert_ms = t.elapsed().as_millis();
                     let mut orch_audit = (0u64, 0u64);
                     for (idx, server_root) in &orch_verify_roots {
@@ -1896,6 +1915,8 @@ pub fn sparse_put_blocks(
                     iw_tree, anchor_floor, ironwood_subtrees.into_iter(),
                     missing_ironwood.into_iter(),
                 ).map_err(|e| sparse_tree_error(ShieldedPool::Ironwood, frontier_id + 1, e))?;
+                prune_sparse_checkpoints(iw_tree)
+                    .map_err(|e| sparse_tree_error(ShieldedPool::Ironwood, frontier_id + 1, e))?;
                 iw_downgraded
             };
 
@@ -4776,6 +4797,24 @@ mod store_tests {
     use zcash_protocol::zip318::BlockSpacing;
 
     type Store = SparseShardStore<sapling::Node>;
+
+    #[test]
+    fn empty_pool_checkpoint_budget_excludes_retained_anchors() {
+        let mut tree: ShardTree<Store, 32, 16> = ShardTree::new(Store::new(16), MAX_CHECKPOINTS);
+        let retained = BlockHeight::from(1);
+        tree.ensure_retained(retained).unwrap();
+        for height in 1..=MAX_CHECKPOINTS as u32 + 5 {
+            tree.store_mut()
+                .add_checkpoint(BlockHeight::from(height), Checkpoint::tree_empty())
+                .unwrap();
+        }
+        prune_sparse_checkpoints(&mut tree).unwrap();
+        assert_eq!(tree.store().checkpoints.len(), MAX_CHECKPOINTS + 1);
+        assert!(tree.store().checkpoints.contains_key(&retained));
+        assert!(!tree.store().checkpoints.contains_key(&BlockHeight::from(2)));
+        assert!(tree.store().checkpoints.contains_key(&BlockHeight::from(6)));
+        assert!(tree.store().shards.is_empty(), "pruning adds no tree nodes");
+    }
 
     #[test]
     fn miss_on_unknown_index_is_none_but_known_unloaded_errors() {
