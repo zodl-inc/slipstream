@@ -5631,6 +5631,133 @@ mod write_behind_tests {
         assert_eq!(lane.db.as_mut().unwrap().chain_height().unwrap(), before);
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn post_tree_flush_failure_rolls_back_and_retries_with_the_same_state() {
+        use crate::{
+            block_source::MemBlockSource,
+            chunk::Chunk,
+            wallet_session::{TEST_UFVK, WalletSession},
+        };
+        use zcash_client_backend::data_api::chain::scan_cached_blocks;
+        use zcash_client_backend::proto::service::TreeState;
+
+        for deferred in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("data.db");
+            let mut session = WalletSession::open(crate::Network::MainNetwork, &path).unwrap();
+            let blocks = crate::oracle::testkit::synth_blocks(2, 2);
+            let start = blocks[0].height;
+            let birthday = TreeState {
+                network: "main".into(),
+                height: start - 1,
+                hash: "0".repeat(64),
+                time: 1,
+                ..Default::default()
+            };
+            session.ensure_account(TEST_UFVK, birthday.clone()).unwrap();
+            session.update_chain_tip(start + 1).unwrap();
+            let from_state = birthday.to_chain_state().unwrap();
+            let network = session.network;
+            let chunk = Chunk::from_blocks(0, blocks);
+            let source = MemBlockSource::new(&chunk);
+            let conn = rusqlite::Connection::open(&path).unwrap();
+            let counts = || {
+                ["blocks", "sapling_tree_shards", "sapling_tree_checkpoints"].map(|table| {
+                    conn.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| {
+                        r.get::<_, u64>(0)
+                    })
+                    .unwrap()
+                })
+            };
+            let before = counts();
+            let queue_before = session
+                .suggest_scan_ranges()
+                .unwrap()
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>();
+            conn.execute_batch(&format!(
+                "CREATE TRIGGER ext_test_flush_failure BEFORE INSERT ON sapling_tree_checkpoints
+                 WHEN NEW.checkpoint_id = {start}
+                 BEGIN SELECT RAISE(ABORT, 'post-tree flush failure'); END;"
+            ))
+            .unwrap();
+            let mut sparse = SparseTreeState::default();
+            let mut lane = PersistLane::open(&path, network, 1, false, 0, false, None).unwrap();
+            for attempt in 0..2 {
+                let result = if deferred {
+                    let mut facade = WriteBehindFacade::seed(session.db_mut(), start).unwrap();
+                    scan_cached_blocks(
+                        &network,
+                        &source,
+                        &mut facade,
+                        BlockHeight::from(start as u32),
+                        &from_state,
+                        2,
+                    )
+                    .unwrap();
+                    lane.submit(facade.take_stash().unwrap()).await.unwrap();
+                    lane.drain().await.map_err(|e| e.to_string())
+                } else {
+                    let mut facade = SparseFacade {
+                        inner: session.db_mut(),
+                        sparse: &mut sparse,
+                    };
+                    scan_cached_blocks(
+                        &network,
+                        &source,
+                        &mut facade,
+                        BlockHeight::from(start as u32),
+                        &from_state,
+                        2,
+                    )
+                    .map(|_| ())
+                    .map_err(|e| e.to_string())
+                };
+                if attempt == 0 {
+                    assert!(result.unwrap_err().contains("post-tree flush failure"));
+                    assert_eq!(
+                        counts(),
+                        before,
+                        "all rows must roll back (deferred={deferred})"
+                    );
+                    assert_eq!(
+                        session
+                            .suggest_scan_ranges()
+                            .unwrap()
+                            .iter()
+                            .map(ToString::to_string)
+                            .collect::<Vec<_>>(),
+                        queue_before,
+                    );
+                    let state = if deferred {
+                        lane.sparse.as_ref().unwrap()
+                    } else {
+                        &sparse
+                    };
+                    assert!(
+                        state.sapling.is_none()
+                            && state.orchard.is_none()
+                            && state.ironwood.is_none()
+                    );
+                    conn.execute_batch("DROP TRIGGER ext_test_flush_failure")
+                        .unwrap();
+                } else {
+                    result.expect("retry with the same sparse state or lane must succeed");
+                    assert_eq!(
+                        session
+                            .db_mut()
+                            .block_fully_scanned()
+                            .unwrap()
+                            .unwrap()
+                            .block_height(),
+                        BlockHeight::from((start + 1) as u32)
+                    );
+                }
+            }
+        }
+    }
+
     /// drain() is the full barrier: it returns only after the in-flight commit
     /// finished, and propagates its error.
     #[tokio::test]
