@@ -2407,6 +2407,15 @@ mod tests {
 
         /// [`open_wallet`] with the birthday's chain state given.
         fn open_wallet_at(dir: &Path, birthday: ChainState, tip: u64) {
+            open_wallet_at_chain_tip(
+                dir,
+                birthday,
+                tip + u64::from(zcash_client_backend::data_api::ll::wallet::PRUNING_DEPTH),
+            );
+        }
+
+        /// Opens a fixture at the actual chain tip, without a historical-buffer gap.
+        fn open_wallet_at_chain_tip(dir: &Path, birthday: ChainState, tip: u64) {
             std::fs::create_dir_all(dir).expect("wallet dir");
             let mut s = session(dir);
             let ufvk = zcash_keys::keys::UnifiedFullViewingKey::decode(&s.network, TEST_UFVK)
@@ -2415,10 +2424,7 @@ mod tests {
             s.db_mut()
                 .import_account_ufvk("gap", &ufvk, &birthday, None, None)
                 .expect("import the restored account");
-            s.update_chain_tip(
-                tip + u64::from(zcash_client_backend::data_api::ll::wallet::PRUNING_DEPTH),
-            )
-            .expect("chain tip");
+            s.update_chain_tip(tip).expect("chain tip");
         }
 
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2442,7 +2448,14 @@ mod tests {
             let anchors = AnchorRetention::new(
                 BlockHeight::from(anchor_height as u32),
                 BlockSpacing::UNIFORM,
-                AnchorRetentionInterval::custom(NonZeroU32::MIN),
+                AnchorRetentionInterval::custom(NonZeroU32::new(anchor_height as u32).unwrap()),
+            );
+            assert_eq!(
+                anchors.retained_in_range(
+                    BlockHeight::from(START as u32)..=BlockHeight::from((START + 2) as u32),
+                ),
+                std::collections::BTreeSet::from([BlockHeight::from(anchor_height as u32)]),
+                "only the middle, commitment-free block may retain a checkpoint",
             );
             for graft in [false, true] {
                 let dir = root.path().join(if graft { "graft" } else { "built" });
@@ -2857,7 +2870,7 @@ mod tests {
         const R_ANCHORS: [u64; 2] = [START + 50, START + 100];
 
         /// The ChainTip stand-in [150, 300), never grafted, then the Historic range
-        /// R = [20, 150) in two units, on a 50-block anchor grid from START. R crosses into
+        /// R = [20, 150) in two units, retaining only blocks 50 and 100. R crosses into
         /// shard 1 at block 40, so the range-end finish builds its shard-1 rows. Scans one
         /// wallet with graft off and one with graft on, the chain tip `tip_lead` blocks
         /// above the last block, and returns them in that order.
@@ -2869,15 +2882,20 @@ mod tests {
             let base = base_frontier(base_size);
             let blocks = chain(base_size, 300);
             let tip = blocks.last().expect("blocks").height + tip_lead;
-            let anchors = AnchorRetention::new(
+            let anchors = AnchorRetention::union(
                 BlockHeight::from(u32::try_from(START).expect("fits")),
                 BlockSpacing::UNIFORM,
-                AnchorRetentionInterval::custom(NonZeroU32::new(50).expect("nonzero")),
-            );
+                R_ANCHORS.map(|height| {
+                    AnchorRetentionInterval::custom(NonZeroU32::new(height as u32).unwrap())
+                }),
+            )
+            .unwrap();
             let mut dirs = vec![];
             for (name, graft) in [("graft-off", false), ("graft-on", true)] {
                 let dir = root.join(name);
-                open_wallet(&dir, &base, &blocks, tip);
+                // This fixture deliberately includes a real recent window; the
+                // historical-buffer fixtures' extra tip gap must not apply here.
+                open_wallet_at_chain_tip(&dir, state_after(&base, &blocks, 0), tip);
                 scan_range(
                     &dir,
                     &base,
@@ -2890,6 +2908,24 @@ mod tests {
                 )
                 .await
                 .expect("tip range");
+                if tip_lead == 0 {
+                    let conn = rusqlite::Connection::open(dir.join("data.db")).unwrap();
+                    let ordinary: u32 = conn
+                        .query_row(
+                            "SELECT COUNT(*) FROM sapling_tree_checkpoints
+                         WHERE checkpoint_id NOT IN (
+                             SELECT checkpoint_id FROM sapling_tree_retained_checkpoints
+                         )",
+                            [],
+                            |row| row.get(0),
+                        )
+                        .unwrap();
+                    assert_eq!(
+                        ordinary,
+                        zcash_client_backend::data_api::ll::wallet::PRUNING_DEPTH,
+                        "the non-retained checkpoint budget must be full before R inserts its anchors",
+                    );
+                }
                 scan_range(
                     &dir,
                     &base,
