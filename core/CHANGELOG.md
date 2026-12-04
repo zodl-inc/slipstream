@@ -10,6 +10,8 @@ workspace.
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-12-04
+
 ### Added
 
 - `SlipstreamError::WalletBusy(error::WalletBusy)`: a wallet database operation failed because
