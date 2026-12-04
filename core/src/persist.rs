@@ -1414,16 +1414,18 @@ pub fn sparse_put_blocks(
     let (sap_plan, orch_plan, graft_cleanup) = if let Some(ctx) = graft.as_mut() {
         let sap_start_u64 = from_state.final_sapling_tree().tree_size();
         let orch_start_u64 = from_state.final_orchard_tree().tree_size();
-        let mut sap_stream = vec![];
-        let mut orch_stream = vec![];
+        let mut sap_commitments = vec![];
+        let mut orch_commitments = vec![];
+        let mut iw_commitments = vec![];
         let mut sap_notes = vec![];
         let mut orch_notes = vec![];
         let chain_tip = inner.chain_height()?;
         let checkpoint_floor =
             checkpoint_floor(chain_tip, blocks.last().expect("nonempty batch").height());
         for block in &blocks {
-            sap_stream.extend(block.sapling().commitments().iter().cloned());
-            orch_stream.extend(block.orchard().commitments().iter().cloned());
+            sap_commitments.extend(block.sapling().commitments().iter().cloned().map(Some));
+            orch_commitments.extend(block.orchard().commitments().iter().cloned().map(Some));
+            iw_commitments.extend(block.ironwood().commitments().iter().cloned().map(Some));
             // Checkpoint leaves must be built now, even when no wallet note uses them.
             // Empty blocks refer to the preceding leaf, including a buffered prefix.
             if keeps_checkpoint(checkpoint_floor, anchor_floor, block.height()) {
@@ -1443,10 +1445,33 @@ pub fn sparse_put_blocks(
                 );
             }
         }
-        // [B6] The rows fed here may be built in a LATER call (an eager flush, a shard
-        // close, the range-end finish), so they must carry the retentions this call's own
-        // build gives its commitments: the deep-history doom is decided per call, from
-        // the same inputs the transaction below decides it from.
+        // Assign carriers while every block-end marker is still present. An empty
+        // retained block may need its predecessor's commitment kept inside a subtree.
+        let mut checkpoints = batch_checkpoints(
+            from_state,
+            blocks.last().expect("nonempty batch").height(),
+            chain_tip,
+            anchor_floor,
+            &sap_commitments,
+            &orch_commitments,
+            &iw_commitments,
+        );
+        assign_block_end_retention(
+            &mut sap_commitments,
+            Position::from(sap_start_u64),
+            checkpoints.checkpoint_floor,
+            anchor_floor,
+            &mut checkpoints.sapling,
+        );
+        assign_block_end_retention(
+            &mut orch_commitments,
+            Position::from(orch_start_u64),
+            checkpoints.checkpoint_floor,
+            anchor_floor,
+            &mut checkpoints.orchard,
+        );
+        let mut sap_stream = sap_commitments.into_iter().flatten().collect::<Vec<_>>();
+        let mut orch_stream = orch_commitments.into_iter().flatten().collect::<Vec<_>>();
         if blocks
             .last()
             .is_some_and(|last| is_deep_history(chain_tip, last.height()))
