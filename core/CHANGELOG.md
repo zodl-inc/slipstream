@@ -83,6 +83,63 @@ workspace.
 
 ### Changed
 
+- `zodl-ohttp-client` is updated to 2.6.0 (relay weights from 2.5.0; 2.6.0 refuses a relay weights
+  key of the other network as `ConfigError::RelayWeightsKeyShared`, naming `relay_weights_pubkey`;
+  no breaking change). A caller whose
+  `OhttpConfig` carries a relay weights key (`OhttpConfig::with_relay_weights_key`) gets the
+  signed relay weights block of the gateway's key-configuration envelope applied: envelopes are
+  checked with `verify_signed_config(&networks, ...)`, so a valid block is taken, and every relay
+  draw follows its weights while it is valid. Without a key nothing changes. `RelayWeights`,
+  `RelayWeightsKeyError` and `RelayWeightsStatus` are re-exported from `ohttp`. The CLI's
+  `--ohttp-config` file takes an optional `relay_weights_pubkey` per network.
+- `zodl-ohttp-client` is updated to 2.4.0 (see its changelog, sections "2.2.0" to "2.4.0",
+  among them the one probe at a time after a relay's hold ends). A network's
+  relay URL may now be a relay list (`https://relay-a.example/relay,https://relay-b.example/relay`),
+  and the OHTTP transport uses it:
+  - `ohttp::relay_for` and the caches, client identities and health routes stay on the first
+    relay listed, always the same. The signed key configuration is fetched through it first,
+    then through the other relays in list order (each but the last bounded to 10 s, 20 s over
+    Tor), then from DNS.
+  - Each relay POST goes to a relay drawn for it (`OhttpNetworks::choose_relay_for_where`, which
+    returns the relay with its `RelayProbe`; a request that moves before anything was sent
+    takes the selector's new choice and its probe), and its outcome is reported to the crate's
+    `RelaySelector`: a transport failure, a failing outer
+    status or an answer that does not open holds that relay out of the next draws; a sealed
+    answer that opened ends its hold.
+  - A request moves to another relay of the list only when nothing of it was sent (the relay
+    cannot be reached, or its `Retry-After` pause runs), at most once, sealed afresh. It is
+    never sent again after an outer status or after a failure once it may have been sent.
+  - The relay of each POST is drawn among the relays this client may send to
+    (`choose_relay_for_where`, the criterion being the client's own pause of each relay, kept
+    apart over Tor and outside it): a relay paused for this client is never drawn and never
+    takes the probe after its hold. When no relay can take the request now, it fails locally,
+    nothing sent. The `RelayProbe` each choice gives goes with that request to its report (the
+    `*_of_probe` forms and `note_answered_of`), so that a late report never ends a newer
+    probe; a request that moves before anything was sent takes the probe of its new choice.
+  - An outer `400`, `409`, `413`, `415`, `422` or `426` through a relay of a list is reported as
+    answered (it ends that relay's probe, neither a success nor a failure); the request is still
+    refused and never sent again.
+  - With a relay list, a `429` answered to a key-configuration fetch pauses that relay but does
+    not settle the request's transport health while another key source remains: the outcome
+    published is the request's own (a success through another relay, or the rate limit once
+    every source has refused).
+  - With one relay, nothing changes but the next point.
+- An outer `400`/`422` is no longer answered by fetching the key configuration and sending the
+  request again: the kept key configuration is dropped, the request fails, and the next request
+  fetches the configuration afresh. An outer status, which anything between the client and the
+  gateway can write, does not prove that the request did not run, and a `WRITE` must not run
+  twice. After a key rotation, the requests already sealed to the old key fail once.
+- OHTTP errors and log lines no longer repeat text written by the relay. The error of a
+  non-success outer status shows the size of the answer's body (`relay/gateway HTTP 503
+  Service Unavailable: <120 bytes>`, nothing after the colon for no body) where it quoted its
+  first 160 characters, and the outer `Content-Type` is no longer logged. A caller that
+  matched on the quoted text must match on the status.
+- The body of a non-success outer answer is read for at most 5 s in all (it was 30 s of silence
+  per frame), so that a body that stalls does not delay what the status triggers: the key drop
+  after a `400`/`422` and the report of a failing relay.
+- With a relay list, the rate limit the transport health reports is the pause of the relay
+  that answered `429` or whose pause stopped the request, and the shortest pause when every
+  relay is paused (it was always the first relay's).
 - Migrated to `arti-client 0.44` and `tor-rtcompat 0.44`, and to `zcash_client_backend 0.25.0`
   built on the same Arti. The Arti types in the public API (the client inside `TorConn`, and
   the Tor transport variant in `ohttp`) are now the 0.44 types, so a caller that builds or
