@@ -1173,9 +1173,10 @@ mod tests {
         let ranges = s.suggest_scan_ranges().expect("ranges");
         assert!(
             !ranges.is_empty()
-                && ranges
-                    .iter()
-                    .all(|range| range.priority() == ScanPriority::ChainTip),
+                && ranges.iter().all(|range| matches!(
+                    range.priority(),
+                    ScanPriority::ChainTip | ScanPriority::Anchor
+                )),
             "premise: scan work is queued, and none of it is Historic: {ranges:?}"
         );
         assert!(
