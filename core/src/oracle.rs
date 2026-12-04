@@ -2418,6 +2418,52 @@ mod tests {
             s.update_chain_tip(tip).expect("chain tip");
         }
 
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn deep_empty_block_anchor_keeps_its_actual_root_with_graft_on_and_off() {
+            let root = tempfile::tempdir().unwrap();
+            let base = Frontier::empty();
+            let mut blocks = super::super::testkit::synth_blocks(3, 2);
+            blocks[1].vtx[0].outputs.clear();
+            blocks[1]
+                .chain_metadata
+                .as_mut()
+                .unwrap()
+                .sapling_commitment_tree_size = 2;
+            blocks[2]
+                .chain_metadata
+                .as_mut()
+                .unwrap()
+                .sapling_commitment_tree_size = 4;
+            let anchor_height = START + 1;
+            let expected = state_after(&base, &blocks, 2).final_sapling_tree().root();
+            let anchors = AnchorRetention::new(
+                BlockHeight::from(anchor_height as u32),
+                BlockSpacing::UNIFORM,
+                AnchorRetentionInterval::custom(NonZeroU32::MIN),
+            );
+            for graft in [false, true] {
+                let dir = root.path().join(if graft { "graft" } else { "built" });
+                open_wallet(&dir, &base, &blocks, START + 20_000);
+                scan_range(
+                    &dir,
+                    &base,
+                    &blocks,
+                    0,
+                    &[3],
+                    graft,
+                    Some(anchors.clone()),
+                    End::Finish,
+                )
+                .await
+                .unwrap();
+                assert_eq!(
+                    sapling_root_at(&dir, anchor_height),
+                    Ok(Some(expected)),
+                    "the empty block's retained root must remain computable (graft={graft})",
+                );
+            }
+        }
+
         /// The host's wallet change: upstream's account import (`add_account` →
         /// `rewind_to_chain_state` + the forced Historic re-queue), birthday at `blocks[idx]`.
         fn import_account_at(
