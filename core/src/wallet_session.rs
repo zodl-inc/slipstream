@@ -25,7 +25,7 @@ use rusqlite::Connection;
 use shardtree::{error::ShardTreeError, store::ShardStore};
 use tracing::info;
 use zcash_client_backend::data_api::{
-    AccountBirthday, AccountPurpose, WalletCommitmentTrees, WalletRead, WalletWrite,
+    AccountBirthday, WalletCommitmentTrees, WalletRead, WalletWrite,
     scanning::{ScanPriority, ScanRange},
 };
 use zcash_client_backend::proto::service::TreeState;
@@ -317,7 +317,7 @@ impl WalletSession {
             .map_err(|e| wallet_err("get_account_ids", e))?
             .len();
         self.db
-            .import_account_ufvk("slipstream", ufvk, birthday, AccountPurpose::ViewOnly, None)
+            .import_account_ufvk("slipstream", ufvk, birthday, None, None)
             .map_err(|e| wallet_err("import_account_ufvk", e))?;
         info!("account imported (view-only)");
         let added = self
@@ -1173,9 +1173,10 @@ mod tests {
         let ranges = s.suggest_scan_ranges().expect("ranges");
         assert!(
             !ranges.is_empty()
-                && ranges
-                    .iter()
-                    .all(|range| range.priority() == ScanPriority::ChainTip),
+                && ranges.iter().all(|range| matches!(
+                    range.priority(),
+                    ScanPriority::ChainTip | ScanPriority::Anchor
+                )),
             "premise: scan work is queued, and none of it is Historic: {ranges:?}"
         );
         assert!(

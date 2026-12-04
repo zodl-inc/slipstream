@@ -29,36 +29,38 @@ use incrementalmerkletree::{Address, Level, Marking, Position, Retention};
 use secrecy::SecretVec;
 use shardtree::{
     LocatedPrunableTree, LocatedTree, PrunableTree, RetentionFlags, ShardTree, Tree,
-    error::ShardTreeError,
+    error::{InsertionError, ShardTreeError},
     store::{Checkpoint, ShardStore},
 };
 use tracing::info;
-use transparent::{address::TransparentAddress, bundle::OutPoint, keys::TransparentKeyScope};
+use transparent::{address::TransparentAddress, bundle::OutPoint};
 use zip32::DiversifierIndex;
 
 use zcash_client_backend::data_api::anchor_retention::AnchorRetention;
 pub(crate) use zcash_client_backend::data_api::ll::wallet::build_subtrees;
 use zcash_client_backend::data_api::ll::wallet::{
-    batch_ensure_heights, ensure_checkpoints, put_blocks_rows,
+    assign_block_end_retention, batch_checkpoints, checkpoint_floor, keeps_checkpoint,
+    put_blocks_rows, update_tree,
 };
 use zcash_client_backend::data_api::{
-    AccountBirthday, AccountPurpose, AddressInfo, BlockMetadata, DecryptedTransaction,
-    NullifierQuery, ORCHARD_SHARD_HEIGHT, OutputLockStore, ReceivedTransactionOutput,
-    SAPLING_SHARD_HEIGHT, ScannedBlock, SeedRelevance, SentTransaction, TransactionDataRequest,
-    TransactionStatus, TransactionsInvolvingAddress, TransparentBalances, WalletCommitmentTrees,
-    WalletRead, WalletSummary, WalletWrite, Zip32Derivation,
+    AccountBirthday, AddressInfo, BlockMetadata, DecryptedTransaction, NullifierQuery,
+    ORCHARD_SHARD_HEIGHT, OutputLockStore, PutBlocksError as WalletPutBlocksError,
+    ReceivedTransactionOutput, SAPLING_SHARD_HEIGHT, ScannedBlock, SeedRelevance, SentTransaction,
+    TransactionDataRequest, TransactionStatus, TransactionsInvolvingAddress, TransparentBalances,
+    WalletCommitmentTrees, WalletRead, WalletSummary, WalletWrite, Zip32Derivation,
     chain::ChainState,
     error::{FindAccountForAddressError, LockError},
     ll::{LowLevelWalletWrite, wallet::PutBlocksError},
     scanning::{ScanPriority, ScanRange},
+    spend_authority::SpendAuthority,
     wallet::{ConfirmationsPolicy, TargetHeight},
 };
 use zcash_client_backend::wallet::{
     LockOwner, NoteId, OutputRef, TransparentAddressMetadata, WalletTransparentOutput,
 };
-use zcash_client_sqlite::error::SqliteClientError;
+use zcash_client_sqlite::error::{BackendError, SqliteClientError};
 use zcash_keys::address::UnifiedAddress;
-use zcash_keys::keys::transparent::gap_limits::GapLimits;
+use zcash_keys::keys::transparent::{TransparentKeyScope, gap_limits::GapLimits};
 use zcash_keys::keys::{UnifiedAddressRequest, UnifiedFullViewingKey, UnifiedSpendingKey};
 use zcash_primitives::block::BlockHash;
 use zcash_primitives::transaction::{Transaction, TxId};
@@ -67,6 +69,71 @@ use zcash_protocol::consensus::BlockHeight;
 use zcash_protocol::memo::Memo;
 
 use crate::wallet_session::Db;
+
+/// Preserves the continuity classification carried through a SQLite transaction.
+fn classify_wallet_error(error: SqliteClientError) -> WalletPutBlocksError<SqliteClientError> {
+    match error {
+        SqliteClientError::BackendError(BackendError::PutBlocks(error)) => match *error {
+            PutBlocksError::Continuity(error) => WalletPutBlocksError::Continuity(error),
+            other => WalletPutBlocksError::Wallet(SqliteClientError::from(other)),
+        },
+        error => WalletPutBlocksError::Wallet(error),
+    }
+}
+
+fn sparse_tree_error<E: std::fmt::Debug>(
+    pool: ShieldedPool,
+    at_height: BlockHeight,
+    error: ShardTreeError<E>,
+) -> SqliteClientError {
+    match error {
+        ShardTreeError::Insert(InsertionError::Conflict(address)) => {
+            SqliteClientError::from(PutBlocksError::Continuity(
+                zcash_client_backend::scanning::ScanError::CommitmentTreeConflict {
+                    pool,
+                    at_height,
+                    address,
+                },
+            ))
+        }
+        error => SqliteClientError::CorruptedData(format!("sparse {pool:?} tree: {error:?}")),
+    }
+}
+
+/// Applies the backend's block-end retention rule and counts demoted checkpoints.
+fn assign_sparse_retention<H>(
+    commitments: &mut [Option<(H, Retention<BlockHeight>)>],
+    start: Position,
+    floor: BlockHeight,
+    anchors: Option<&AnchorRetention>,
+    missing: &mut Vec<(BlockHeight, Checkpoint)>,
+) -> u64 {
+    let count = |items: &[Option<(H, Retention<BlockHeight>)>]| {
+        items
+            .iter()
+            .flatten()
+            .filter(|(_, r)| matches!(r, Retention::Checkpoint { .. }))
+            .count()
+    };
+    let before = count(commitments);
+    assign_block_end_retention(commitments, start, floor, anchors, missing);
+    (before - count(commitments)) as u64
+}
+
+fn prune_sparse_checkpoints<H, const DEPTH: u8, const SHARD_HEIGHT: u8>(
+    tree: &mut ShardTree<SparseShardStore<H>, DEPTH, SHARD_HEIGHT>,
+) -> Result<(), ShardTreeError<SparseStoreError>>
+where
+    H: incrementalmerkletree::Hashable + Clone + PartialEq + Send + Sync,
+{
+    // An empty insertion changes no nodes and invokes shardtree's checkpoint
+    // pruning after update_tree's direct additions for commitment-free blocks.
+    tree.insert_tree(
+        LocatedPrunableTree::empty(Address::from_parts(Level::from(SHARD_HEIGHT), 0)),
+        BTreeMap::new(),
+    )
+    .map(|_| ())
+}
 
 /// Mirror of upstream's checkpoint retention bound
 /// (zcash_client_backend ll/wallet.rs:52 PRUNING_DEPTH = 100, used as
@@ -100,38 +167,10 @@ const _: () = assert!(
     "window must mirror upstream PRUNING_DEPTH / max_checkpoints"
 );
 
-/// Batches whose last height sits at least this far below the chain tip carry
-/// NO per-block checkpoints at all (every `Retention::Checkpoint` in the
-/// stream is downgraded up front; only the per-chunk `from_state` frontier
-/// checkpoint — `Marking::Reference`, materialized by `insert_frontier` —
-/// survives).
-///
-/// Correctness (the sandblasting-era panic, 2026-07-06, traced live): the
-/// v0.4 graft accumulator BUFFERS note-free historic rows instead of
-/// inserting them, which breaks TWO assumptions at once. (1) The cross-pool
-/// `ensure_checkpoints` maps are deliberately taken PRE-dooming
-/// (upstream-identical inputs), and the add loops' `height > min_cp` filter
-/// assumed built-segment insertion keeps the store's min checkpoint at the
-/// window cutoff — with everything buffered nothing inserts, `min_cp` stays
-/// ancient, and the filter admits THOUSANDS of cross-pool checkpoint adds
-/// per era chunk (traced: 319 after chunk 1, 3,174 by chunk 2 vs max 100).
-/// (2) The pass-start subtree-root ingest has installed a ROOT-ONLY leaf for
-/// every chain-wide-completed shard, and the buffered rows' retention never
-/// materializes — so when the next `insert_frontier`'s
-/// `prune_excess_checkpoints` mass-evicts that flood in per-shard
-/// `clear_flags` batches, it descends into a root-only leaf with thousands
-/// of positions and hits shardtree's "Tree state inconsistent with
-/// checkpoints" panic arm. Dooming the stream up front empties the cp_pos
-/// maps, so the flood never happens and there is nothing to evict; the
-/// surviving per-chunk frontier checkpoints sit on leaves `insert_frontier`
-/// materialized, and their single-position clears are handled gracefully.
-///
-/// Equivalence: upstream's own serial scan prunes every checkpoint deeper
-/// than `PRUNING_DEPTH` (100) as it goes, so the final `data.db` checkpoint
-/// set — the newest window near the tip — is unchanged; deep-history
-/// checkpoints are pure churn in both worlds. Rewinds deeper than the margin
-/// re-anchor from a server `TreeState` exactly as upstream does. The margin
-/// is deliberately enormous next to the reorg depth (100).
+/// Historical buffer rows beyond this margin discard non-anchor checkpoint
+/// retentions before persistence or deferred building. The main tree update
+/// independently applies the backend's recent-block checkpoint window.
+/// The same margin bounds the open-time cleanup of stale checkpoint rows.
 const DEEP_HISTORY_CHECKPOINT_MARGIN: u32 = 10_000;
 
 /// \[B6\] Whether the checkpoint at `height` must be retained as a durable
@@ -1390,13 +1429,24 @@ pub fn sparse_put_blocks(
     let (sap_plan, orch_plan, graft_cleanup) = if let Some(ctx) = graft.as_mut() {
         let sap_start_u64 = from_state.final_sapling_tree().tree_size();
         let orch_start_u64 = from_state.final_orchard_tree().tree_size();
-        let mut sap_stream = vec![];
-        let mut orch_stream = vec![];
+        let mut sap_commitments = vec![];
+        let mut orch_commitments = vec![];
+        let mut iw_commitments = vec![];
         let mut sap_notes = vec![];
         let mut orch_notes = vec![];
+        let chain_tip = inner.chain_height()?;
+        let checkpoint_floor =
+            checkpoint_floor(chain_tip, blocks.last().expect("nonempty batch").height());
         for block in &blocks {
-            sap_stream.extend(block.sapling().commitments().iter().cloned());
-            orch_stream.extend(block.orchard().commitments().iter().cloned());
+            sap_commitments.extend(block.sapling().commitments().iter().cloned().map(Some));
+            orch_commitments.extend(block.orchard().commitments().iter().cloned().map(Some));
+            iw_commitments.extend(block.ironwood().commitments().iter().cloned().map(Some));
+            // Checkpoint leaves must be built now, even when no wallet note uses them.
+            // Empty blocks refer to the preceding leaf, including a buffered prefix.
+            if keeps_checkpoint(checkpoint_floor, anchor_floor, block.height()) {
+                sap_notes.extend(u64::from(block.sapling().final_tree_size()).checked_sub(1));
+                orch_notes.extend(u64::from(block.orchard().final_tree_size()).checked_sub(1));
+            }
             for wtx in block.transactions() {
                 sap_notes.extend(
                     wtx.sapling_outputs()
@@ -1410,11 +1460,33 @@ pub fn sparse_put_blocks(
                 );
             }
         }
-        // [B6] The rows fed here may be built in a LATER call (an eager flush, a shard
-        // close, the range-end finish), so they must carry the retentions this call's own
-        // build gives its commitments: the deep-history doom is decided per call, from
-        // the same inputs the transaction below decides it from.
-        let chain_tip = inner.chain_height()?;
+        // Assign carriers while every block-end marker is still present. An empty
+        // retained block may need its predecessor's commitment kept inside a subtree.
+        let mut checkpoints = batch_checkpoints(
+            from_state,
+            blocks.last().expect("nonempty batch").height(),
+            chain_tip,
+            anchor_floor,
+            &sap_commitments,
+            &orch_commitments,
+            &iw_commitments,
+        );
+        assign_block_end_retention(
+            &mut sap_commitments,
+            Position::from(sap_start_u64),
+            checkpoints.checkpoint_floor,
+            anchor_floor,
+            &mut checkpoints.sapling,
+        );
+        assign_block_end_retention(
+            &mut orch_commitments,
+            Position::from(orch_start_u64),
+            checkpoints.checkpoint_floor,
+            anchor_floor,
+            &mut checkpoints.orchard,
+        );
+        let mut sap_stream = sap_commitments.into_iter().flatten().collect::<Vec<_>>();
+        let mut orch_stream = orch_commitments.into_iter().flatten().collect::<Vec<_>>();
         if blocks
             .last()
             .is_some_and(|last| is_deep_history(chain_tip, last.height()))
@@ -1508,7 +1580,8 @@ pub fn sparse_put_blocks(
     );
 
     let t_txn = std::time::Instant::now();
-    inner.transactionally::<_, _, SqliteClientError>(|wdb| {
+    let params = *inner.params();
+    let txn_result = inner.transactionally::<_, _, SqliteClientError>(|wdb| {
         // ── Rows stage — upstream verbatim (#2586 extraction + #2604 nfskip) ──
         // `put_blocks_rows` persists every row-level artifact (block meta, tx
         // and note rows, spend marking, nullifier tracking with the
@@ -1520,9 +1593,10 @@ pub fn sparse_put_blocks(
         // value through here if the engine ever customizes gap limits.
         let rows = put_blocks_rows::<
             _,
+            _,
             SqliteClientError,
             zcash_client_sqlite::wallet::commitment_tree::Error,
-        >(wdb, GapLimits::default(), from_state, blocks)
+        >(wdb, &params, GapLimits::default(), from_state, blocks)
         .map_err(SqliteClientError::from)?;
         rows_ms = t_rows.elapsed().as_millis();
         if let Some(t) = timings {
@@ -1552,107 +1626,21 @@ pub fn sparse_put_blocks(
         if let Some(last_scanned_height) = last_scanned_height {
             let t_tree = std::time::Instant::now();
 
-            // ── T6.3b checkpoint downgrade — cross-pool dependency boundary ───
-            // The two cp_pos maps MUST be computed serially before the per-pool
-            // pipeline: ensure_checkpoints is CROSS-POOL (missing_sapling uses
-            // orchard_cp_pos.keys(); missing_orchard uses sapling_cp_pos.keys()).
-            // Both maps come from immutable commitment slices so the two
-            // stream_checkpoint_positions calls are independent, but their results
-            // must both exist before we can compute the cross-pool ensure-heights.
-            // Everything below (downgrade → build_subtrees → insert_frontier →
-            // insert_tree loops → ensure_add) is fully per-pool and runs in
-            // parallel via rayon::join.
-            //
-            // Full (pre-downgrade) checkpoint position maps, computed straight
-            // from the commitment streams. These are EXACTLY the maps upstream's
-            // `checkpoint_positions(&subtrees)` would extract (from_iter records
-            // every Checkpoint retention as id → position, shardtree
-            // batch.rs:204) — but they must be taken BEFORE the downgrade:
-            // `ensure_checkpoints` below needs upstream-identical inputs, since
-            // a filtered `existing` map would remap an ensure-height whose
-            // nearest own-pool checkpoint lies below the cutoff onto the
-            // frontier position instead of that checkpoint's position.
-            // Deep-history batches carry no per-block checkpoints at all — see
-            // DEEP_HISTORY_CHECKPOINT_MARGIN for the full why (the
-            // sandblasting-era prune-into-root-only-leaf panic) and the
-            // upstream-equivalence argument. Dooming the stream BEFORE the
-            // cp_pos extraction starves the entire pipeline consistently:
-            // empty maps → ensure_checkpoints adds nothing → no store
-            // checkpoints → nothing for prune_excess_checkpoints to evict
-            // into an unmaterialized (buffered/root-only) shard.
-            let deep_history = is_deep_history(wdb.chain_height()?, last_scanned_height);
-            if deep_history {
-                let doom_all = BlockHeight::from(u32::MAX);
-                downgrade_doomed_checkpoints(&mut sapling_commitments, doom_all, anchor_floor);
-                downgrade_doomed_checkpoints(&mut orchard_commitments, doom_all, anchor_floor);
-                // [IW-2c] third pool dooms with the others — the deep-history
-                // starvation argument is pool-independent.
-                downgrade_doomed_checkpoints(&mut ironwood_commitments, doom_all, anchor_floor);
-            }
-
-            let sapling_cp_pos = stream_checkpoint_positions(
-                Position::from(from_state.final_sapling_tree().tree_size()),
+            // Plan before changing any block-end retention: empty blocks and
+            // retained anchors must refer to the original stream's tree positions.
+            let checkpoints = batch_checkpoints(
+                from_state,
+                last_scanned_height,
+                wdb.chain_height()?,
+                anchor_floor,
                 &sapling_commitments,
-            );
-            let orchard_cp_pos = stream_checkpoint_positions(
-                Position::from(from_state.final_orchard_tree().tree_size()),
                 &orchard_commitments,
-            );
-            // [IW-2c] third pool's checkpoint positions.
-            let ironwood_cp_pos = stream_checkpoint_positions(
-                Position::from(from_state.final_ironwood_tree().tree_size()),
                 &ironwood_commitments,
             );
-
-            // ll/wallet.rs:484-501 — cross-pool checkpoint reconciliation, on
-            // the FULL pre-downgrade maps (upstream-identical). Computed here,
-            // before the per-pool parallel section, because each pool's
-            // ensure_checkpoints call needs the OTHER pool's cp_pos map.
-            // The `height > min_cp` filter in the add loops below keeps the
-            // surviving add-set identical to upstream's: with the downgrade, the
-            // post-insert min checkpoint id equals upstream's post-prune min (the
-            // cutoff computation above is that same retained-set minimum), so
-            // only ids ≥ cutoff can reach the checkpoint tables.
-            // [IW-2c] ll/wallet.rs:496-517 — three-way: each pool ensures at the
-            // OTHER TWO pools' checkpoint heights so anchors align across trees.
-            //
-            // [B6-fix, field-caught 2026-08-01] This set is TWO obligations, and
-            // this lane long carried only the first. The second — every height
-            // `anchor_retention` retains in this batch's range — is what makes a
-            // ZIP 318 boundary exist at all: scanning checkpoints a block at its
-            // LAST note commitment, so a grid boundary landing on a block with no
-            // shielded output in any pool is not supplied by the cross-pool union
-            // either, and `ensure_retained` (which this lane does call, six times
-            // over) only PROMISES to preserve a checkpoint — it never creates one.
-            // The engine therefore marked boundary heights that never materialized,
-            // and every committed migration transfer anchored to one was permanently
-            // unprovable: `prove_transfer` -> AnchorNotFound -> transient defer ->
-            // retried forever. Invisible to the dual-path byte-equality seals, too,
-            // since a missing checkpoint at a commitment-free height changes no shard
-            // bytes. `batch_ensure_heights` is upstream's composition of both, so
-            // this lane can no longer half-implement the rule.
-            let [ensure_sapling, ensure_orchard, ensure_ironwood] = batch_ensure_heights(
-                &sapling_cp_pos.keys().copied().collect(),
-                &orchard_cp_pos.keys().copied().collect(),
-                &ironwood_cp_pos.keys().copied().collect(),
-                anchor_floor,
-                from_state.block_height() + 1..=last_scanned_height,
-            );
-            let missing_sapling = ensure_checkpoints(
-                ensure_sapling.iter(),
-                &sapling_cp_pos,
-                from_state.final_sapling_tree(),
-            );
-            let missing_orchard = ensure_checkpoints(
-                ensure_orchard.iter(),
-                &orchard_cp_pos,
-                from_state.final_orchard_tree(),
-            );
-            let missing_ironwood = ensure_checkpoints(
-                ensure_ironwood.iter(),
-                &ironwood_cp_pos,
-                from_state.final_ironwood_tree(),
-            );
+            let checkpoint_floor = checkpoints.checkpoint_floor;
+            let mut missing_sapling = checkpoints.sapling;
+            let mut missing_orchard = checkpoints.orchard;
+            let mut missing_ironwood = checkpoints.ironwood;
 
             // ── T6.8 parallel per-pool tree work ──────────────────────────────
             // sapling and orchard operate on completely disjoint state:
@@ -1663,15 +1651,8 @@ pub fn sparse_put_blocks(
             // is safe (upstream's build_subtrees already uses par_chunks internally).
             // Each side returns Result — both results are checked after join
             // (no unwrap/expect).
-            //
-            // Cutoff per pool, per put_blocks call: the minimum of the newest
-            // SPARSE_CHECKPOINT_WINDOW checkpoint ids that will exist at the end
-            // of this call (already-stored ids ∪ the frontier id ∪ this batch's
-            // new ids) — i.e. exactly the post-prune retained set upstream's
-            // iterative oldest-first pruning leaves behind. Every Checkpoint
-            // retention below it is doomed and gets downgraded to the residue
-            // prune_excess_checkpoints would leave anyway (Marked survives the
-            // CHECKPOINT-flag clear; everything else becomes Ephemeral).
+            // All pools use the same block-height checkpoint floor and retain
+            // each durable anchor, independent of commitment density.
             let frontier_id = from_state.block_height();
 
             // Capture immutable per-pool inputs before the split-borrow.
@@ -1682,7 +1663,6 @@ pub fn sparse_put_blocks(
             // [IW-2c] third-pool captures.
             let iw_start = Position::from(from_state.final_ironwood_tree().tree_size());
             let iw_frontier = from_state.final_ironwood_tree().clone();
-            let frontier_checkpoint_id = frontier_id;
 
             // v0.4 census (spec §3.2): record shard touches + owned-note shards for
             // this call BEFORE the per-pool parallel section (serial, trivial cost).
@@ -1731,18 +1711,12 @@ pub fn sparse_put_blocks(
                     };
                     // Downgrade doomed checkpoints (T6.3b).
                     let t = std::time::Instant::now();
-                    let sap_cutoff = doomed_checkpoint_cutoff(
-                        sap_tree.store().checkpoints.keys().copied(),
-                        frontier_id,
-                        sapling_cp_pos.keys().copied(),
-                    );
-                    let mut sap_downgraded = match (&sap_plan, sap_cutoff) {
-                        // Plan mode: the closure's own stream is never built —
-                        // segments get their downgrade below.
-                        (Some(_), _) | (None, None) => 0,
-                        (None, Some(cutoff)) => {
-                            downgrade_doomed_checkpoints(&mut sapling_commitments, cutoff, anchor_floor)
-                        }
+                    let mut sap_downgraded = match &sap_plan {
+                        Some(_) => 0,
+                        None => assign_sparse_retention(
+                            &mut sapling_commitments, sap_start, checkpoint_floor,
+                            anchor_floor, &mut missing_sapling,
+                        ),
                     };
                     timers.downgrade_ms = t.elapsed().as_millis();
 
@@ -1755,9 +1729,10 @@ pub fn sparse_put_blocks(
                         Some(plan) => {
                             let mut out = vec![];
                             for (seg_start, mut rows) in plan.segments {
-                                if let Some(cutoff) = sap_cutoff {
-                                    sap_downgraded += downgrade_doomed_checkpoints(&mut rows, cutoff, anchor_floor);
-                                }
+                                sap_downgraded += assign_sparse_retention(
+                                    &mut rows, seg_start, checkpoint_floor,
+                                    anchor_floor, &mut missing_sapling,
+                                );
                                 out.extend(build_subtrees::<_, SAPLING_SHARD_HEIGHT>(seg_start, &mut rows, BUILD_CHUNK_SIZE));
                             }
                             // Task 8 installs: upstream's own root-only shape
@@ -1782,56 +1757,14 @@ pub fn sparse_put_blocks(
 
                     // ll/wallet.rs:503-537 update_tree — IN MEMORY (the substitution).
                     let t = std::time::Instant::now();
-                    sap_tree
-                        .insert_frontier(
-                            sap_frontier,
-                            Retention::Checkpoint {
-                                id: frontier_checkpoint_id,
-                                marking: Marking::Reference,
-                            },
-                        )
-                        .map_err(map_sparse_err)?;
-                    // [B6] upstream update_tree: retain the frontier checkpoint when it
-                    // lands on the anchor grid, and each subtree's anchor-grid heights.
-                    if should_retain_anchor(anchor_floor, frontier_checkpoint_id) {
-                        sap_tree.ensure_retained(frontier_checkpoint_id).map_err(map_sparse_err)?;
-                    }
-                    timers.frontier_ms = t.elapsed().as_millis();
-                    let t = std::time::Instant::now();
-                    for (subtree, checkpoints) in sapling_subtrees {
-                        // [B6] PRE-register the anchors: shardtree's excess-checkpoint
-                        // prune runs INSIDE insert_tree, so retaining after the insert
-                        // loses anchors that age out within one 10k-block call (the
-                        // ShardStore contract explicitly allows recording an id before
-                        // its checkpoint exists). Upstream retains after — safe there
-                        // only because its tip-time batches are small.
-                        for h in checkpoints
-                            .keys()
-                            .copied()
-                            .filter(|h| should_retain_anchor(anchor_floor, *h))
-                        {
-                            sap_tree.ensure_retained(h).map_err(map_sparse_err)?;
-                        }
-                        sap_tree.insert_tree(subtree, checkpoints).map_err(map_sparse_err)?;
-                    }
+                    update_tree(
+                        "Sapling", &sap_frontier, frontier_id, checkpoint_floor,
+                        sap_tree, anchor_floor, sapling_subtrees.into_iter(),
+                        missing_sapling.into_iter(),
+                    ).map_err(|e| sparse_tree_error(ShieldedPool::Sapling, frontier_id + 1, e))?;
+                    prune_sparse_checkpoints(sap_tree)
+                        .map_err(|e| sparse_tree_error(ShieldedPool::Sapling, frontier_id + 1, e))?;
                     timers.insert_ms = t.elapsed().as_millis();
-                    let t = std::time::Instant::now();
-                    let min_cp = sap_tree
-                        .store()
-                        .min_checkpoint_id()
-                        .map_err(map_sparse_err)?
-                        .ok_or_else(|| SqliteClientError::CorruptedData(
-                            "no sapling checkpoint after insert_frontier".into(),
-                        ))?;
-                    for (height, checkpoint) in missing_sapling {
-                        if height > min_cp {
-                            sap_tree
-                                .store_mut()
-                                .add_checkpoint(height, checkpoint)
-                                .map_err(map_sparse_err)?;
-                        }
-                    }
-                    timers.ensure_ms = t.elapsed().as_millis();
                     // Task 10 audit: sampled grafts were built + inserted above —
                     // recompute each audited shard's root and compare to the server's.
                     let mut sap_audit = (0u64, 0u64); // (verified, mismatched)
@@ -1868,16 +1801,12 @@ pub fn sparse_put_blocks(
                     };
                     // Downgrade doomed checkpoints (T6.3b).
                     let t = std::time::Instant::now();
-                    let orch_cutoff = doomed_checkpoint_cutoff(
-                        orch_tree.store().checkpoints.keys().copied(),
-                        frontier_id,
-                        orchard_cp_pos.keys().copied(),
-                    );
-                    let mut orch_downgraded = match (&orch_plan, orch_cutoff) {
-                        (Some(_), _) | (None, None) => 0,
-                        (None, Some(cutoff)) => {
-                            downgrade_doomed_checkpoints(&mut orchard_commitments, cutoff, anchor_floor)
-                        }
+                    let mut orch_downgraded = match &orch_plan {
+                        Some(_) => 0,
+                        None => assign_sparse_retention(
+                            &mut orchard_commitments, orch_start, checkpoint_floor,
+                            anchor_floor, &mut missing_orchard,
+                        ),
                     };
                     timers.downgrade_ms = t.elapsed().as_millis();
 
@@ -1891,9 +1820,10 @@ pub fn sparse_put_blocks(
                         Some(plan) => {
                             let mut out = vec![];
                             for (seg_start, mut rows) in plan.segments {
-                                if let Some(cutoff) = orch_cutoff {
-                                    orch_downgraded += downgrade_doomed_checkpoints(&mut rows, cutoff, anchor_floor);
-                                }
+                                orch_downgraded += assign_sparse_retention(
+                                    &mut rows, seg_start, checkpoint_floor,
+                                    anchor_floor, &mut missing_orchard,
+                                );
                                 // Plan B applies to the combines that SURVIVE grafting
                                 // (noted/fallback/audit shards) — graft+batch compose.
                                 out.extend(build_orchard_subtrees(false, batch_on, seg_start, &mut rows));
@@ -1917,56 +1847,14 @@ pub fn sparse_put_blocks(
 
                     // ll/wallet.rs:503-537 update_tree — IN MEMORY (the substitution).
                     let t = std::time::Instant::now();
-                    orch_tree
-                        .insert_frontier(
-                            orch_frontier,
-                            Retention::Checkpoint {
-                                id: frontier_checkpoint_id,
-                                marking: Marking::Reference,
-                            },
-                        )
-                        .map_err(map_sparse_err)?;
-                    // [B6] upstream update_tree: retain the frontier checkpoint when it
-                    // lands on the anchor grid, and each subtree's anchor-grid heights.
-                    if should_retain_anchor(anchor_floor, frontier_checkpoint_id) {
-                        orch_tree.ensure_retained(frontier_checkpoint_id).map_err(map_sparse_err)?;
-                    }
-                    timers.frontier_ms = t.elapsed().as_millis();
-                    let t = std::time::Instant::now();
-                    for (subtree, checkpoints) in orchard_subtrees {
-                        // [B6] PRE-register the anchors: shardtree's excess-checkpoint
-                        // prune runs INSIDE insert_tree, so retaining after the insert
-                        // loses anchors that age out within one 10k-block call (the
-                        // ShardStore contract explicitly allows recording an id before
-                        // its checkpoint exists). Upstream retains after — safe there
-                        // only because its tip-time batches are small.
-                        for h in checkpoints
-                            .keys()
-                            .copied()
-                            .filter(|h| should_retain_anchor(anchor_floor, *h))
-                        {
-                            orch_tree.ensure_retained(h).map_err(map_sparse_err)?;
-                        }
-                        orch_tree.insert_tree(subtree, checkpoints).map_err(map_sparse_err)?;
-                    }
+                    update_tree(
+                        "Orchard", &orch_frontier, frontier_id, checkpoint_floor,
+                        orch_tree, anchor_floor, orchard_subtrees.into_iter(),
+                        missing_orchard.into_iter(),
+                    ).map_err(|e| sparse_tree_error(ShieldedPool::Orchard, frontier_id + 1, e))?;
+                    prune_sparse_checkpoints(orch_tree)
+                        .map_err(|e| sparse_tree_error(ShieldedPool::Orchard, frontier_id + 1, e))?;
                     timers.insert_ms = t.elapsed().as_millis();
-                    let t = std::time::Instant::now();
-                    let min_cp = orch_tree
-                        .store()
-                        .min_checkpoint_id()
-                        .map_err(map_sparse_err)?
-                        .ok_or_else(|| SqliteClientError::CorruptedData(
-                            "no orchard checkpoint after insert_frontier".into(),
-                        ))?;
-                    for (height, checkpoint) in missing_orchard {
-                        if height > min_cp {
-                            orch_tree
-                                .store_mut()
-                                .add_checkpoint(height, checkpoint)
-                                .map_err(map_sparse_err)?;
-                        }
-                    }
-                    timers.ensure_ms = t.elapsed().as_millis();
                     let mut orch_audit = (0u64, 0u64);
                     for (idx, server_root) in &orch_verify_roots {
                         let addr = Address::from_parts(Level::from(ORCHARD_SHARD_HEIGHT), *idx);
@@ -2013,66 +1901,22 @@ pub fn sparse_put_blocks(
             // ironwood subtree roots, and the build cost is microseconds — a
             // third rayon lane would buy nothing.
             let iw_downgraded = {
-                let iw_cutoff = doomed_checkpoint_cutoff(
-                    iw_tree.store().checkpoints.keys().copied(),
-                    frontier_id,
-                    ironwood_cp_pos.keys().copied(),
+                let iw_downgraded = assign_sparse_retention(
+                    &mut ironwood_commitments, iw_start, checkpoint_floor,
+                    anchor_floor, &mut missing_ironwood,
                 );
-                let iw_downgraded = match iw_cutoff {
-                    None => 0,
-                    Some(cutoff) => {
-                        downgrade_doomed_checkpoints(&mut ironwood_commitments, cutoff, anchor_floor)
-                    }
-                };
                 let ironwood_subtrees = build_subtrees::<_, ORCHARD_SHARD_HEIGHT>(
                     iw_start,
                     &mut ironwood_commitments,
                     BUILD_CHUNK_SIZE,
                 );
-                iw_tree
-                    .insert_frontier(
-                        iw_frontier,
-                        Retention::Checkpoint {
-                            id: frontier_checkpoint_id,
-                            marking: Marking::Reference,
-                        },
-                    )
-                    .map_err(map_sparse_err)?;
-                // [B6] same retention as the other lanes.
-                if should_retain_anchor(anchor_floor, frontier_checkpoint_id) {
-                    iw_tree.ensure_retained(frontier_checkpoint_id).map_err(map_sparse_err)?;
-                }
-                for (subtree, checkpoints) in ironwood_subtrees {
-                    // [B6] PRE-register the anchors: shardtree's excess-checkpoint
-                    // prune runs INSIDE insert_tree, so retaining after the insert
-                    // loses anchors that age out within one 10k-block call (the
-                    // ShardStore contract explicitly allows recording an id before
-                    // its checkpoint exists). Upstream retains after — safe there
-                    // only because its tip-time batches are small.
-                    for h in checkpoints
-                        .keys()
-                        .copied()
-                        .filter(|h| should_retain_anchor(anchor_floor, *h))
-                    {
-                        iw_tree.ensure_retained(h).map_err(map_sparse_err)?;
-                    }
-                    iw_tree.insert_tree(subtree, checkpoints).map_err(map_sparse_err)?;
-                }
-                let min_cp = iw_tree
-                    .store()
-                    .min_checkpoint_id()
-                    .map_err(map_sparse_err)?
-                    .ok_or_else(|| SqliteClientError::CorruptedData(
-                        "no ironwood checkpoint after insert_frontier".into(),
-                    ))?;
-                for (height, checkpoint) in missing_ironwood {
-                    if height > min_cp {
-                        iw_tree
-                            .store_mut()
-                            .add_checkpoint(height, checkpoint)
-                            .map_err(map_sparse_err)?;
-                    }
-                }
+                update_tree(
+                    "Ironwood", &iw_frontier, frontier_id, checkpoint_floor,
+                    iw_tree, anchor_floor, ironwood_subtrees.into_iter(),
+                    missing_ironwood.into_iter(),
+                ).map_err(|e| sparse_tree_error(ShieldedPool::Ironwood, frontier_id + 1, e))?;
+                prune_sparse_checkpoints(iw_tree)
+                    .map_err(|e| sparse_tree_error(ShieldedPool::Ironwood, frontier_id + 1, e))?;
                 iw_downgraded
             };
 
@@ -2101,7 +1945,19 @@ pub fn sparse_put_blocks(
             flush_ms = t_flush.elapsed().as_millis();
         }
         Ok(())
-    })?;
+    });
+    if let Err(error) = txn_result {
+        // The transaction rolled back; its in-memory tree deltas must not be
+        // reused by a retry. Buffered rows remain available for a fresh seed.
+        if let Some(ctx) = graft.as_mut() {
+            ctx.acc_sapling = None;
+            ctx.acc_orchard = None;
+        }
+        sparse.sapling = None;
+        sparse.orchard = None;
+        sparse.ironwood = None;
+        return Err(error);
+    }
     let txn_ms = t_txn.elapsed().as_millis();
     if let Some(progress) = committed_progress {
         // The scan-queue update is durable now. Publish before fallible graft
@@ -2242,6 +2098,7 @@ fn build_orchard_subtrees(
 /// sequentially from the start position — so this map is identical to the one
 /// upstream extracts post-build. Needed pre-build so the T6.3b downgrade can
 /// run between map extraction and subtree construction.
+#[cfg(test)]
 fn stream_checkpoint_positions<H>(
     start: Position,
     commitments: &[Option<(H, Retention<BlockHeight>)>],
@@ -3268,8 +3125,15 @@ impl WalletRead for SparseFacade<'_> {
     fn get_wallet_summary(
         &self,
         confirmations_policy: ConfirmationsPolicy,
+        spend_authority: &SpendAuthority<Self::AccountId>,
     ) -> Result<Option<WalletSummary<Self::AccountId>>, Self::Error> {
-        self.inner.get_wallet_summary(confirmations_policy)
+        self.inner
+            .get_wallet_summary(confirmations_policy, spend_authority)
+    }
+    fn anchor_retention_interval(
+        &self,
+    ) -> zcash_client_backend::data_api::anchor_retention::AnchorRetentionInterval {
+        self.inner.anchor_retention_interval()
     }
     fn chain_height(&self) -> Result<Option<BlockHeight>, Self::Error> {
         self.inner.chain_height()
@@ -3353,9 +3217,14 @@ impl WalletRead for SparseFacade<'_> {
         account: Self::AccountId,
         target_height: TargetHeight,
         confirmations_policy: ConfirmationsPolicy,
+        spend_authority: &SpendAuthority<Self::AccountId>,
     ) -> Result<TransparentBalances, Self::Error> {
-        self.inner
-            .get_transparent_balances(account, target_height, confirmations_policy)
+        self.inner.get_transparent_balances(
+            account,
+            target_height,
+            confirmations_policy,
+            spend_authority,
+        )
     }
     fn get_transparent_address_metadata(
         &self,
@@ -3451,11 +3320,11 @@ impl WalletWrite for SparseFacade<'_> {
         account_name: &str,
         unified_key: &UnifiedFullViewingKey,
         birthday: &AccountBirthday,
-        purpose: AccountPurpose,
+        derivation: Option<Zip32Derivation>,
         key_source: Option<&str>,
     ) -> Result<Self::Account, <Self as WalletRead>::Error> {
         self.inner
-            .import_account_ufvk(account_name, unified_key, birthday, purpose, key_source)
+            .import_account_ufvk(account_name, unified_key, birthday, derivation, key_source)
     }
     fn delete_account(
         &mut self,
@@ -3513,7 +3382,7 @@ impl WalletWrite for SparseFacade<'_> {
         &mut self,
         from_state: &ChainState,
         blocks: Vec<ScannedBlock<<Self as WalletRead>::AccountId>>,
-    ) -> Result<(), <Self as WalletRead>::Error> {
+    ) -> Result<(), WalletPutBlocksError<<Self as WalletRead>::Error>> {
         // Inline path: put_blocks runs on the scan thread, under the chunk's timings.
         let timings = crate::scan_stages::current_chunk_timings();
         sparse_put_blocks(
@@ -3523,6 +3392,7 @@ impl WalletWrite for SparseFacade<'_> {
             blocks,
             timings.as_ref(),
         )
+        .map_err(classify_wallet_error)
     }
 
     fn put_received_transparent_utxo(
@@ -4000,6 +3870,7 @@ impl WalletRead for WriteBehindFacade {
     fn get_wallet_summary(
         &self,
         _confirmations_policy: ConfirmationsPolicy,
+        _spend_authority: &SpendAuthority<Self::AccountId>,
     ) -> Result<Option<WalletSummary<Self::AccountId>>, Self::Error> {
         Err(unvirtualized("get_wallet_summary"))
     }
@@ -4057,6 +3928,7 @@ impl WalletRead for WriteBehindFacade {
         _account: Self::AccountId,
         _target_height: TargetHeight,
         _confirmations_policy: ConfirmationsPolicy,
+        _spend_authority: &SpendAuthority<Self::AccountId>,
     ) -> Result<TransparentBalances, Self::Error> {
         Err(unvirtualized("get_transparent_balances"))
     }
@@ -4135,15 +4007,15 @@ impl WalletWrite for WriteBehindFacade {
         &mut self,
         from_state: &ChainState,
         blocks: Vec<ScannedBlock<<Self as WalletRead>::AccountId>>,
-    ) -> Result<(), <Self as WalletRead>::Error> {
+    ) -> Result<(), WalletPutBlocksError<<Self as WalletRead>::Error>> {
         // Depth-1 invariant FIRST: an occupied stash means the scan loop failed
         // to submit the previous unit — a loop bug, never tolerated silently —
         // unless commit limits let the stash grow (by the blocks that directly
         // follow it, checked below).
         if self.stash.is_some() && self.coalesce.is_none() {
-            return Err(SqliteClientError::CorruptedData(
+            return Err(WalletPutBlocksError::Wallet(SqliteClientError::CorruptedData(
                 "write-behind facade: put_blocks with an occupied stash — depth-1 invariant violated".into(),
-            ));
+            )));
         }
         // Upstream parity: empty input is a no-op (ll/wallet.rs:245-247).
         let (Some(first), Some(last)) = (blocks.first(), blocks.last()) else {
@@ -4154,11 +4026,13 @@ impl WalletWrite for WriteBehindFacade {
         if let Some(pending) = &self.stash
             && first_height != pending.last_height + 1
         {
-            return Err(SqliteClientError::CorruptedData(format!(
-                "write-behind facade: put_blocks from {first_height} does not continue the \
+            return Err(WalletPutBlocksError::Wallet(
+                SqliteClientError::CorruptedData(format!(
+                    "write-behind facade: put_blocks from {first_height} does not continue the \
                  stashed unit {}..={}",
-                pending.first_height, pending.last_height
-            )));
+                    pending.first_height, pending.last_height
+                )),
+            ));
         }
         let outputs: u64 = blocks
             .iter()
@@ -4310,7 +4184,7 @@ impl WalletWrite for WriteBehindFacade {
         _account_name: &str,
         _unified_key: &UnifiedFullViewingKey,
         _birthday: &AccountBirthday,
-        _purpose: AccountPurpose,
+        _derivation: Option<Zip32Derivation>,
         _key_source: Option<&str>,
     ) -> Result<Self::Account, <Self as WalletRead>::Error> {
         Err(unvirtualized("import_account_ufvk"))
@@ -4762,10 +4636,15 @@ impl PersistLane {
             self.total_wait += waited.elapsed();
             self.db = Some(db);
             self.sparse = Some(sparse);
-            let busy = result.map_err(|e| {
-                crate::error::SlipstreamError::Wallet(format!(
-                    "write-behind deferred put_blocks [{first_height}..={last_height}]: {e}"
-                ))
+            let busy = result.map_err(|e| match classify_wallet_error(e) {
+                WalletPutBlocksError::Continuity(error) => {
+                    crate::error::SlipstreamError::ScanContinuity {
+                        at: u32::from(error.at_height()),
+                    }
+                }
+                error => crate::error::SlipstreamError::Wallet(format!(
+                    "write-behind deferred put_blocks [{first_height}..={last_height}]: {error}"
+                )),
             })?;
             self.total_busy += busy;
             info!(
@@ -4918,6 +4797,24 @@ mod store_tests {
     use zcash_protocol::zip318::BlockSpacing;
 
     type Store = SparseShardStore<sapling::Node>;
+
+    #[test]
+    fn empty_pool_checkpoint_budget_excludes_retained_anchors() {
+        let mut tree: ShardTree<Store, 32, 16> = ShardTree::new(Store::new(16), MAX_CHECKPOINTS);
+        let retained = BlockHeight::from(1);
+        tree.ensure_retained(retained).unwrap();
+        for height in 1..=MAX_CHECKPOINTS as u32 + 5 {
+            tree.store_mut()
+                .add_checkpoint(BlockHeight::from(height), Checkpoint::tree_empty())
+                .unwrap();
+        }
+        prune_sparse_checkpoints(&mut tree).unwrap();
+        assert_eq!(tree.store().checkpoints.len(), MAX_CHECKPOINTS + 1);
+        assert!(tree.store().checkpoints.contains_key(&retained));
+        assert!(!tree.store().checkpoints.contains_key(&BlockHeight::from(2)));
+        assert!(tree.store().checkpoints.contains_key(&BlockHeight::from(6)));
+        assert!(tree.store().shards.is_empty(), "pruning adds no tree nodes");
+    }
 
     #[test]
     fn miss_on_unknown_index_is_none_but_known_unloaded_errors() {
@@ -5742,6 +5639,162 @@ mod write_behind_tests {
         lane.drain()
             .await
             .expect("drain after error is a no-op (lane restored)");
+    }
+
+    #[tokio::test]
+    async fn lane_continuity_error_rolls_back_and_remains_recoverable() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut lane = initialized_lane(dir.path());
+        let before = lane.db.as_mut().unwrap().chain_height().unwrap();
+        lane.submit_job(
+            (7, 8),
+            Box::new(|db, _sparse| {
+                db.transactionally::<_, _, SqliteClientError>(|wdb| {
+                    wdb.update_chain_tip(BlockHeight::from(3_000_000))?;
+                    Err(SqliteClientError::from(PutBlocksError::Continuity(
+                        zcash_client_backend::scanning::ScanError::CommitmentTreeConflict {
+                            pool: ShieldedPool::Sapling,
+                            at_height: BlockHeight::from(7),
+                            address: Address::from_parts(Level::new(0), 0),
+                        },
+                    )))
+                })
+            }),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            lane.drain().await,
+            Err(crate::error::SlipstreamError::ScanContinuity { at: 7 })
+        ));
+        assert_eq!(lane.db.as_mut().unwrap().chain_height().unwrap(), before);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn post_tree_flush_failure_rolls_back_and_retries_with_the_same_state() {
+        use crate::{
+            block_source::MemBlockSource,
+            chunk::Chunk,
+            wallet_session::{TEST_UFVK, WalletSession},
+        };
+        use zcash_client_backend::data_api::chain::scan_cached_blocks;
+        use zcash_client_backend::proto::service::TreeState;
+
+        for deferred in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("data.db");
+            let mut session = WalletSession::open(crate::Network::MainNetwork, &path).unwrap();
+            let blocks = crate::oracle::testkit::synth_blocks(2, 2);
+            let start = blocks[0].height;
+            let birthday = TreeState {
+                network: "main".into(),
+                height: start - 1,
+                hash: "0".repeat(64),
+                time: 1,
+                ..Default::default()
+            };
+            session.ensure_account(TEST_UFVK, birthday.clone()).unwrap();
+            session.update_chain_tip(start + 1).unwrap();
+            let from_state = birthday.to_chain_state().unwrap();
+            let network = session.network;
+            let chunk = Chunk::from_blocks(0, blocks);
+            let source = MemBlockSource::new(&chunk);
+            let conn = rusqlite::Connection::open(&path).unwrap();
+            let counts = || {
+                ["blocks", "sapling_tree_shards", "sapling_tree_checkpoints"].map(|table| {
+                    conn.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| {
+                        r.get::<_, u64>(0)
+                    })
+                    .unwrap()
+                })
+            };
+            let before = counts();
+            let queue_before = session
+                .suggest_scan_ranges()
+                .unwrap()
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>();
+            conn.execute_batch(&format!(
+                "CREATE TRIGGER ext_test_flush_failure BEFORE INSERT ON sapling_tree_checkpoints
+                 WHEN NEW.checkpoint_id = {start}
+                 BEGIN SELECT RAISE(ABORT, 'post-tree flush failure'); END;"
+            ))
+            .unwrap();
+            let mut sparse = SparseTreeState::default();
+            let mut lane = PersistLane::open(&path, network, 1, false, 0, false, None).unwrap();
+            for attempt in 0..2 {
+                let result = if deferred {
+                    let mut facade = WriteBehindFacade::seed(session.db_mut(), start).unwrap();
+                    scan_cached_blocks(
+                        &network,
+                        &source,
+                        &mut facade,
+                        BlockHeight::from(start as u32),
+                        &from_state,
+                        2,
+                    )
+                    .unwrap();
+                    lane.submit(facade.take_stash().unwrap()).await.unwrap();
+                    lane.drain().await.map_err(|e| e.to_string())
+                } else {
+                    let mut facade = SparseFacade {
+                        inner: session.db_mut(),
+                        sparse: &mut sparse,
+                    };
+                    scan_cached_blocks(
+                        &network,
+                        &source,
+                        &mut facade,
+                        BlockHeight::from(start as u32),
+                        &from_state,
+                        2,
+                    )
+                    .map(|_| ())
+                    .map_err(|e| e.to_string())
+                };
+                if attempt == 0 {
+                    assert!(result.unwrap_err().contains("post-tree flush failure"));
+                    assert_eq!(
+                        counts(),
+                        before,
+                        "all rows must roll back (deferred={deferred})"
+                    );
+                    assert_eq!(
+                        session
+                            .suggest_scan_ranges()
+                            .unwrap()
+                            .iter()
+                            .map(ToString::to_string)
+                            .collect::<Vec<_>>(),
+                        queue_before,
+                    );
+                    let state = if deferred {
+                        lane.sparse.as_ref().unwrap()
+                    } else {
+                        &sparse
+                    };
+                    assert!(
+                        state.sapling.is_none()
+                            && state.orchard.is_none()
+                            && state.ironwood.is_none()
+                    );
+                    conn.execute_batch("DROP TRIGGER ext_test_flush_failure")
+                        .unwrap();
+                } else {
+                    result.expect("retry with the same sparse state or lane must succeed");
+                    assert_eq!(
+                        session
+                            .db_mut()
+                            .block_fully_scanned()
+                            .unwrap()
+                            .unwrap()
+                            .block_height(),
+                        BlockHeight::from((start + 1) as u32)
+                    );
+                }
+            }
+        }
     }
 
     /// drain() is the full barrier: it returns only after the in-flight commit

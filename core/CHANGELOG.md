@@ -10,6 +10,18 @@ workspace.
 
 ## [Unreleased]
 
+### Changed
+
+- Wallet facade summaries and transparent balances take the caller's spend authority;
+  UFVK imports take optional ZIP 32 derivation metadata instead of an account purpose.
+- Migrated public transparent types to `zcash_transparent 0.12` and transparent key
+  types to `zcash_keys::keys::transparent`.
+
+### Fixed
+
+- Sparse and deferred persistence retain checkpoints for every recent block, including
+  blocks with no note commitments, and preserve continuity errors for reorg recovery.
+
 ## [0.7.0] - 2026-11-26
 
 ### Added

@@ -849,6 +849,7 @@ fn cmd_watch(
                 ) {
                     Ok(db) => match db.get_wallet_summary(
                         zcash_client_backend::data_api::wallet::ConfirmationsPolicy::default(),
+                        &zcash_client_backend::data_api::spend_authority::SpendAuthority::none(),
                     ) {
                         Ok(Some(summary)) => summary
                             .account_balances()
@@ -1586,6 +1587,22 @@ fn cmd_send(
         ),
     );
     let input_selector = GreedyInputSelector::new();
+    // The mnemonic was derived and matched against this account's UFVK above.
+    let spend_authority = zcash_client_backend::data_api::spend_authority::SpendAuthority::new(
+        std::collections::HashMap::from([(
+            wallet_account,
+            zcash_client_backend::data_api::spend_authority::AccountSpendAuthority::for_pools(
+                [
+                    zcash_protocol::PoolType::Transparent,
+                    zcash_protocol::PoolType::Shielded(ShieldedPool::Sapling),
+                    zcash_protocol::PoolType::Shielded(ShieldedPool::Orchard),
+                    zcash_protocol::PoolType::Shielded(ShieldedPool::Ironwood),
+                ]
+                .into_iter()
+                .collect(),
+            ),
+        )]),
+    );
 
     let proposal = propose_transfer::<_, _, _, _, std::convert::Infallible>(
         db,
@@ -1598,6 +1615,7 @@ fn cmd_send(
         &zcash_client_backend::data_api::wallet::input_selection::SpendPolicy::default(),
         None,
         None,
+        &spend_authority,
     )
     .expect("propose_transfer");
     for (i, step) in proposal.steps().iter().enumerate() {
