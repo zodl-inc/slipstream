@@ -2151,7 +2151,7 @@ impl H2Activity {
                     return;
                 };
                 let mut pool = pool.lock().await;
-                if !pool.get(&key).is_some_and(|e| e.id == id) {
+                if pool.get(&key).is_none_or(|e| e.id != id) {
                     return;
                 }
                 if activity.idle() {

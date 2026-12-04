@@ -25,7 +25,7 @@ use rusqlite::Connection;
 use shardtree::{error::ShardTreeError, store::ShardStore};
 use tracing::info;
 use zcash_client_backend::data_api::{
-    AccountBirthday, AccountPurpose, WalletCommitmentTrees, WalletRead, WalletWrite,
+    AccountBirthday, WalletCommitmentTrees, WalletRead, WalletWrite,
     scanning::{ScanPriority, ScanRange},
 };
 use zcash_client_backend::proto::service::TreeState;
@@ -317,7 +317,7 @@ impl WalletSession {
             .map_err(|e| wallet_err("get_account_ids", e))?
             .len();
         self.db
-            .import_account_ufvk("slipstream", ufvk, birthday, AccountPurpose::ViewOnly, None)
+            .import_account_ufvk("slipstream", ufvk, birthday, None, None)
             .map_err(|e| wallet_err("import_account_ufvk", e))?;
         info!("account imported (view-only)");
         let added = self
