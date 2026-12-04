@@ -1146,6 +1146,192 @@ mod tests {
         );
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn recent_empty_blocks_checkpoint_every_pool_on_all_persistence_paths() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut blocks = super::testkit::synth_blocks(120, 1);
+        for block in blocks.iter_mut().skip(1) {
+            block.vtx[0].outputs.clear();
+            block
+                .chain_metadata
+                .as_mut()
+                .unwrap()
+                .sapling_commitment_tree_size = 1;
+        }
+        let first = blocks.first().unwrap().height;
+        let tip = blocks.last().unwrap().height;
+        for (name, sparse, deferred, graft) in [
+            ("upstream", false, false, false),
+            ("sparse", true, false, false),
+            ("deferred", true, true, false),
+            ("graft", true, true, true),
+        ] {
+            let path = dir.path().join(name);
+            std::fs::create_dir_all(&path).unwrap();
+            if deferred {
+                super::testkit::scan_synthetic_windows_write_behind(
+                    &path,
+                    blocks.clone(),
+                    &[1, 59, 60],
+                    graft,
+                )
+                .await
+                .expect("deferred scan");
+            } else {
+                super::testkit::scan_synthetic_windows(&path, blocks.clone(), &[1, 59, 60], sparse)
+                    .expect("inline scan");
+            }
+            let conn = rusqlite::Connection::open(path.join("data.db")).unwrap();
+            for pool in ["sapling", "orchard", "ironwood"] {
+                let mut stmt = conn
+                    .prepare(&format!(
+                        "SELECT checkpoint_id FROM {pool}_tree_checkpoints ORDER BY checkpoint_id"
+                    ))
+                    .unwrap();
+                let actual = stmt
+                    .query_map([], |row| row.get::<_, u32>(0))
+                    .unwrap()
+                    .collect::<Result<Vec<_>, _>>()
+                    .unwrap();
+                let expected = ((first.max(tip - 99))..=tip)
+                    .map(|h| h as u32)
+                    .collect::<Vec<_>>();
+                assert_eq!(actual, expected, "{name}: {pool}");
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn sparse_summary_uses_the_callers_authority() {
+        use zcash_client_backend::data_api::{
+            WalletRead,
+            spend_authority::{AccountSpendAuthority, SpendAuthority},
+            wallet::ConfirmationsPolicy,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let network = zcash_protocol::consensus::MAIN_NETWORK;
+        let ufvk = zcash_keys::keys::UnifiedFullViewingKey::decode(
+            &network,
+            crate::wallet_session::TEST_UFVK,
+        )
+        .unwrap();
+        let owned = super::testkit::owned_orchard_action(&ufvk, 500_000, 3);
+        let blocks = super::testkit::synth_blocks_orchard(8, 1, Some((0, &owned)));
+        super::testkit::scan_synthetic_windows_write_behind(dir.path(), blocks, &[8], true)
+            .await
+            .unwrap();
+        let mut session = crate::wallet_session::WalletSession::open(
+            crate::Network::MainNetwork,
+            &dir.path().join("data.db"),
+        )
+        .unwrap();
+        let account = session.db_mut().get_account_ids().unwrap()[0];
+        let mut sparse = crate::persist::SparseTreeState::default();
+        let facade = crate::persist::SparseFacade {
+            inner: session.db_mut(),
+            sparse: &mut sparse,
+        };
+        let authority = SpendAuthority::new(std::collections::HashMap::from([(
+            account,
+            AccountSpendAuthority::for_pools(
+                [zcash_protocol::PoolType::Shielded(
+                    zcash_protocol::ShieldedPool::Orchard,
+                )]
+                .into_iter()
+                .collect(),
+            ),
+        )]));
+        let denied = facade
+            .get_wallet_summary(ConfirmationsPolicy::default(), &SpendAuthority::none())
+            .unwrap()
+            .unwrap();
+        let allowed = facade
+            .get_wallet_summary(ConfirmationsPolicy::default(), &authority)
+            .unwrap()
+            .unwrap();
+        let denied = &denied.account_balances()[&account];
+        let allowed = &allowed.account_balances()[&account];
+        assert_eq!(u64::from(denied.watch_only_value()), 500_000);
+        assert_eq!(u64::from(allowed.watch_only_value()), 0);
+        assert_eq!(denied.total(), allowed.total());
+    }
+
+    #[test]
+    fn sparse_conflicting_block_hash_rolls_back_the_entire_batch() {
+        use incrementalmerkletree::frontier::Frontier;
+        use zcash_client_backend::data_api::{
+            WalletRead,
+            chain::{ChainState, scan_cached_blocks},
+        };
+        use zcash_primitives::block::BlockHash;
+        use zcash_protocol::consensus::BlockHeight;
+        let dir = tempfile::tempdir().unwrap();
+        let mut blocks = super::testkit::synth_blocks(2, 0);
+        super::testkit::scan_synthetic(dir.path(), blocks.clone(), 2, true).unwrap();
+        let db_path = dir.path().join("data.db");
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        let before: i64 = conn
+            .query_row(
+                "SELECT time FROM blocks WHERE height = ?1",
+                [blocks[0].height],
+                |row| row.get(0),
+            )
+            .unwrap();
+        blocks[0].time += 1;
+        blocks[1].hash = vec![0x44; 32];
+        let mut session =
+            crate::wallet_session::WalletSession::open(crate::Network::MainNetwork, &db_path)
+                .unwrap();
+        let before_summary = session
+            .db_mut()
+            .block_fully_scanned()
+            .unwrap()
+            .map(|b| b.block_height());
+        let mut sparse = crate::persist::SparseTreeState::default();
+        let mut facade = crate::persist::SparseFacade {
+            inner: session.db_mut(),
+            sparse: &mut sparse,
+        };
+        let state = ChainState::new(
+            BlockHeight::from((super::testkit::SYNTH_START - 1) as u32),
+            BlockHash([0; 32]),
+            Frontier::empty(),
+            Frontier::empty(),
+            Frontier::empty(),
+        );
+        let chunk = crate::chunk::Chunk::from_blocks(0, blocks);
+        let source = crate::block_source::MemBlockSource::new(&chunk);
+        let error = scan_cached_blocks(
+            &zcash_protocol::consensus::MAIN_NETWORK,
+            &source,
+            &mut facade,
+            BlockHeight::from(super::testkit::SYNTH_START as u32),
+            &state,
+            2,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(error, zcash_client_backend::data_api::chain::error::Error::Scan(ref e)
+            if e.is_continuity_error())
+        );
+        let after: i64 = conn
+            .query_row(
+                "SELECT time FROM blocks WHERE height = ?1",
+                [super::testkit::SYNTH_START],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(before, after, "the earlier block's update must roll back");
+        assert_eq!(
+            session
+                .db_mut()
+                .block_fully_scanned()
+                .unwrap()
+                .map(|b| b.block_height()),
+            before_summary
+        );
+    }
+
     /// T6.3b hermetic identity proof: the SAME synthetic chain scanned through
     /// the upstream path (A) and the sparse facade with the checkpoint
     /// downgrade (B) must produce semantically identical databases. 3 chunks of
@@ -1956,6 +2142,16 @@ mod tests {
             ),
         );
         let input_selector = GreedyInputSelector::new();
+        let spend_authority = zcash_client_backend::data_api::spend_authority::SpendAuthority::new(
+            std::collections::HashMap::from([(
+                account_id,
+                zcash_client_backend::data_api::spend_authority::AccountSpendAuthority::for_pools(
+                    [zcash_protocol::PoolType::Shielded(ShieldedPool::Orchard)]
+                        .into_iter()
+                        .collect(),
+                ),
+            )]),
+        );
 
         let proposal = propose_transfer::<_, _, _, _, std::convert::Infallible>(
             db,
@@ -1968,6 +2164,7 @@ mod tests {
             &zcash_client_backend::data_api::wallet::input_selection::SpendPolicy::default(),
             None,
             None,
+            &spend_authority,
         )
         .expect("propose_transfer must select the owned note from the grafted wallet");
 
@@ -2068,7 +2265,7 @@ mod tests {
         use shardtree::error::ShardTreeError;
         use zcash_client_backend::data_api::chain::{ChainState, scan_cached_blocks};
         use zcash_client_backend::data_api::{
-            AccountBirthday, AccountPurpose, WalletCommitmentTrees as _, WalletWrite as _,
+            AccountBirthday, WalletCommitmentTrees as _, WalletWrite as _,
         };
         use zcash_client_backend::proto::compact_formats::{
             ChainMetadata, CompactBlock, CompactOrchardAction, CompactSaplingOutput, CompactTx,
@@ -2197,8 +2394,8 @@ mod tests {
             WalletSession::open(crate::Network::MainNetwork, &dir.join("data.db")).expect("open")
         }
 
-        /// A wallet as a restore finds it: TEST_UFVK imported with the birthday state, chain
-        /// tip at `tip` (no subtree roots: every pending range is Historic).
+        /// A restore whose tested history ends at `tip`. The chain tip leaves a full
+        /// anchor window above it so the tested ranges can buffer historical commitments.
         fn open_wallet(
             dir: &Path,
             base: &Frontier<sapling::Node, 32>,
@@ -2210,15 +2407,77 @@ mod tests {
 
         /// [`open_wallet`] with the birthday's chain state given.
         fn open_wallet_at(dir: &Path, birthday: ChainState, tip: u64) {
+            open_wallet_at_chain_tip(
+                dir,
+                birthday,
+                tip + u64::from(zcash_client_backend::data_api::ll::wallet::PRUNING_DEPTH),
+            );
+        }
+
+        /// Opens a fixture at the actual chain tip, without a historical-buffer gap.
+        fn open_wallet_at_chain_tip(dir: &Path, birthday: ChainState, tip: u64) {
             std::fs::create_dir_all(dir).expect("wallet dir");
             let mut s = session(dir);
             let ufvk = zcash_keys::keys::UnifiedFullViewingKey::decode(&s.network, TEST_UFVK)
                 .expect("ufvk");
             let birthday = AccountBirthday::from_parts(birthday, None);
             s.db_mut()
-                .import_account_ufvk("gap", &ufvk, &birthday, AccountPurpose::ViewOnly, None)
+                .import_account_ufvk("gap", &ufvk, &birthday, None, None)
                 .expect("import the restored account");
             s.update_chain_tip(tip).expect("chain tip");
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn deep_empty_block_anchor_keeps_its_actual_root_with_graft_on_and_off() {
+            let root = tempfile::tempdir().unwrap();
+            let base = Frontier::empty();
+            let mut blocks = super::super::testkit::synth_blocks(3, 2);
+            blocks[1].vtx[0].outputs.clear();
+            blocks[1]
+                .chain_metadata
+                .as_mut()
+                .unwrap()
+                .sapling_commitment_tree_size = 2;
+            blocks[2]
+                .chain_metadata
+                .as_mut()
+                .unwrap()
+                .sapling_commitment_tree_size = 4;
+            let anchor_height = START + 1;
+            let expected = state_after(&base, &blocks, 2).final_sapling_tree().root();
+            let anchors = AnchorRetention::new(
+                BlockHeight::from(anchor_height as u32),
+                BlockSpacing::UNIFORM,
+                AnchorRetentionInterval::custom(NonZeroU32::new(anchor_height as u32).unwrap()),
+            );
+            assert_eq!(
+                anchors.retained_in_range(
+                    BlockHeight::from(START as u32)..=BlockHeight::from((START + 2) as u32),
+                ),
+                std::collections::BTreeSet::from([BlockHeight::from(anchor_height as u32)]),
+                "only the middle, commitment-free block may retain a checkpoint",
+            );
+            for graft in [false, true] {
+                let dir = root.path().join(if graft { "graft" } else { "built" });
+                open_wallet(&dir, &base, &blocks, START + 20_000);
+                scan_range(
+                    &dir,
+                    &base,
+                    &blocks,
+                    0,
+                    &[3],
+                    graft,
+                    Some(anchors.clone()),
+                    End::Finish,
+                )
+                .await
+                .unwrap();
+                assert_eq!(
+                    sapling_root_at(&dir, anchor_height),
+                    Ok(Some(expected)),
+                    "the empty block's retained root must remain computable (graft={graft})",
+                );
+            }
         }
 
         /// The host's wallet change: upstream's account import (`add_account` →
@@ -2242,7 +2501,7 @@ mod tests {
                     "imported",
                     &usk.to_unified_full_viewing_key(),
                     &birthday,
-                    AccountPurpose::ViewOnly,
+                    None,
                     None,
                 )
                 .expect("import the second account");
@@ -2308,6 +2567,17 @@ mod tests {
                 .ok_or_else(|| SlipstreamError::Wallet("a range of no blocks".into()))?;
             let mut facade = WriteBehindFacade::seed(&*s.db_mut(), first_height)
                 .map_err(|e| SlipstreamError::Wallet(format!("facade seed: {e}")))?;
+            // Completed historical fixtures retain their terminal root explicitly;
+            // interrupted ranges must remain free to buffer their unfinished tail.
+            let anchors = anchors.or_else(|| {
+                (end == End::Finish).then(|| {
+                    AnchorRetention::new(
+                        BlockHeight::from(units.last().unwrap().1.last().unwrap().height as u32),
+                        BlockSpacing::UNIFORM,
+                        AnchorRetentionInterval::custom(NonZeroU32::MIN),
+                    )
+                })
+            });
             let mut lane = PersistLane::open(
                 &db_path,
                 crate::network::SlipstreamNetwork::MAIN,
@@ -2357,11 +2627,15 @@ mod tests {
                 .expect("rows")
         }
 
+        /// Pending historical work, excluding the anchor window above the fixture's history.
         fn suggested(dir: &Path) -> Vec<String> {
             session(dir)
                 .suggest_scan_ranges()
                 .expect("suggest")
                 .iter()
+                .filter(|r| {
+                    r.priority() == zcash_client_backend::data_api::scanning::ScanPriority::Historic
+                })
                 .map(|r| format!("{r}"))
                 .collect()
         }
@@ -2396,6 +2670,16 @@ mod tests {
                     ))
                 })
                 .map_err(|e| format!("{e:?}"))
+        }
+
+        /// The root of a built historical prefix, without requiring a retained checkpoint.
+        fn sapling_root_at_position(dir: &Path, tree_size: u64) -> Result<sapling::Node, String> {
+            session(dir).db_mut().with_sapling_tree_mut::<_, _, ShardTreeError<
+                zcash_client_sqlite::wallet::commitment_tree::Error,
+            >>(|tree| tree.root(
+                incrementalmerkletree::Address::from_parts(incrementalmerkletree::Level::new(32), 0),
+                Position::from(tree_size),
+            )).map_err(|e| format!("{e:?}"))
         }
 
         /// (position of the sapling checkpoint for `height`, the tree's max leaf position).
@@ -2464,7 +2748,11 @@ mod tests {
                 import_account_at(&dir, &base, &blocks, birthday_idx);
                 assert_eq!(
                     suggested(&dir),
-                    ["Historic(1500040..1500080)"],
+                    [if interrupted {
+                        "Historic(1500000..1500080)"
+                    } else {
+                        "Historic(1500040..1500080)"
+                    }],
                     "[{name}] the import re-queues the forced rescan from its birthday"
                 );
                 // The next pass's first Historic range: the forced rescan [40, 80).
@@ -2472,8 +2760,8 @@ mod tests {
                     &dir,
                     &base,
                     &blocks,
-                    birthday_idx,
-                    &[40],
+                    if interrupted { 0 } else { birthday_idx },
+                    if interrupted { &[80] } else { &[40] },
                     true,
                     None,
                     End::Finish,
@@ -2510,12 +2798,12 @@ mod tests {
             let blocks = chain(base_size, 150);
             let tip = blocks.last().expect("blocks").height + 20_000;
             let anchors = AnchorRetention::new(
-                BlockHeight::from(u32::try_from(START).expect("fits")),
+                BlockHeight::from(u32::try_from(START + 100).expect("fits")),
                 BlockSpacing::UNIFORM,
                 AnchorRetentionInterval::custom(NonZeroU32::new(50).expect("nonzero")),
             );
-            // Unit 2 [40, 80) holds block 50's anchor; unit 3 [80, 150) holds block 100's.
-            let r_anchors = [START + 50, START + 100];
+            // The buffered prefix has no retained anchor; the resumed unit carries block 100's.
+            let r_anchors = [START + 100];
             let root = tempfile::tempdir().expect("tempdir");
             for (name, aborted) in [("twin", false), ("resumed", true)] {
                 let dir = root.path().join(name);
@@ -2582,7 +2870,7 @@ mod tests {
         const R_ANCHORS: [u64; 2] = [START + 50, START + 100];
 
         /// The ChainTip stand-in [150, 300), never grafted, then the Historic range
-        /// R = [20, 150) in two units, on a 50-block anchor grid from START. R crosses into
+        /// R = [20, 150) in two units, retaining only blocks 50 and 100. R crosses into
         /// shard 1 at block 40, so the range-end finish builds its shard-1 rows. Scans one
         /// wallet with graft off and one with graft on, the chain tip `tip_lead` blocks
         /// above the last block, and returns them in that order.
@@ -2594,15 +2882,20 @@ mod tests {
             let base = base_frontier(base_size);
             let blocks = chain(base_size, 300);
             let tip = blocks.last().expect("blocks").height + tip_lead;
-            let anchors = AnchorRetention::new(
+            let anchors = AnchorRetention::union(
                 BlockHeight::from(u32::try_from(START).expect("fits")),
                 BlockSpacing::UNIFORM,
-                AnchorRetentionInterval::custom(NonZeroU32::new(50).expect("nonzero")),
-            );
+                R_ANCHORS.map(|height| {
+                    AnchorRetentionInterval::custom(NonZeroU32::new(height as u32).unwrap())
+                }),
+            )
+            .unwrap();
             let mut dirs = vec![];
             for (name, graft) in [("graft-off", false), ("graft-on", true)] {
                 let dir = root.join(name);
-                open_wallet(&dir, &base, &blocks, tip);
+                // This fixture deliberately includes a real recent window; the
+                // historical-buffer fixtures' extra tip gap must not apply here.
+                open_wallet_at_chain_tip(&dir, state_after(&base, &blocks, 0), tip);
                 scan_range(
                     &dir,
                     &base,
@@ -2615,6 +2908,24 @@ mod tests {
                 )
                 .await
                 .expect("tip range");
+                if tip_lead == 0 {
+                    let conn = rusqlite::Connection::open(dir.join("data.db")).unwrap();
+                    let ordinary: u32 = conn
+                        .query_row(
+                            "SELECT COUNT(*) FROM sapling_tree_checkpoints
+                         WHERE checkpoint_id NOT IN (
+                             SELECT checkpoint_id FROM sapling_tree_retained_checkpoints
+                         )",
+                            [],
+                            |row| row.get(0),
+                        )
+                        .unwrap();
+                    assert_eq!(
+                        ordinary,
+                        zcash_client_backend::data_api::ll::wallet::PRUNING_DEPTH,
+                        "the non-retained checkpoint budget must be full before R inserts its anchors",
+                    );
+                }
                 scan_range(
                     &dir,
                     &base,
@@ -2732,17 +3043,17 @@ mod tests {
         }
 
         /// The tail-shard scenario: the ChainTip stand-in [110, 200), never grafted, then the
-        /// Historic range R = [20, 110) in two units, ended as `r_end` says, on a 50-block
-        /// anchor grid from START and deep below the tip. R crosses into shard 1 at block 40,
+        /// Historic range R = [20, 110) in two units, ended as `r_end` says, with the first
+        /// retained anchor above R at block 150. R crosses into shard 1 at block 40,
         /// so its range-end finish builds its shard-1 rows [40, 110) (positions
-        /// 65,536..=65,605) and their anchors at blocks 50 and 100.
+        /// 65,536..=65,605), which the retained anchor's tree path includes.
         async fn tip_range_then_r_ending(dir: &Path, r_end: End) -> TailShard {
             let base_size = SHARD - 40;
             let base = base_frontier(base_size);
             let blocks = chain(base_size, 200);
             let tip = blocks.last().expect("blocks").height + 20_000;
             let anchors = AnchorRetention::new(
-                BlockHeight::from(u32::try_from(START).expect("fits")),
+                BlockHeight::from(u32::try_from(START + 150).expect("fits")),
                 BlockSpacing::UNIFORM,
                 AnchorRetentionInterval::custom(NonZeroU32::new(50).expect("nonzero")),
             );
@@ -2789,8 +3100,8 @@ mod tests {
             anchors: AnchorRetention,
         }
 
-        /// R's durable anchors, blocks 50 and 100, in its tail shard.
-        const TAIL_ANCHORS: [u64; 2] = [START + 50, START + 100];
+        /// A durable anchor above R whose tree path includes R's tail shard.
+        const TAIL_ANCHORS: [u64; 1] = [START + 150];
 
         /// An abort that lands in a Historic range's final drain (or in `rx.recv()` after its
         /// last submit) skips the range-end finish: every unit commits and R is marked
@@ -2844,9 +3155,10 @@ mod tests {
                     TAIL_ANCHORS,
                     "[{name}] the wallet holds R's anchors"
                 );
-                for (anchor, idx) in TAIL_ANCHORS.iter().zip([50, 100]) {
+                for anchor in TAIL_ANCHORS {
+                    let idx = (anchor - START) as usize;
                     assert_eq!(
-                        sapling_root_at(&dir, *anchor),
+                        sapling_root_at(&dir, anchor),
                         Ok(Some(chain_root_at(&t.base, &t.blocks, idx))),
                         "[{name}] the root at R's anchor {anchor} is the chain's"
                     );
@@ -2978,9 +3290,10 @@ mod tests {
                     TAIL_ANCHORS,
                     "[{case}] the wallet holds R's anchors"
                 );
-                for (anchor, idx) in TAIL_ANCHORS.iter().zip([50, 100]) {
+                for anchor in TAIL_ANCHORS {
+                    let idx = (anchor - START) as usize;
                     assert_eq!(
-                        sapling_root_at(&dir, *anchor),
+                        sapling_root_at(&dir, anchor),
                         Ok(Some(chain_root_at(&t.base, &t.blocks, idx))),
                         "[{case}] the root at R's anchor {anchor} is the chain's"
                     );
@@ -3003,7 +3316,7 @@ mod tests {
             let blocks = chain(base_size, 200);
             let tip = blocks.last().expect("blocks").height + 20_000;
             let anchors = AnchorRetention::new(
-                BlockHeight::from(u32::try_from(START).expect("fits")),
+                BlockHeight::from(u32::try_from(START + 150).expect("fits")),
                 BlockSpacing::UNIFORM,
                 AnchorRetentionInterval::custom(NonZeroU32::new(50).expect("nonzero")),
             );
@@ -3092,9 +3405,10 @@ mod tests {
                 TAIL_ANCHORS,
                 "the wallet holds R's anchors"
             );
-            for (anchor, idx) in TAIL_ANCHORS.iter().zip([50, 100]) {
+            for anchor in TAIL_ANCHORS {
+                let idx = (anchor - START) as usize;
                 assert_eq!(
-                    sapling_root_at(&dir, *anchor),
+                    sapling_root_at(&dir, anchor),
                     Ok(Some(chain_root_at(&base, &blocks, idx))),
                     "the root at R's anchor {anchor} is the chain's"
                 );
@@ -3250,8 +3564,8 @@ mod tests {
                     .expect("the rescan of R");
                 }
                 assert_eq!(
-                    sapling_root_at(&dir, r_last),
-                    Ok(Some(chain_tree.root())),
+                    sapling_root_at_position(&dir, chain_tree.tree_size()),
+                    Ok(chain_tree.root()),
                     "[{case}] the wallet's sapling root at R's last block is the chain's"
                 );
                 assert!(
@@ -3366,9 +3680,10 @@ mod tests {
                     TAIL_ANCHORS,
                     "[{case}] the wallet holds R's anchors"
                 );
-                for (anchor, idx) in TAIL_ANCHORS.iter().zip([50, 100]) {
+                for anchor in TAIL_ANCHORS {
+                    let idx = (anchor - START) as usize;
                     assert_eq!(
-                        sapling_root_at(&dir, *anchor),
+                        sapling_root_at(&dir, anchor),
                         Ok(Some(chain_root_at(&t.base, &blocks, idx))),
                         "[{case}] the root at R's anchor {anchor} is the chain's"
                     );
@@ -3438,9 +3753,10 @@ mod tests {
                 TAIL_ANCHORS,
                 "the wallet holds R's anchors"
             );
-            for (anchor, idx) in TAIL_ANCHORS.iter().zip([50, 100]) {
+            for anchor in TAIL_ANCHORS {
+                let idx = (anchor - START) as usize;
                 assert_eq!(
-                    sapling_root_at(&dir, *anchor),
+                    sapling_root_at(&dir, anchor),
                     Ok(Some(chain_root_at(&t.base, &t.blocks, idx))),
                     "the root at R's anchor {anchor} is the chain's"
                 );
@@ -3493,9 +3809,10 @@ mod tests {
                 "the next sweep builds R's tail rows"
             );
             assert!(buffer_rows(&dir).is_empty(), "the graft buffer is drained");
-            for (anchor, idx) in TAIL_ANCHORS.iter().zip([50, 100]) {
+            for anchor in TAIL_ANCHORS {
+                let idx = (anchor - START) as usize;
                 assert_eq!(
-                    sapling_root_at(&dir, *anchor),
+                    sapling_root_at(&dir, anchor),
                     Ok(Some(chain_root_at(&t.base, &t.blocks, idx))),
                     "the root at R's anchor {anchor} is the chain's"
                 );
@@ -3744,10 +4061,10 @@ mod tests {
             );
             assert_eq!(
                 suggested(&dir),
-                ["Historic(1500040..1500080)"],
-                "the import queues the blocks from its birthday again"
+                ["Historic(1500000..1500080)"],
+                "the import queues from the available rewind checkpoint"
             );
-            scan_range(&dir, &base, &blocks, 40, &[40], true, None, End::Finish)
+            scan_range(&dir, &base, &blocks, 0, &[80], true, None, End::Finish)
                 .await
                 .expect("the rescan");
             assert_eq!(
@@ -3871,7 +4188,7 @@ mod tests {
                 buffer_rows(&dir).is_empty(),
                 "R's remainder resumes the prefix"
             );
-            for idx in [50, 100, 199] {
+            for idx in [50, 100, 150] {
                 assert_eq!(
                     sapling_root_at(&dir, START + idx as u64),
                     Ok(Some(chain_root_at(&base, &blocks, idx))),
@@ -3896,7 +4213,7 @@ mod tests {
             let tip = blocks.last().expect("blocks").height;
             let height = |i: u64| BlockHeight::from(u32::try_from(START + i).expect("fits"));
             let anchors = AnchorRetention::new(
-                height(0),
+                height(110),
                 BlockSpacing::UNIFORM,
                 AnchorRetentionInterval::custom(NonZeroU32::new(50).expect("nonzero")),
             );
@@ -3963,13 +4280,10 @@ mod tests {
             .await
             .expect("the rescan of R");
             assert!(buffer_rows(&dir).is_empty(), "the graft buffer is drained");
-            for idx in [50, 100, 109] {
-                assert_eq!(
-                    sapling_root_at(&dir, START + idx as u64),
-                    Ok(Some(chain_root_at(&base, &blocks, idx))),
-                    "the root at block {idx} is the chain's"
-                );
-            }
+            assert_eq!(
+                sapling_root_at_position(&dir, base.tree_size() + 110),
+                Ok(chain_root_at(&base, &blocks, 109)),
+            );
         }
 
         /// A wallet whose graft buffer holds another chain's rows right below a Historic
@@ -4051,7 +4365,7 @@ mod tests {
             .await
             .expect("the range below R");
             assert!(buffer_rows(dir).is_empty(), "the graft buffer is drained");
-            for idx in [50, 100, 149] {
+            for idx in [50, 100] {
                 assert_eq!(
                     sapling_root_at(dir, START + idx as u64),
                     Ok(Some(chain_root_at(&t.base, &t.blocks, idx))),
@@ -4179,8 +4493,8 @@ mod tests {
         }
 
         /// A Historic range R stopped after two committed units: one sapling output per block
-        /// on a pre-history of `base_size` leaves, the chain tip at block 149, anchors on a
-        /// 50-block grid from START. R's rows in shard 1 stay buffered as one run that ends
+        /// on a pre-history of `base_size` leaves, with a retained terminal anchor at block
+        /// 149. R's rows in shard 1 stay buffered as one run that ends
         /// right before R's queued remainder, so the next pass's sweep leaves the run to it.
         struct StoppedR {
             base: Frontier<sapling::Node, 32>,
@@ -4195,8 +4509,8 @@ mod tests {
         /// The chain tip: the last block of [`StoppedR`]'s chain.
         const STOPPED_R_TIP: u64 = START + 149;
 
-        /// R's durable anchors on the 50-block grid, blocks 50 and 100.
-        const STOPPED_R_ANCHORS: [u64; 2] = [START + 50, START + 100];
+        /// The resumed range's terminal anchor; its interrupted prefix can remain buffered.
+        const STOPPED_R_ANCHORS: [u64; 1] = [STOPPED_R_TIP];
 
         /// R = [`r_start`, 150) scans its `units` and stops (`End::Abort`). With `replaced`,
         /// the buffered row at that position (relative to the pre-history) then holds another
@@ -4211,9 +4525,9 @@ mod tests {
             let base = base_frontier(base_size);
             let blocks = chain(base_size, 150);
             let anchors = AnchorRetention::new(
-                BlockHeight::from(u32::try_from(START).expect("fits")),
+                BlockHeight::from(u32::try_from(STOPPED_R_TIP).expect("fits")),
                 BlockSpacing::UNIFORM,
-                AnchorRetentionInterval::custom(NonZeroU32::new(50).expect("nonzero")),
+                AnchorRetentionInterval::custom(NonZeroU32::MIN),
             );
             open_wallet(dir, &base, &blocks, STOPPED_R_TIP);
             scan_range(
@@ -4354,7 +4668,8 @@ mod tests {
                 STOPPED_R_ANCHORS,
                 "the wallet holds R's anchors"
             );
-            for idx in [50, 100, 149] {
+            for anchor in STOPPED_R_ANCHORS {
+                let idx = (anchor - START) as usize;
                 assert_eq!(
                     sapling_root_at(dir, START + idx as u64),
                     Ok(Some(chain_root_at(&t.base, &t.blocks, idx))),
@@ -4526,7 +4841,8 @@ mod tests {
                 "the rescan does not resume the run either"
             );
             assert!(suggested(&dir).is_empty(), "every block is scanned");
-            for idx in [100, 149] {
+            for anchor in STOPPED_R_ANCHORS {
+                let idx = (anchor - START) as usize;
                 assert_eq!(
                     sapling_root_at(&dir, START + idx as u64),
                     Ok(Some(chain_root_at(&t.base, &t.blocks, idx))),
@@ -4685,7 +5001,7 @@ mod tests {
         }
 
         /// The Orchard tail-shard scenario: the ChainTip stand-in [110, 200), never grafted,
-        /// then the Historic range R = [20, 110) in two units, on a 50-block anchor grid and
+        /// then the Historic range R = [20, 110) in two units, with an anchor at block 150 and
         /// deep below the tip, crossing into Orchard shard 1 at block 40. An abort in R's
         /// final drain leaves its 70 shard-1 rows buffered; the next pass's sweep builds them
         /// on the Orchard pool's tree, checked by the leaf the ChainTip range's frontier holds
@@ -4697,11 +5013,11 @@ mod tests {
             let blocks = orchard_chain(base_size, 200);
             let tip = blocks.last().expect("blocks").height + 20_000;
             let anchors = AnchorRetention::new(
-                BlockHeight::from(u32::try_from(ORCHARD_START).expect("fits")),
+                BlockHeight::from(u32::try_from(ORCHARD_START + 150).expect("fits")),
                 BlockSpacing::UNIFORM,
                 AnchorRetentionInterval::custom(NonZeroU32::new(50).expect("nonzero")),
             );
-            let r_anchors = [ORCHARD_START + 50, ORCHARD_START + 100];
+            let r_anchors = [ORCHARD_START + 150];
             let root = tempfile::tempdir().expect("tempdir");
             let mut dirs = vec![];
             for (name, r_end, buffered) in [("twin", End::Finish, 0), ("aborted", End::Abort, 70)] {
@@ -4748,9 +5064,10 @@ mod tests {
                     r_anchors,
                     "[{name}] the wallet holds R's anchors"
                 );
-                for (anchor, idx) in r_anchors.iter().zip([50, 100]) {
+                for anchor in r_anchors {
+                    let idx = (anchor - ORCHARD_START) as usize;
                     assert_eq!(
-                        orchard_root_at(&dir, *anchor),
+                        orchard_root_at(&dir, anchor),
                         Ok(Some(
                             orchard_state_after(&base, &blocks, idx + 1)
                                 .final_orchard_tree()
@@ -4789,11 +5106,11 @@ mod tests {
             let blocks = orchard_chain(base_size, 200);
             let tip = blocks.last().expect("blocks").height + 20_000;
             let anchors = AnchorRetention::new(
-                BlockHeight::from(u32::try_from(ORCHARD_START).expect("fits")),
+                BlockHeight::from(u32::try_from(ORCHARD_START + 150).expect("fits")),
                 BlockSpacing::UNIFORM,
                 AnchorRetentionInterval::custom(NonZeroU32::new(50).expect("nonzero")),
             );
-            let r_anchors = [ORCHARD_START + 50, ORCHARD_START + 100];
+            let r_anchors = [ORCHARD_START + 150];
             let root = tempfile::tempdir().expect("tempdir");
             let dir = root.path().join("unplaced");
             open_wallet_at(&dir, orchard_state_after(&base, &blocks, 0), tip);
@@ -4849,9 +5166,10 @@ mod tests {
                 r_anchors,
                 "the wallet holds R's anchors"
             );
-            for (anchor, idx) in r_anchors.iter().zip([50, 100]) {
+            for anchor in r_anchors {
+                let idx = (anchor - ORCHARD_START) as usize;
                 assert_eq!(
-                    orchard_root_at(&dir, *anchor),
+                    orchard_root_at(&dir, anchor),
                     Ok(Some(
                         orchard_state_after(&base, &blocks, idx + 1)
                             .final_orchard_tree()
