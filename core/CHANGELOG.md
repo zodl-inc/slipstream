@@ -14,6 +14,28 @@ workspace.
 
 ### Added
 
+- Post-quantum OHTTP, off by default:
+  - The hybrid HPKE suite MLKEM1024-P384 (`0x0051`) is used whenever the gateway's key document
+    offers it (the strongest suite offered, never one below the network's
+    `OhttpConfig::pq_floor`); requests are padded for their suite, and every post of one request
+    is sealed under the suite of its first sealing.
+  - `ohttp::sender_pool`: a per-process pool of prepared HPKE sender contexts per gateway key
+    (hybrid suite only; 16 contexts, filled when a key is loaded and after requests use it, never
+    on a timer, on low-priority background threads, at most 2 on devices of up to 4 cores and 4
+    otherwise; dropped unused after 15 minutes, discarded on a key change, zeroized, never
+    persisted; inline sealing when empty), `clear()` for the host (on going to the background),
+    and `seal_stats()` / `reset_seal_stats()`: counts and durations of the sealings for the
+    measurement of a sync burst (no request, host or transaction data); `seal_stats_json()` with
+    the debug-only feature `client-trace`, for an SDK's debug FFI.
+  - `ohttp::envelope_v2`: the version 2 key-configuration envelope (Ed25519 + SLH-DSA-SHA2-256s)
+    with its anti-rollback state in a `RollbackStorage` the host provides
+    (`envelope_v2::install(network, EnvelopeV2Settings, storage)`). Without an installation a
+    network reads the version 1 envelope exactly as before. With one, its clients read the
+    version 2 envelope only, through the relays and then the version 2 DNS manifest and parts.
+  - CLI: the `--ohttp-config` values `pq_floor`, `signing_pubkey_v2_ed25519`,
+    `signing_pubkey_pq`, their `_next` successors, `min_signing_generation`,
+    `relay_weights_pubkey_pq` (checked, not used yet) and `envelope_v2_state`; `--ohttp-seal-stats`.
+
 - `SlipstreamError::WalletBusy(error::WalletBusy)`: a wallet database operation failed because
   another connection to the same database held SQLite's lock (`SQLITE_BUSY`, extended codes such
   as `SQLITE_BUSY_SNAPSHOT` included, or `SQLITE_LOCKED`). It is told from the typed `rusqlite`
@@ -56,6 +78,9 @@ workspace.
   and certificate signatures stay classical. Arti's TLS to Tor relays uses the process-wide
   default, so it offers X25519MLKEM768 only when Slipstream's provider is the default, which
   also changes that ClientHello.
+- `zodl-ohttp-client` comes from a git revision of the public zodl-ohttp repository (with the
+  feature `unstable-anti-rollback`), temporarily, until the release that carries the hybrid suite
+  and the version 2 envelope is on crates.io.
 - **Breaking:** `wallet_session::WalletSession::tx_set_signature` returns
   `(u64, u64, u64, u64)` (was `(u64, u64)`): the transaction count and the unreconciled
   count are followed by the count of mined transactions and the sum of their mined heights.

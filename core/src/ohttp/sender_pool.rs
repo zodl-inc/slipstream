@@ -1,0 +1,694 @@
+// Copyright © 2026 Znewco, Inc. (d/b/a Zcash Open Development Lab)
+// SPDX-License-Identifier: AGPL-3.0-only
+//
+// This file is part of ZODL Slipstream.
+//
+// ZODL Slipstream is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Affero General Public License,
+// version 3 only, as published by the Free Software Foundation.
+//
+// ZODL Slipstream is distributed in the hope that it will be useful, but
+// WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
+// Affero General Public License for more details.
+//
+// Commercial licensing: see COMMERCIAL-LICENSE.md.
+
+//! Prepared HPKE sender contexts for the hybrid suite, and the sealing statistics.
+//!
+//! Nearly all of a hybrid (MLKEM1024-P384) sealing is the KEM encapsulation and the key schedule,
+//! which do not depend on the request. This module keeps a small per-process pool of those
+//! request-independent halves ([`PreparedChunkedRequest`]) for each gateway, filled on background
+//! threads of low priority, so that a request during a sync burst seals with AEAD alone.
+//!
+//! - **Per gateway key.** A pool holds contexts of one key configuration (suite, key id and
+//!   public key). A new key configuration for the gateway discards every context of the old one;
+//!   so does `discard` (the key refused by the gateway) and [`clear`] (the host's call).
+//! - **Filled on use only.** A pool is filled up to [`POOL_TARGET`] when a key is loaded and
+//!   again after a request is sealed, never on a timer: an idle app prepares nothing.
+//! - **Single use, never persisted.** A context seals one request and is consumed by it. One
+//!   older than [`CONTEXT_TTL`] is dropped unused. Contexts live in memory only and
+//!   zeroize their secrets when dropped. A host must call [`clear`] before the process memory
+//!   can be copied (a `fork` without `exec`, a snapshot of the process): two copies of a context
+//!   would seal two requests under one key and nonce.
+//! - **Checked.** A pooled context seals only through [`PreparedChunkedRequest::seal_for`], under
+//!   the key configuration, post-quantum floor and suite pin current at that moment. When the
+//!   pool is empty or its context is refused, the request is sealed inline with the checked
+//!   sealing ([`encapsulate_chunked_request_checked`]), never unchecked.
+//! - **Hybrid only.** The classic suite costs a fraction of a millisecond inline; it is never
+//!   pooled.
+//!
+//! [`seal_stats`] counts sealings for the measurement of a sync burst (seals per burst, pool hit
+//! rate, sealing latency). It holds counters and durations only: no request, host, key or
+//! transaction data.
+
+use std::collections::HashMap;
+use std::sync::{Mutex, MutexGuard, OnceLock};
+use std::time::{Duration, Instant};
+
+use zodl_ohttp_client::{
+    ChunkedResponseOpener, Error, PqFloor, PreparedChunkedRequest, Suite, SuiteKeyConfig, SuitePin,
+    encapsulate_chunked_request_checked, prepare_chunked_request_for,
+};
+
+/// The contexts a pool fills up to, per gateway.
+pub const POOL_TARGET: usize = 16;
+/// A context older than this is dropped instead of used (and not replaced until a request
+/// needs the pool again).
+pub const CONTEXT_TTL: Duration = Duration::from_secs(15 * 60);
+/// The most background threads that fill one pool at a time on a device of more than
+/// [`SMALL_DEVICE_CORES`] cores (also at most one less than its cores).
+pub const MAX_FILL_THREADS: usize = 4;
+/// The most fill threads on a device of at most [`SMALL_DEVICE_CORES`] cores.
+pub const MAX_FILL_THREADS_SMALL_DEVICE: usize = 2;
+/// Devices with at most this many cores fill with [`MAX_FILL_THREADS_SMALL_DEVICE`] threads.
+pub const SMALL_DEVICE_CORES: usize = 4;
+/// Sealings closer together than this count as one burst ([`SealStats`]).
+pub const BURST_GAP: Duration = Duration::from_secs(1);
+
+/// The pool of one gateway.
+struct Slot {
+    /// The key configuration its contexts are for.
+    config: SuiteKeyConfig,
+    contexts: Vec<PreparedChunkedRequest>,
+    /// Contexts being prepared by the fill threads right now.
+    preparing: usize,
+    /// Fill threads running for this pool.
+    fillers: usize,
+    /// Changes whenever the contexts are discarded, so that a context prepared for an earlier
+    /// generation is dropped instead of pooled.
+    generation: u64,
+}
+
+#[derive(Default)]
+struct Pools {
+    slots: HashMap<String, Slot>,
+    next_generation: u64,
+}
+
+impl Pools {
+    fn generation(&mut self) -> u64 {
+        self.next_generation += 1;
+        self.next_generation
+    }
+}
+
+static POOLS: OnceLock<Mutex<Pools>> = OnceLock::new();
+
+fn pools() -> MutexGuard<'static, Pools> {
+    POOLS
+        .get_or_init(|| Mutex::new(Pools::default()))
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+}
+
+fn host_key(gateway_host: &str) -> String {
+    gateway_host.to_ascii_lowercase()
+}
+
+fn pooled(config: &SuiteKeyConfig) -> bool {
+    config.suite() == Suite::MlKem1024P384HkdfSha384Aes256Gcm
+}
+
+/// The gateway's pool for `config`, created or reset (discarding the contexts of another key
+/// configuration), and filled up to [`POOL_TARGET`] in the background. Called only when a key is
+/// loaded and after a request was sealed: a pool nobody uses is never filled again, and
+/// contexts that expire unused are dropped, not replaced, until a request needs the pool. Does
+/// nothing for the classic suite.
+pub(crate) fn prepare(gateway_host: &str, config: &SuiteKeyConfig) {
+    if !pooled(config) {
+        return;
+    }
+    let host = gateway_host.to_ascii_lowercase();
+    let mut pools = pools();
+    let fresh = pools.generation();
+    let slot = pools.slots.entry(host.clone()).or_insert_with(|| Slot {
+        config: config.clone(),
+        contexts: Vec::new(),
+        preparing: 0,
+        fillers: 0,
+        generation: fresh,
+    });
+    if slot.config != *config {
+        slot.config = config.clone();
+        slot.contexts.clear();
+        slot.generation = fresh;
+    }
+    slot.contexts.retain(|c| c.age() <= CONTEXT_TTL);
+    if slot.contexts.len() + slot.preparing >= POOL_TARGET || slot.fillers > 0 {
+        return;
+    }
+    let threads = fill_threads();
+    slot.fillers = threads;
+    drop(pools);
+    for _ in 0..threads {
+        let host = host.clone();
+        let spawned = std::thread::Builder::new()
+            .name("ohttp-ctx-fill".into())
+            .spawn(move || fill(&host));
+        if spawned.is_err() {
+            // No thread: the requests seal inline. The filler count drops so that a later
+            // request tries again.
+            if let Some(slot) = self::pools().slots.get_mut(&host_key(gateway_host)) {
+                slot.fillers = slot.fillers.saturating_sub(1);
+            }
+        }
+    }
+}
+
+/// How many threads fill a pool: one less than the cores, at least one, at most
+/// [`MAX_FILL_THREADS_SMALL_DEVICE`] on a device of at most [`SMALL_DEVICE_CORES`] cores and
+/// [`MAX_FILL_THREADS`] on a larger one.
+fn fill_threads() -> usize {
+    fill_threads_for(std::thread::available_parallelism().map_or(1, |n| n.get()))
+}
+
+fn fill_threads_for(cores: usize) -> usize {
+    let max = if cores <= SMALL_DEVICE_CORES {
+        MAX_FILL_THREADS_SMALL_DEVICE
+    } else {
+        MAX_FILL_THREADS
+    };
+    cores.saturating_sub(1).clamp(1, max)
+}
+
+/// One fill thread: prepares contexts for the gateway's pool until it holds [`POOL_TARGET`]
+/// (counting the ones other threads are preparing), the pool is discarded, or a preparation
+/// fails.
+fn fill(host: &str) {
+    lower_thread_priority();
+    loop {
+        let (config, generation) = {
+            let mut pools = pools();
+            let Some(slot) = pools.slots.get_mut(host) else {
+                return;
+            };
+            if slot.contexts.len() + slot.preparing >= POOL_TARGET {
+                slot.fillers = slot.fillers.saturating_sub(1);
+                return;
+            }
+            slot.preparing += 1;
+            (slot.config.clone(), slot.generation)
+        };
+        let prepared = prepare_chunked_request_for(&config);
+        let mut pools = pools();
+        let Some(slot) = pools.slots.get_mut(host) else {
+            return;
+        };
+        slot.preparing = slot.preparing.saturating_sub(1);
+        match prepared {
+            Ok(context) if slot.generation == generation && context.is_for(&slot.config) => {
+                slot.contexts.push(context);
+            }
+            // Prepared for a key configuration discarded meanwhile: dropped (and zeroized).
+            Ok(_) => {}
+            Err(_) => {
+                slot.fillers = slot.fillers.saturating_sub(1);
+                return;
+            }
+        }
+    }
+}
+
+/// Fill threads run at low priority, so that they never compete with the sync itself.
+fn lower_thread_priority() {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    // SAFETY: plain system calls on the calling thread; no memory is passed.
+    unsafe {
+        let tid = libc::syscall(libc::SYS_gettid) as libc::id_t;
+        let _ = libc::setpriority(libc::PRIO_PROCESS, tid, 10);
+    }
+    #[cfg(any(target_os = "ios", target_os = "macos"))]
+    // SAFETY: sets the quality of service of the calling thread only.
+    unsafe {
+        let _ = libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_UTILITY, 0);
+    }
+}
+
+/// A context for `config` from the gateway's pool, if it has one that is young enough. Older
+/// ones are dropped on the way; a pool of another key configuration is discarded.
+fn take(gateway_host: &str, config: &SuiteKeyConfig) -> Option<PreparedChunkedRequest> {
+    let mut pools = pools();
+    let fresh = pools.generation();
+    let slot = pools.slots.get_mut(&gateway_host.to_ascii_lowercase())?;
+    if slot.config != *config {
+        slot.contexts.clear();
+        slot.generation = fresh;
+        return None;
+    }
+    while let Some(context) = slot.contexts.pop() {
+        if context.age() <= CONTEXT_TTL && context.is_for(config) {
+            return Some(context);
+        }
+    }
+    None
+}
+
+/// Discards the gateway's pool (its key configuration was refused or replaced).
+pub(crate) fn discard(gateway_host: &str) {
+    let mut pools = pools();
+    let fresh = pools.generation();
+    if let Some(slot) = pools.slots.get_mut(&gateway_host.to_ascii_lowercase()) {
+        slot.contexts.clear();
+        slot.generation = fresh;
+    }
+}
+
+/// Discards every prepared context of the process. A host calls it before the process memory can
+/// be copied (a `fork` without `exec`, a snapshot or restored state of the process), and may call
+/// it whenever it wants the memory back (the app going to the background). The pools fill again
+/// at the next request.
+pub fn clear() {
+    let mut pools = pools();
+    let fresh = pools.generation();
+    for slot in pools.slots.values_mut() {
+        slot.contexts.clear();
+        slot.generation = fresh;
+    }
+}
+
+/// How many prepared contexts the gateway's pool holds now (for diagnostics and tests).
+pub fn pooled_contexts(gateway_host: &str) -> usize {
+    pools()
+        .slots
+        .get(&gateway_host.to_ascii_lowercase())
+        .map_or(0, |slot| slot.contexts.len())
+}
+
+/// Seals the encoded request `encoded` for `config` under `floor` and the request's `pin`: with
+/// a pooled context when the gateway's pool has one that the checked sealing accepts, else inline
+/// with the checked sealing. Records the sealing in [`seal_stats`] and keeps the pool filled.
+pub(crate) fn seal(
+    gateway_host: &str,
+    config: &SuiteKeyConfig,
+    floor: PqFloor,
+    pin: &mut SuitePin,
+    encoded: &[u8],
+) -> Result<(Vec<u8>, ChunkedResponseOpener), Error> {
+    let started = Instant::now();
+    let mut path = SealPath::Inline;
+    let mut result = None;
+    if pooled(config) {
+        path = SealPath::PoolMiss;
+        if let Some(context) = take(gateway_host, config) {
+            // A refused context is consumed and dropped; the request then seals inline under
+            // the same checks.
+            if let Ok(sealed) = context.seal_for(config, floor, pin, encoded) {
+                path = SealPath::PoolHit;
+                result = Some(sealed);
+            }
+        }
+    }
+    let sealed = match result {
+        Some(sealed) => sealed,
+        None => encapsulate_chunked_request_checked(config, floor, pin, encoded)?,
+    };
+    record(config.suite(), path, started.elapsed());
+    prepare(gateway_host, config);
+    Ok(sealed)
+}
+
+/// How one request was sealed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SealPath {
+    /// A suite that is not pooled, sealed inline.
+    Inline,
+    /// A pooled suite with a context from the pool.
+    PoolHit,
+    /// A pooled suite whose pool had no usable context: sealed inline.
+    PoolMiss,
+}
+
+/// The upper bounds (exclusive), in microseconds, of the buckets of [`SealStats::latency_us`];
+/// the last bucket counts everything at or above the last bound.
+pub const LATENCY_BUCKETS_US: [u64; 10] = [
+    100, 250, 500, 1_000, 2_000, 4_000, 8_000, 16_000, 32_000, 64_000,
+];
+/// The upper bounds (inclusive) of the buckets of [`SealStats::burst_sizes`]; the last bucket
+/// counts every longer burst.
+pub const BURST_BUCKETS: [u64; 8] = [1, 4, 8, 16, 32, 64, 128, 256];
+
+/// Sealing statistics of the process since it started or since [`reset_seal_stats`]: counters
+/// and durations only.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SealStats {
+    /// Requests sealed under the classic suite.
+    pub classic_seals: u64,
+    /// Requests sealed under the hybrid suite.
+    pub hybrid_seals: u64,
+    /// Hybrid sealings that used a pooled context.
+    pub pool_hits: u64,
+    /// Hybrid sealings that found no usable pooled context and sealed inline.
+    pub pool_misses: u64,
+    /// Sealing time of every request (encoding excluded), in the buckets of
+    /// [`LATENCY_BUCKETS_US`] plus one for the rest: `LATENCY_BUCKETS_US.len() + 1` counts.
+    pub latency_us: Vec<u64>,
+    /// The same for hybrid sealings with a pooled context.
+    pub pooled_latency_us: Vec<u64>,
+    /// The same for hybrid sealings without one.
+    pub inline_hybrid_latency_us: Vec<u64>,
+    /// The longest sealing, in microseconds.
+    pub max_latency_us: u64,
+    /// Finished bursts (sealings no more than [`BURST_GAP`] apart) by their number of sealings,
+    /// in the buckets of [`BURST_BUCKETS`] plus one for longer ones.
+    pub burst_sizes: Vec<u64>,
+    /// The most sealings of one burst, the current one included.
+    pub max_burst: u64,
+    /// The sealings of the current burst so far.
+    pub current_burst: u64,
+    /// The pool misses of the current burst so far.
+    pub current_burst_misses: u64,
+}
+
+impl SealStats {
+    fn empty() -> Self {
+        Self {
+            latency_us: vec![0; LATENCY_BUCKETS_US.len() + 1],
+            pooled_latency_us: vec![0; LATENCY_BUCKETS_US.len() + 1],
+            inline_hybrid_latency_us: vec![0; LATENCY_BUCKETS_US.len() + 1],
+            burst_sizes: vec![0; BURST_BUCKETS.len() + 1],
+            ..Self::default()
+        }
+    }
+
+    /// The share of hybrid sealings that used a pooled context, `None` before the first one.
+    pub fn pool_hit_rate(&self) -> Option<f64> {
+        let total = self.pool_hits + self.pool_misses;
+        (total > 0).then(|| self.pool_hits as f64 / total as f64)
+    }
+}
+
+impl std::fmt::Display for SealStats {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "seals classic={} hybrid={} pool_hits={} pool_misses={} hit_rate={} max_latency_us={} \
+             max_burst={} latency_us{:?}={:?} pooled{:?} inline_hybrid{:?} bursts{:?}={:?}",
+            self.classic_seals,
+            self.hybrid_seals,
+            self.pool_hits,
+            self.pool_misses,
+            self.pool_hit_rate()
+                .map_or_else(|| "-".to_owned(), |r| format!("{r:.3}")),
+            self.max_latency_us,
+            self.max_burst,
+            LATENCY_BUCKETS_US,
+            self.latency_us,
+            self.pooled_latency_us,
+            self.inline_hybrid_latency_us,
+            BURST_BUCKETS,
+            self.burst_sizes,
+        )
+    }
+}
+
+struct StatsState {
+    stats: SealStats,
+    last_seal: Option<Instant>,
+}
+
+static STATS: OnceLock<Mutex<StatsState>> = OnceLock::new();
+
+fn stats() -> MutexGuard<'static, StatsState> {
+    STATS
+        .get_or_init(|| {
+            Mutex::new(StatsState {
+                stats: SealStats::empty(),
+                last_seal: None,
+            })
+        })
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+}
+
+fn latency_bucket(us: u64) -> usize {
+    LATENCY_BUCKETS_US
+        .iter()
+        .position(|&bound| us < bound)
+        .unwrap_or(LATENCY_BUCKETS_US.len())
+}
+
+fn burst_bucket(size: u64) -> usize {
+    BURST_BUCKETS
+        .iter()
+        .position(|&bound| size <= bound)
+        .unwrap_or(BURST_BUCKETS.len())
+}
+
+fn record(suite: Suite, path: SealPath, elapsed: Duration) {
+    record_at(suite, path, elapsed, Instant::now());
+}
+
+fn record_at(suite: Suite, path: SealPath, elapsed: Duration, now: Instant) {
+    let us = u64::try_from(elapsed.as_micros()).unwrap_or(u64::MAX);
+    let bucket = latency_bucket(us);
+    let mut state = stats();
+    let new_burst = state
+        .last_seal
+        .is_none_or(|last| now.saturating_duration_since(last) > BURST_GAP);
+    state.last_seal = Some(now);
+    let s = &mut state.stats;
+    if new_burst && s.current_burst > 0 {
+        s.burst_sizes[burst_bucket(s.current_burst)] += 1;
+        s.current_burst = 0;
+        s.current_burst_misses = 0;
+    }
+    s.current_burst += 1;
+    s.max_burst = s.max_burst.max(s.current_burst);
+    match suite {
+        Suite::MlKem1024P384HkdfSha384Aes256Gcm => s.hybrid_seals += 1,
+        _ => s.classic_seals += 1,
+    }
+    s.latency_us[bucket] += 1;
+    match path {
+        SealPath::PoolHit => {
+            s.pool_hits += 1;
+            s.pooled_latency_us[bucket] += 1;
+        }
+        SealPath::PoolMiss => {
+            s.pool_misses += 1;
+            s.current_burst_misses += 1;
+            s.inline_hybrid_latency_us[bucket] += 1;
+        }
+        SealPath::Inline => {}
+    }
+    s.max_latency_us = s.max_latency_us.max(us);
+}
+
+/// The sealing statistics of the process (see [`SealStats`]).
+pub fn seal_stats() -> SealStats {
+    stats().stats.clone()
+}
+
+/// [`seal_stats`] as one JSON object, for an SDK's debug FFI (the on-device measurement of a
+/// sync burst): the fields of [`SealStats`] by name, plus `pool_hit_rate` (null before the
+/// first hybrid sealing) and the bucket bounds `latency_buckets_us` and `burst_buckets`. Only
+/// with the feature `client-trace`, which the SDKs enable in debug builds only: release builds
+/// carry no such call.
+#[cfg(feature = "client-trace")]
+pub fn seal_stats_json() -> String {
+    let s = seal_stats();
+    let list = |v: &[u64]| v.iter().map(u64::to_string).collect::<Vec<_>>().join(",");
+    format!(
+        "{{\"classic_seals\":{},\"hybrid_seals\":{},\"pool_hits\":{},\"pool_misses\":{},\
+         \"pool_hit_rate\":{},\"max_latency_us\":{},\"max_burst\":{},\"current_burst\":{},\
+         \"current_burst_misses\":{},\"latency_buckets_us\":[{}],\"latency_us\":[{}],\
+         \"pooled_latency_us\":[{}],\"inline_hybrid_latency_us\":[{}],\"burst_buckets\":[{}],\
+         \"burst_sizes\":[{}]}}",
+        s.classic_seals,
+        s.hybrid_seals,
+        s.pool_hits,
+        s.pool_misses,
+        s.pool_hit_rate()
+            .map_or_else(|| "null".to_owned(), |r| format!("{r:.4}")),
+        s.max_latency_us,
+        s.max_burst,
+        s.current_burst,
+        s.current_burst_misses,
+        list(&LATENCY_BUCKETS_US),
+        list(&s.latency_us),
+        list(&s.pooled_latency_us),
+        list(&s.inline_hybrid_latency_us),
+        list(&BURST_BUCKETS),
+        list(&s.burst_sizes),
+    )
+}
+
+/// Starts the sealing statistics afresh (a measurement run calls it before the sync it measures).
+pub fn reset_seal_stats() {
+    let mut state = stats();
+    state.stats = SealStats::empty();
+    state.last_seal = None;
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+
+    /// A hybrid (MLKEM1024-P384) public key: `pkRm` of the first known-answer vector of the
+    /// client crate's hybrid suite (a public test vector).
+    pub(crate) fn hybrid_public_key() -> Vec<u8> {
+        hex::decode(include_str!("testdata/hybrid-pkrm.hex").trim()).expect("hex")
+    }
+
+    /// A key document with one hybrid configuration (`key_id`, HKDF-SHA384, AES-256-GCM).
+    pub(crate) fn hybrid_document(key_id: u8, public_key: &[u8]) -> Vec<u8> {
+        let mut config = vec![key_id];
+        config.extend_from_slice(&0x0051u16.to_be_bytes());
+        config.extend_from_slice(public_key);
+        config.extend_from_slice(&4u16.to_be_bytes());
+        config.extend_from_slice(&0x0002u16.to_be_bytes());
+        config.extend_from_slice(&0x0002u16.to_be_bytes());
+        let mut document = (config.len() as u16).to_be_bytes().to_vec();
+        document.extend_from_slice(&config);
+        document
+    }
+
+    pub(crate) fn hybrid_config(key_id: u8) -> SuiteKeyConfig {
+        SuiteKeyConfig::select(
+            &hybrid_document(key_id, &hybrid_public_key()),
+            PqFloor::None,
+        )
+        .expect("hybrid key configuration")
+    }
+
+    /// Waits (bounded) until `host`'s pool holds `n` contexts.
+    fn wait_for(host: &str, n: usize) -> bool {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while Instant::now() < deadline {
+            if pooled_contexts(host) >= n {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        false
+    }
+
+    #[test]
+    fn pool_fills_to_target_and_seals_from_it() {
+        let host = "pool-fill.test";
+        let config = hybrid_config(7);
+        prepare(host, &config);
+        assert!(
+            wait_for(host, POOL_TARGET),
+            "the pool fills in the background"
+        );
+        // Never above the target, whatever the number of threads.
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(pooled_contexts(host), POOL_TARGET);
+
+        let mut pin = SuitePin::new();
+        let (sealed, _opener) =
+            seal(host, &config, PqFloor::Pq1, &mut pin, b"request").expect("sealed");
+        assert!(!sealed.is_empty());
+        assert_eq!(pin.suite(), Some(Suite::MlKem1024P384HkdfSha384Aes256Gcm));
+        assert!(pooled_contexts(host) < POOL_TARGET, "the context was taken");
+        discard(host);
+        assert_eq!(pooled_contexts(host), 0);
+    }
+
+    #[test]
+    fn a_new_key_configuration_discards_the_old_contexts() {
+        let host = "pool-rotate.test";
+        let old = hybrid_config(1);
+        prepare(host, &old);
+        assert!(wait_for(host, 1));
+        let new = hybrid_config(2);
+        // Taking for another key configuration discards the pool and gives nothing.
+        assert!(take(host, &new).is_none());
+        assert_eq!(pooled_contexts(host), 0);
+        prepare(host, &new);
+        assert!(wait_for(host, 1));
+        let context = take(host, &new).expect("a context of the new key");
+        assert!(context.is_for(&new));
+        assert!(!context.is_for(&old));
+        discard(host);
+    }
+
+    #[test]
+    fn a_pooled_context_never_seals_below_the_floor_or_across_a_pin() {
+        let host = "pool-pin.test";
+        let config = hybrid_config(3);
+        prepare(host, &config);
+        assert!(wait_for(host, 1));
+        // A request pinned to the classic suite by an earlier attempt is never sealed hybrid.
+        let mut pin = SuitePin::from_suite(Some(Suite::X25519HkdfSha256Aes128Gcm));
+        assert!(seal(host, &config, PqFloor::None, &mut pin, b"request").is_err());
+        assert_eq!(pin.suite(), Some(Suite::X25519HkdfSha256Aes128Gcm));
+        discard(host);
+    }
+
+    #[test]
+    fn the_classic_suite_is_never_pooled() {
+        let host = "pool-classic.test";
+        let mut document = vec![0u8, 41, 1, 0, 0x20];
+        let mut base_point = [0u8; 32];
+        base_point[0] = 9;
+        document.extend_from_slice(&base_point);
+        document.extend_from_slice(&[0, 4, 0, 1, 0, 1]);
+        let config = SuiteKeyConfig::select(&document, PqFloor::None).expect("classic");
+        prepare(host, &config);
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(pooled_contexts(host), 0);
+        let mut pin = SuitePin::new();
+        seal(host, &config, PqFloor::None, &mut pin, b"request").expect("inline");
+        assert_eq!(pooled_contexts(host), 0);
+    }
+
+    #[cfg(feature = "client-trace")]
+    #[test]
+    fn seal_stats_json_is_one_object_of_numbers() {
+        let json = seal_stats_json();
+        let value: serde_json::Value = serde_json::from_str(&json).expect("valid JSON");
+        assert!(value["hybrid_seals"].is_u64());
+        assert_eq!(
+            value["latency_buckets_us"].as_array().map(Vec::len),
+            Some(LATENCY_BUCKETS_US.len())
+        );
+        assert_eq!(
+            value["latency_us"].as_array().map(Vec::len),
+            Some(LATENCY_BUCKETS_US.len() + 1)
+        );
+    }
+
+    #[test]
+    fn fill_threads_follow_the_device_size() {
+        assert_eq!(fill_threads_for(1), 1);
+        assert_eq!(fill_threads_for(2), 1);
+        assert_eq!(fill_threads_for(3), 2);
+        assert_eq!(fill_threads_for(4), 2);
+        assert_eq!(fill_threads_for(6), 4);
+        assert_eq!(fill_threads_for(8), 4);
+        assert_eq!(fill_threads_for(64), 4);
+    }
+
+    #[test]
+    fn stats_count_bursts_hits_and_latency() {
+        // `record_at` with explicit instants: no other test's sealings are timed this way, but
+        // they share the counters, so only the burst bookkeeping is checked exactly.
+        let t0 = Instant::now();
+        let hybrid = Suite::MlKem1024P384HkdfSha384Aes256Gcm;
+        let before = seal_stats();
+        record_at(hybrid, SealPath::PoolHit, Duration::from_micros(50), t0);
+        record_at(hybrid, SealPath::PoolMiss, Duration::from_micros(3_000), t0);
+        let after = seal_stats();
+        assert!(after.pool_hits > before.pool_hits);
+        assert!(after.pool_misses > before.pool_misses);
+        assert!(after.max_latency_us >= 3_000);
+        assert_eq!(latency_bucket(50), 0);
+        assert_eq!(latency_bucket(3_000), 5);
+        assert_eq!(latency_bucket(1_000_000), LATENCY_BUCKETS_US.len());
+        assert_eq!(burst_bucket(1), 0);
+        assert_eq!(burst_bucket(5), 2);
+        assert_eq!(burst_bucket(10_000), BURST_BUCKETS.len());
+        let stats = SealStats {
+            pool_hits: 3,
+            pool_misses: 1,
+            ..SealStats::empty()
+        };
+        assert_eq!(stats.pool_hit_rate(), Some(0.75));
+        assert_eq!(SealStats::empty().pool_hit_rate(), None);
+        let shown = stats.to_string();
+        assert!(shown.contains("hit_rate=0.750"));
+    }
+}

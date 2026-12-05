@@ -197,6 +197,79 @@ submitted are discarded. It is not instantaneous: the current block's computatio
 queued trial decryption and in-flight database writes may still take time. Inspect the
 stop report; a next-block request alone does not prove the wallet file is quiet.
 
+### 3.2.1 Post-quantum OHTTP (optional, off by default)
+
+Three things, each off until the host turns it on:
+
+- **The hybrid suite** (MLKEM1024-P384, HPKE KEM `0x0051`) is used whenever the gateway's key
+  document offers it, else the classic suite, exactly as before. The version 1 envelope lists the
+  classic configuration only, so in practice the hybrid suite arrives with the version 2 envelope.
+  `OhttpConfig::with_pq_floor(PqFloor::Pq1)` refuses every document without a hybrid
+  configuration: OHTTP is then unavailable for the network, never classic and never direct.
+- **Prepared sender contexts.** For the hybrid suite Slipstream keeps a pool of 16 prepared HPKE
+  sender contexts per gateway key (`ohttp::sender_pool`), so that a request seals with AEAD alone.
+  It is filled when a key is loaded and refilled after requests use it, never on a timer: an idle
+  app prepares nothing. Filling runs on low-priority background threads, at most 2 on a device
+  of up to 4 cores and at most 4 on a larger one (always fewer than its cores). Contexts are single
+  use, dropped unused after 15 minutes, discarded at once when the key changes, zeroized when
+  dropped and never persisted (16 contexts are about 40 KB). An empty pool means the request
+  seals inline.
+  - **Call `ohttp::sender_pool::clear()` when the app goes to the background**, and before the
+    process memory can be copied (a `fork` without `exec`, a snapshot or restored state of the
+    process): two copies of a context would seal two requests under one key and nonce. The pool
+    fills again with the next request.
+- **The version 2 envelope** (Ed25519 + SLH-DSA-SHA2-256s, with persistent anti-rollback state).
+  Slipstream has no storage of its own, so the host provides the state, one storage per network:
+
+```rust
+use zodl_slipstream::ohttp::envelope_v2::{
+    self, EnvelopeV2Settings, Network, PqFloor, RollbackStorage,
+};
+
+// From the app's release (its compiled configuration), never from the network.
+let settings = EnvelopeV2Settings::new(
+    (signing_pubkey_v2_ed25519, signing_pubkey_pq),   // "ed25519:<g>:<hex>", "slh-dsa-sha2-256s:<g>:<hex>"
+    successor_pair,                                   // Option<(&str, &str)>, the next generation
+    PqFloor::Pq1,                                     // the release's floor
+    min_signing_generation,                           // the release's revocation floor, 0 if none
+)?
+.with_relay_weights_pq_key(relay_weights_pubkey_pq)?; // "ml-dsa-87:<g>:<hex>"; checked, not used yet
+
+// Your durable compare-and-swap of an opaque blob in app-private storage (see the trait's docs:
+// `Written` only once the blob is durable; a crash leaves the old blob or the new one).
+let storage: Box<dyn RollbackStorage> = Box::new(MyKeychainOrFileStorage::for_network("main"));
+envelope_v2::install(Network::Mainnet, settings, storage)?;
+```
+
+  Call `install` once at startup, after building the `OhttpNetworks` and before the first sync
+  or request of the network. From then on every OHTTP client of that network reads only
+  `/ohttp-configs/signed/v2` through the relays and, as the last resort, the version 2 DNS
+  manifest and parts; never the version 1 envelope or record. An envelope is used only after both
+  signatures verify and its anti-rollback state is persisted. A storage that fails, a state that
+  cannot be read, or an envelope older than the stored state makes the key fetch fail: OHTTP is
+  unavailable for the network until the cause is fixed (fail closed). Clearing the storage resets
+  the state to the release's compiled floors. `envelope_v2::FileRollbackStorage` (Unix) keeps it
+  in one file of your data directory. Never share one storage between networks.
+
+  **Where to keep the state (decided for the Zodl SDKs):** a file per network, in app-private
+  storage that no cloud or device backup copies (a restored backup would bring an old state back).
+  Android: under `Context.getNoBackupFilesDir()`. iOS: under Application Support, with
+  `NSURLIsExcludedFromBackupKey` set and file protection
+  `completeUntilFirstUserAuthentication`, so that a background sync can read it while the device
+  is locked. Not the Keychain: its sync and restore semantics bring states back, and it offers no
+  compare-and-swap. `FileRollbackStorage` writes exactly such a file.
+
+  While version 2 is on, relay weights blocks of version 1 envelopes are not read, and the relays
+  keep the shares the app's configuration gives them, until the client crate verifies version 2
+  weights blocks.
+
+- **Measuring a sync burst.** `ohttp::sender_pool::seal_stats()` returns counters and durations
+  only (sealings per suite, pool hits and misses, a sealing latency histogram, burst sizes:
+  sealings no more than 1 s apart); `reset_seal_stats()` starts afresh. No request, host, key or
+  transaction data is kept. The CLI prints them with `--ohttp-seal-stats`. With the feature
+  `client-trace` (debug builds of the SDKs only) `seal_stats_json()` gives them as one JSON object
+  for a debug FFI call; release builds have no such call.
+
 ### 3.3 The poll loop (this is your entire integration)
 
 ```rust
@@ -486,6 +559,11 @@ Feed the result into account creation (your `zcash_client_sqlite` calls, or
 - Build event-loss heuristics — the version counter is the loss-proof signal (§5.4).
 - Fall back to a direct connection when the user asked for Tor (§8; the engine won't
   either).
+- Persist, copy or share a prepared OHTTP sender context, or let the process be forked or
+  snapshotted without calling `ohttp::sender_pool::clear()` first; call it when the app goes to
+  the background too (§3.2.1).
+- Share one anti-rollback storage between networks, or take the post-quantum keys, floor or
+  minimum signing generation from anywhere but the app's release (§3.2.1).
 
 ## 10. What Slipstream deliberately does NOT do
 

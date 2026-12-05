@@ -83,8 +83,14 @@ webpki-roots = "0.26"
 # Shared sans-IO OHTTP core (the OHTTP configuration types, HPKE encapsulation, Binary HTTP,
 # signed-config verification, key selection, outer-status classification, size limits).
 # `default-features = false`: the `client` feature would pull reqwest, and Slipstream does its
-# own I/O. From crates.io, like the crate itself.
-zodl-ohttp-client = { version = "2.6.0", default-features = false }
+# own I/O.
+#
+# TEMPORARY: a git revision of the public zodl-ohttp repository (the merge of its version 2
+# envelope, after the hybrid suite MLKEM1024-P384 and the prepared sender contexts), until those
+# are released on crates.io; then back to a crates.io version. `unstable-anti-rollback`: the
+# version 2 key-configuration envelope (Ed25519 + SLH-DSA-SHA2-256s) and its anti-rollback state,
+# used only when the host installs the network's version 2 settings (`ohttp::envelope_v2`).
+zodl-ohttp-client = { git = "https://github.com/zodl-inc/zodl-ohttp", rev = "bf72ae6be7a03d16478bfba4258541411844a7fd", default-features = false, features = ["unstable-anti-rollback"] }
 
 [dev-dependencies]
 # Hermetic authenticated OHTTP relay fixtures use the same locked crypto primitives.
@@ -109,6 +115,8 @@ tracing-subscriber = "0.3"
 reqwest = "0.12"
 serde_json = "1"
 base64 = "0.22"
+# The hybrid test key of the sender pool tests (ohttp/sender_pool.rs).
+hex = "0.4"
 
 [features]
 default = ["zcash_client_sqlite"]
