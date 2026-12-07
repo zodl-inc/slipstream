@@ -27,8 +27,9 @@
 //!   by the gateway) and [`clear`] (the host's call). Nothing is prepared again until the next
 //!   key load or sealing. A sealing with another key configuration than the pool's (a second
 //!   client of the gateway that still holds the key of before, during a rotation) leaves the
-//!   pool alone and seals inline: only a key load replaces a pool, so two keys in use at once
-//!   never discard each other's contexts in turn.
+//!   pool alone and seals inline while the pool's key is in use (it gave a context within
+//!   [`POOL_TAKEOVER_IDLE`]), so two keys in use at once never discard each other's contexts in
+//!   turn; a pool whose key is no longer used is taken over by the key that seals.
 //! - **Filled on use only.** A pool is filled up to [`POOL_TARGET`] when a key is loaded and
 //!   again after a request is sealed, never on a timer: an idle app prepares nothing.
 //! - **Single use, never persisted.** A context seals one request and is consumed by it. One
@@ -70,6 +71,9 @@ pub const MAX_FILL_THREADS: usize = 4;
 pub const MAX_FILL_THREADS_SMALL_DEVICE: usize = 2;
 /// Devices with at most this many cores fill with [`MAX_FILL_THREADS_SMALL_DEVICE`] threads.
 pub const SMALL_DEVICE_CORES: usize = 4;
+/// A sealing with another key than the pool's takes the pool over once the pool gave no context
+/// for this long (its key is no longer in use); until then it seals inline.
+pub const POOL_TAKEOVER_IDLE: Duration = Duration::from_secs(10);
 /// Sealings closer together than this count as one burst ([`SealStats`]).
 pub const BURST_GAP: Duration = Duration::from_secs(1);
 
@@ -106,6 +110,9 @@ struct Slot {
     preparing: usize,
     /// Fill threads running for this pool.
     fillers: usize,
+    /// When the pool last gave a context to a request (or was created): a pool that gave none
+    /// for [`POOL_TAKEOVER_IDLE`] is no longer in use by its key.
+    last_hit: Instant,
     /// This pool's own number: a fill thread works for the pool it was started for and stops
     /// as soon as that pool is gone (discarded, cleared, or replaced for another key).
     epoch: u64,
@@ -175,7 +182,15 @@ fn fill_up(gateway_host: &str, config: &SuiteKeyConfig, replace: bool) {
         .get(&host)
         .is_some_and(|slot| slot.config != *config)
     {
-        if !replace {
+        // After a sealing: a pool of another key stays while that key is in use. One that gave
+        // no context for a while is taken over (a client that got its key from another client
+        // of the gateway never loads it, so it would otherwise seal inline for good).
+        if !replace
+            && pools
+                .slots
+                .get(&host)
+                .is_some_and(|slot| slot.last_hit.elapsed() < POOL_TAKEOVER_IDLE)
+        {
             return;
         }
         pools.slots.remove(&host);
@@ -186,6 +201,7 @@ fn fill_up(gateway_host: &str, config: &SuiteKeyConfig, replace: bool) {
         contexts: Vec::new(),
         preparing: 0,
         fillers: 0,
+        last_hit: Instant::now(),
         epoch: fresh,
     });
     let now = SystemTime::now();
@@ -301,6 +317,7 @@ fn take(gateway_host: &str, config: &SuiteKeyConfig) -> Option<PreparedChunkedRe
     while !slot.contexts.is_empty() {
         let pooled = slot.contexts.remove(0);
         if !pooled.expired(now) && pooled.context.is_for(config) {
+            slot.last_hit = Instant::now();
             return Some(pooled.context);
         }
     }
@@ -604,6 +621,7 @@ pub(crate) mod tests {
             contexts: Vec::new(),
             preparing: 0,
             fillers: 0,
+            last_hit: Instant::now(),
             epoch: fresh,
         });
         slot.contexts.push(Pooled {
@@ -804,6 +822,17 @@ pub(crate) mod tests {
         }
         let context = take(host, &newer).expect("a context of the newer key");
         assert!(context.is_for(&newer));
+        // A pool that gave no context for a while is no longer in use: the sealing key takes it.
+        if let Some(slot) = pools().slots.get_mut(host) {
+            slot.last_hit = Instant::now()
+                .checked_sub(POOL_TAKEOVER_IDLE + Duration::from_secs(1))
+                .expect("a clock past the takeover time");
+        }
+        let mut pin = SuitePin::new();
+        seal(host, &older, PqFloor::Pq1, &mut pin, encoded).expect("sealed inline");
+        assert!(wait_for(host, 1));
+        assert!(take(host, &older).is_some());
+        assert!(take(host, &newer).is_none());
         // Without a pool the sealing key gets one.
         discard(host);
         let mut pin = SuitePin::new();

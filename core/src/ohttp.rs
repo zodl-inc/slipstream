@@ -149,6 +149,13 @@ const KEY_FETCH_RELAY_TIMEOUT: Duration = Duration::from_secs(10);
 /// `docs/relay-weights.md`).
 const MAX_WEIGHTS_ONLY_SOURCES: usize = 2;
 const WEIGHTS_ONLY_SOURCE_TIMEOUT: Duration = Duration::from_secs(2);
+/// A source is asked for the object alone for half of what the key fetch has left of its time
+/// (one relay's bound, [`KEY_FETCH_RELAY_TIMEOUT`] or the Tor one, counted from the start of the
+/// fetch), at most [`WEIGHTS_ONLY_SOURCE_TIMEOUT`]; with less than this left it is not asked.
+const MIN_WEIGHTS_ONLY_SOURCE_TIMEOUT: Duration = Duration::from_millis(250);
+/// An object held but not valid yet counts as the newest one when it comes into force within
+/// this time (the crate's rule looks at the newest object held, which it does not expose).
+const HELD_WEIGHTS_LOOKAHEAD_SECS: u64 = 15 * 60;
 const TOR_KEY_FETCH_RELAY_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// The pause an outer 429 without a `Retry-After` starts (the ZIP's reference default). The
@@ -3596,18 +3603,27 @@ impl OhttpClient {
         }
     }
 
-    /// Whether version 2 relay weights are on and an object is due at `now`: none is in force,
-    /// or the one in force is in the last quarter of its validity.
+    /// Whether version 2 relay weights are on (with the version 2 envelope, their only carrier)
+    /// and an object is due at `now`: none is held, or the newest one held is in the last
+    /// quarter of its validity. The newest one is the one that comes into force within
+    /// [`HELD_WEIGHTS_LOOKAHEAD_SECS`], else the one in force.
     fn relay_weights_due(&self, now: u64) -> bool {
-        let Some(config) = self.weights_v2_config() else {
+        let Some(config) = self
+            .weights_v2_config()
+            .filter(|_| self.envelope_v2.is_some())
+        else {
             return false;
         };
-        match config.relay_weights_at(now) {
-            RelayWeightsStatus::Block(held) => {
+        let held_at = |at: u64| match config.relay_weights_at(at) {
+            RelayWeightsStatus::Block(held) => Some(held),
+            _ => None,
+        };
+        match held_at(now.saturating_add(HELD_WEIGHTS_LOOKAHEAD_SECS)).or_else(|| held_at(now)) {
+            Some(held) => {
                 let span = held.not_after().saturating_sub(held.not_before());
                 now >= held.not_after().saturating_sub(span / 4)
             }
-            _ => true,
+            None => true,
         }
     }
 
@@ -3631,10 +3647,16 @@ impl OhttpClient {
     /// Asks up to [`MAX_WEIGHTS_ONLY_SOURCES`] of `sources` (the key sources after the one that
     /// gave the keys) for the version 2 relay weights object alone, when one is due
     /// ([`Self::relay_weights_due`]): never through a relay that is excluded, paused or of
-    /// weight 0, each for at most [`WEIGHTS_ONLY_SOURCE_TIMEOUT`]. The envelope of such a source
-    /// is verified like any other (its object is taken on the way); its key is not used, and no
-    /// failure here fails the key fetch.
-    async fn look_for_relay_weights(&self, sources: &[(usize, HttpsTarget)]) {
+    /// weight 0, each for half of what is left until `deadline`, at most
+    /// [`WEIGHTS_ONLY_SOURCE_TIMEOUT`] (none with less than
+    /// [`MIN_WEIGHTS_ONLY_SOURCE_TIMEOUT`]). The envelope of such a source is verified like any
+    /// other (its object is taken on the way); its key is not used, and no failure here fails
+    /// the key fetch.
+    async fn look_for_relay_weights(
+        &self,
+        sources: &[(usize, HttpsTarget)],
+        deadline: std::time::Instant,
+    ) {
         let Ok(now) = unix_now() else {
             return;
         };
@@ -3652,10 +3674,15 @@ impl OhttpClient {
             {
                 continue;
             }
+            let budget = (deadline.saturating_duration_since(std::time::Instant::now()) / 2)
+                .min(WEIGHTS_ONLY_SOURCE_TIMEOUT);
+            if budget < MIN_WEIGHTS_ONLY_SOURCE_TIMEOUT {
+                break;
+            }
             asked += 1;
             let pause_key = self.pause_key(self.relay_at(*index).0);
             let fetch = self.fetch_signed_keys_via(target, &pause_key, None);
-            if let Ok(Ok(key)) = tokio::time::timeout(WEIGHTS_ONLY_SOURCE_TIMEOUT, fetch).await
+            if let Ok(Ok(key)) = tokio::time::timeout(budget, fetch).await
                 && key.weights_supplied
             {
                 tracing::debug!("ohttp: version 2 relay weights taken from another source");
@@ -3997,6 +4024,7 @@ impl OhttpClient {
         // failure holds no relay out of the choice of posts. With a list, each relay but the
         // last gets a bounded time, so that one that does not answer leaves time for the next.
         let last = sources.len() - 1;
+        let fetch_started = std::time::Instant::now();
         let mut relay_errs = Vec::new();
         let mut fetched = None;
         let mut rest = &sources[sources.len()..];
@@ -4050,7 +4078,13 @@ impl OhttpClient {
                 // The keys stand; the relay weights object alone is looked for further when
                 // this source gave none and one is due.
                 if !cfg.weights_supplied {
-                    self.look_for_relay_weights(rest).await;
+                    let bound = if self.dialer.is_tor() {
+                        TOR_KEY_FETCH_RELAY_TIMEOUT
+                    } else {
+                        KEY_FETCH_RELAY_TIMEOUT
+                    };
+                    self.look_for_relay_weights(rest, fetch_started + bound)
+                        .await;
                 }
                 cfg
             }
