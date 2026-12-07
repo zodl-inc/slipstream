@@ -1042,6 +1042,14 @@ fn select_signed_key(
     })
 }
 
+/// The time one source is asked for the relay weights object alone, with `left` of the key
+/// fetch's time: half of it, at most [`WEIGHTS_ONLY_SOURCE_TIMEOUT`]; `None` (not asked) when
+/// that is less than [`MIN_WEIGHTS_ONLY_SOURCE_TIMEOUT`].
+fn weights_only_source_budget(left: Duration) -> Option<Duration> {
+    let budget = (left / 2).min(WEIGHTS_ONLY_SOURCE_TIMEOUT);
+    (budget >= MIN_WEIGHTS_ONLY_SOURCE_TIMEOUT).then_some(budget)
+}
+
 /// Why an envelope was not used.
 #[derive(Debug)]
 enum OpenFailure {
@@ -3675,11 +3683,10 @@ impl OhttpClient {
             {
                 continue;
             }
-            let budget = (deadline.saturating_duration_since(std::time::Instant::now()) / 2)
-                .min(WEIGHTS_ONLY_SOURCE_TIMEOUT);
-            if budget < MIN_WEIGHTS_ONLY_SOURCE_TIMEOUT {
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            let Some(budget) = weights_only_source_budget(left) else {
                 break;
-            }
+            };
             asked += 1;
             let pause_key = self.pause_key(self.relay_at(*index).0);
             let fetch = self.fetch_signed_keys_via(target, &pause_key, None);
@@ -15626,5 +15633,96 @@ pub(crate) mod tests {
             }
         }
         uninstall_v2_fixture();
+    }
+
+    /// The time a source gets for the relay weights object alone: half of what the key fetch
+    /// has left, at most 2 s, and none at all below 250 ms. Two sources in a row share what is
+    /// left the same way.
+    #[test]
+    fn a_weights_only_source_gets_half_of_what_is_left_within_its_bounds() {
+        let ms = Duration::from_millis;
+        assert_eq!(weights_only_source_budget(ms(20_000)), Some(ms(2_000)));
+        assert_eq!(weights_only_source_budget(ms(4_000)), Some(ms(2_000)));
+        assert_eq!(
+            weights_only_source_budget(ms(3_999)),
+            Some(ms(1_999) + Duration::from_micros(500))
+        );
+        assert_eq!(weights_only_source_budget(ms(3_000)), Some(ms(1_500)));
+        assert_eq!(weights_only_source_budget(ms(500)), Some(ms(250)));
+        assert_eq!(weights_only_source_budget(ms(499)), None);
+        assert_eq!(weights_only_source_budget(Duration::ZERO), None);
+        // The first of two sources used its whole time: the second gets half of the rest.
+        let left = ms(3_000);
+        let first = weights_only_source_budget(left).unwrap();
+        assert_eq!(weights_only_source_budget(left - first), Some(ms(750)));
+    }
+
+    /// When an object is due: by the newest one held. The fixture object (in force around the
+    /// fixtures' time) is not due while it is young, is due in its last quarter, and counts
+    /// already when it comes into force within 15 minutes (the clock allowance is 300 s);
+    /// further ahead, past its end, without an object, it is due. Never without the version 2
+    /// envelope or without the post-quantum relay weights key.
+    #[tokio::test]
+    async fn a_relay_weights_object_is_due_by_the_newest_one_held() {
+        install_v2_fixture_at_its_time();
+        let networks = v2_fixture_networks(true);
+        let client = OhttpClient::new(
+            &networks,
+            TESTNET_GATEWAY,
+            V2_FIXTURE_RELAYS[0],
+            Dialer::Direct,
+            None,
+            SLIPSTREAM,
+        )
+        .unwrap();
+        // The fixture envelope's object is taken (the state is the configuration's, by its keys
+        // and relays).
+        let installation = envelope_v2::installation(Network::Testnet).expect("installed");
+        open_v2_fixture(&installation, &networks, V2_FIXTURE_WEIGHTS).expect("accepted");
+        let config = networks.get(Network::Testnet).unwrap();
+        let RelayWeightsStatus::Block(held) = config.relay_weights_at(V2_FIXTURE_NOW) else {
+            panic!("the fixture object is in force at the fixtures' time");
+        };
+        let (not_before, not_after) = (held.not_before(), held.not_after());
+        let quarter = (not_after - not_before) / 4;
+        assert!(!client.relay_weights_due(V2_FIXTURE_NOW));
+        assert!(!client.relay_weights_due(not_after - quarter - 1));
+        assert!(client.relay_weights_due(not_after - quarter));
+        assert!(client.relay_weights_due(not_after));
+        // Coming into force within 15 minutes: it is the newest held, not due.
+        assert!(!client.relay_weights_due(not_before - 300 - HELD_WEIGHTS_LOOKAHEAD_SECS));
+        // Further ahead, and past its end: nothing is held as far as the client tells.
+        assert!(client.relay_weights_due(not_before - 300 - HELD_WEIGHTS_LOOKAHEAD_SECS - 1));
+        assert!(client.relay_weights_due(not_after + 300 + 1));
+
+        // Another relay list holds no object: due. Without the post-quantum key: never.
+        let others = [
+            "https://weights-none-a.invalid/relay",
+            "https://weights-none-b.invalid/relay",
+        ];
+        for (weights_v2, due) in [(true, true), (false, false)] {
+            let client = OhttpClient::new(
+                &v2_networks_over(&others, weights_v2),
+                TESTNET_GATEWAY,
+                others[0],
+                Dialer::Direct,
+                None,
+                SLIPSTREAM,
+            )
+            .unwrap();
+            assert_eq!(client.relay_weights_due(V2_FIXTURE_NOW), due);
+        }
+        // Without the version 2 envelope, the object's one carrier: never.
+        uninstall_v2_fixture();
+        let v1 = OhttpClient::new(
+            &networks,
+            TESTNET_GATEWAY,
+            V2_FIXTURE_RELAYS[0],
+            Dialer::Direct,
+            None,
+            SLIPSTREAM,
+        )
+        .unwrap();
+        assert!(!v1.relay_weights_due(not_after));
     }
 }
