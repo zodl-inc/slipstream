@@ -143,6 +143,12 @@ const DIRECT_DIAL_TIMEOUT: Duration = Duration::from_secs(15);
 /// connection and over Tor. A relay that does not answer then leaves time for the others and
 /// the DNS fallback within the engine's own deadline. One relay: no bound, as before.
 const KEY_FETCH_RELAY_TIMEOUT: Duration = Duration::from_secs(10);
+/// A key fetch whose source gave no valid version 2 relay weights object, while the newest
+/// object is missing or in the last quarter of its validity, asks up to this many more sources
+/// for the object alone, each for at most [`WEIGHTS_ONLY_SOURCE_TIMEOUT`] (the crate's own rule,
+/// `docs/relay-weights.md`).
+const MAX_WEIGHTS_ONLY_SOURCES: usize = 2;
+const WEIGHTS_ONLY_SOURCE_TIMEOUT: Duration = Duration::from_secs(2);
 const TOR_KEY_FETCH_RELAY_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// The pause an outer 429 without a `Retry-After` starts (the ZIP's reference default). The
@@ -918,6 +924,9 @@ struct CachedKey {
     floor: PqFloor,
     /// Unix time (seconds) at which the signed envelope stops being valid.
     not_after: u64,
+    /// Whether the envelope it came from gave a version 2 relay weights object that was taken
+    /// (or is the one held). Read right after the fetch only: it says nothing on a kept key.
+    weights_supplied: bool,
 }
 
 impl CachedKey {
@@ -928,6 +937,7 @@ impl CachedKey {
             config: config.into(),
             floor: PqFloor::None,
             not_after,
+            weights_supplied: false,
         }
     }
 
@@ -944,6 +954,11 @@ fn configured_floor(networks: &OhttpNetworks, network: Network) -> PqFloor {
 }
 
 fn unix_now() -> Result<u64, String> {
+    // The tests of envelopes signed once for a fixed time read that time on their own thread.
+    #[cfg(test)]
+    if let Some(now) = tests::FIXED_NOW.with(std::cell::Cell::get) {
+        return Ok(now);
+    }
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
@@ -1016,6 +1031,7 @@ fn select_signed_key(
         config,
         floor,
         not_after: keys.not_after,
+        weights_supplied: false,
     })
 }
 
@@ -1084,7 +1100,7 @@ fn open_envelope_v2(
             OpenFailure::Refused(e.to_string())
         }
     })?;
-    take_relay_weights_v2(networks, network, &accepted, now);
+    let weights_supplied = take_relay_weights_v2(networks, network, &accepted, now);
     let floor = configured_floor(networks, network)
         .max(installation.floors.pq_floor)
         .max(accepted.floor());
@@ -1094,6 +1110,7 @@ fn open_envelope_v2(
         config,
         floor,
         not_after: accepted.not_after(),
+        weights_supplied,
     })
 }
 
@@ -1101,30 +1118,37 @@ fn open_envelope_v2(
 /// network's configuration when it has the post-quantum relay weights key (version 2 relay
 /// weights on); nothing otherwise. Its shares and exclusions apply to every relay choice of the
 /// process for that configuration at once, and it is kept in the host's relay weights storage.
-/// A refused object changes nothing (logged by kind, never a value).
+/// A refused object changes nothing (logged by kind, never a value). Whether the envelope gave
+/// an object that was taken (or is the one held).
 fn take_relay_weights_v2(
     networks: &OhttpNetworks,
     network: Network,
     accepted: &zodl_ohttp_client::AcceptedEnvelopeV2,
     now: u64,
-) {
+) -> bool {
     let Some(config) = networks
         .get(network)
         .filter(|config| config.relay_weights_pq_key().is_some())
     else {
-        return;
+        return false;
     };
     match config.take_relay_weights_v2_from_envelope_v2_for(network, accepted, now) {
-        Ok(_) => tracing::debug!(
-            network = network.as_str(),
-            "ohttp: version 2 relay weights taken"
-        ),
-        Err(zodl_ohttp_client::RelayWeightsV2Refused::Absent) => {}
-        Err(refused) => tracing::debug!(
-            network = network.as_str(),
-            refused = ?refused,
-            "ohttp: version 2 relay weights object not taken"
-        ),
+        Ok(_) => {
+            tracing::debug!(
+                network = network.as_str(),
+                "ohttp: version 2 relay weights taken"
+            );
+            true
+        }
+        Err(zodl_ohttp_client::RelayWeightsV2Refused::Absent) => false,
+        Err(refused) => {
+            tracing::debug!(
+                network = network.as_str(),
+                refused = ?refused,
+                "ohttp: version 2 relay weights object not taken"
+            );
+            false
+        }
     }
 }
 
@@ -3572,6 +3596,74 @@ impl OhttpClient {
         }
     }
 
+    /// Whether version 2 relay weights are on and an object is due at `now`: none is in force,
+    /// or the one in force is in the last quarter of its validity.
+    fn relay_weights_due(&self, now: u64) -> bool {
+        let Some(config) = self.weights_v2_config() else {
+            return false;
+        };
+        match config.relay_weights_at(now) {
+            RelayWeightsStatus::Block(held) => {
+                let span = held.not_after().saturating_sub(held.not_before());
+                now >= held.not_after().saturating_sub(span / 4)
+            }
+            _ => true,
+        }
+    }
+
+    /// Whether relay `index` has a share above 0 at `now` (always, while no object sets shares).
+    fn relay_has_share(&self, index: usize, now: u64) -> bool {
+        let Some(config) = self.weights_v2_config() else {
+            return true;
+        };
+        let RelayWeightsStatus::Block(held) = config.relay_weights_at(now) else {
+            return true;
+        };
+        let url = self.relay_at(index).0;
+        config
+            .relays()
+            .iter()
+            .position(|relay| relay.url() == url)
+            .and_then(|i| held.weights().get(i).copied())
+            .is_none_or(|weight| weight > 0)
+    }
+
+    /// Asks up to [`MAX_WEIGHTS_ONLY_SOURCES`] of `sources` (the key sources after the one that
+    /// gave the keys) for the version 2 relay weights object alone, when one is due
+    /// ([`Self::relay_weights_due`]): never through a relay that is excluded, paused or of
+    /// weight 0, each for at most [`WEIGHTS_ONLY_SOURCE_TIMEOUT`]. The envelope of such a source
+    /// is verified like any other (its object is taken on the way); its key is not used, and no
+    /// failure here fails the key fetch.
+    async fn look_for_relay_weights(&self, sources: &[(usize, HttpsTarget)]) {
+        let Ok(now) = unix_now() else {
+            return;
+        };
+        if !self.relay_weights_due(now) {
+            return;
+        }
+        let mut asked = 0;
+        for (index, target) in sources {
+            if asked == MAX_WEIGHTS_ONLY_SOURCES {
+                break;
+            }
+            if !self.relay_permitted(*index)
+                || self.relay_paused(*index).is_some()
+                || !self.relay_has_share(*index, now)
+            {
+                continue;
+            }
+            asked += 1;
+            let pause_key = self.pause_key(self.relay_at(*index).0);
+            let fetch = self.fetch_signed_keys_via(target, &pause_key, None);
+            if let Ok(Ok(key)) = tokio::time::timeout(WEIGHTS_ONLY_SOURCE_TIMEOUT, fetch).await
+                && key.weights_supplied
+            {
+                tracing::debug!("ohttp: version 2 relay weights taken from another source");
+                return;
+            }
+        }
+    }
+
     /// What is left of the `Retry-After` pause of relay `index`, if one runs.
     fn relay_paused(&self, index: usize) -> Option<Duration> {
         RelayBackoff::global().remaining(&self.pause_key(self.relay_at(index).0))
@@ -3907,6 +3999,7 @@ impl OhttpClient {
         let last = sources.len() - 1;
         let mut relay_errs = Vec::new();
         let mut fetched = None;
+        let mut rest = &sources[sources.len()..];
         for (n, (index, target)) in sources.iter().enumerate() {
             // Excluded since the order was taken (a version 2 relay weights object): skipped.
             if !self.relay_permitted(*index) {
@@ -3945,6 +4038,7 @@ impl OhttpClient {
             match result {
                 Ok(cfg) => {
                     fetched = Some(cfg);
+                    rest = &sources[n + 1..];
                     break;
                 }
                 Err(relay_err) => relay_errs.push(relay_err.rate_limited_by(Some(*index))),
@@ -3952,7 +4046,14 @@ impl OhttpClient {
         }
 
         let cfg = match fetched {
-            Some(cfg) => cfg,
+            Some(cfg) => {
+                // The keys stand; the relay weights object alone is looked for further when
+                // this source gave none and one is due.
+                if !cfg.weights_supplied {
+                    self.look_for_relay_weights(rest).await;
+                }
+                cfg
+            }
             None => {
                 // The error of the first relay, or with a list the first that has the DNS
                 // fallback: a relay that paused the client does not keep it from the resolvers
@@ -4214,23 +4315,9 @@ impl OhttpClient {
         for resolver in DOH_RESOLVERS {
             self.check_relay_pause()?;
             let dns_result: Result<CachedKey, OpenFailure> = async {
-                let body = self
-                    .fetch_dns_key_config(&doh_txt_query_url(resolver, &manifest_name), health)
+                let envelope = self
+                    .envelope_v2_from_dns(resolver, &dns_name, &manifest_name, health)
                     .await?;
-                let manifest = EnvelopeV2Manifest::from_doh_json(&body, &dns_name)
-                    .map_err(|e| format!("manifest: {e}"))?;
-                let mut parts = Vec::with_capacity(manifest.parts());
-                for name in manifest.part_names() {
-                    self.check_relay_pause().map_err(|e| e.to_string())?;
-                    parts.push(
-                        self.fetch_dns_key_config(&doh_txt_query_url(resolver, &name), health)
-                            .await?,
-                    );
-                }
-                let parts: Vec<&[u8]> = parts.iter().map(Vec::as_slice).collect();
-                let envelope = manifest
-                    .assemble_from_doh_json(&parts)
-                    .map_err(|e| format!("parts: {e}"))?;
                 self.open_envelope(envelope, unix_now()?).await
             }
             .await;
@@ -4247,6 +4334,35 @@ impl OhttpClient {
             }
         }
         Err(relay_err)
+    }
+
+    /// The version 2 envelope from `resolver`: the manifest `manifest_name` of the keys DNS name
+    /// `dns_name`, then exactly the parts it names, assembled (every part once, the length and
+    /// the digest of the whole checked). Not verified yet.
+    async fn envelope_v2_from_dns(
+        &self,
+        resolver: &str,
+        dns_name: &str,
+        manifest_name: &str,
+        health: Option<&RequestHealth>,
+    ) -> Result<Vec<u8>, String> {
+        let body = self
+            .fetch_dns_key_config(&doh_txt_query_url(resolver, manifest_name), health)
+            .await?;
+        let manifest = EnvelopeV2Manifest::from_doh_json(&body, dns_name)
+            .map_err(|e| format!("manifest: {e}"))?;
+        let mut parts = Vec::with_capacity(manifest.parts());
+        for name in manifest.part_names() {
+            self.check_relay_pause().map_err(|e| e.to_string())?;
+            parts.push(
+                self.fetch_dns_key_config(&doh_txt_query_url(resolver, &name), health)
+                    .await?,
+            );
+        }
+        let parts: Vec<&[u8]> = parts.iter().map(Vec::as_slice).collect();
+        manifest
+            .assemble_from_doh_json(&parts)
+            .map_err(|e| format!("parts: {e}"))
     }
 
     /// Fetch a DoH JSON response for the signed key configuration TXT record. The DoH query goes
@@ -5301,6 +5417,11 @@ fn grpc_error_with(
 
 #[cfg(test)]
 pub(crate) mod tests {
+    thread_local! {
+        /// The time `unix_now` gives on this thread (a test of envelopes signed for a fixed time).
+        pub(super) static FIXED_NOW: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+    }
+
     /// The mainnet gateway host of [`example_networks`].
     pub(crate) fn mainnet_gateway() -> &'static str {
         MAINNET_GATEWAY
@@ -9513,6 +9634,7 @@ pub(crate) mod tests {
             config: sender_pool::tests::hybrid_config(21),
             floor: PqFloor::None,
             not_after: u64::MAX,
+            weights_supplied: false,
         };
         run_exchange_chunked_observed(
             &hybrid,
@@ -15269,5 +15391,205 @@ pub(crate) mod tests {
             *paths.lock().unwrap(),
             vec!["/ohttp-configs/signed".to_owned()]
         );
+    }
+
+    /// The fixtures' testnet configuration over `relays`, with the test relay weights keys
+    /// (version 2 relay weights on) when `weights_v2`.
+    fn v2_networks_over(relays: &[&str], weights_v2: bool) -> OhttpNetworks {
+        let mut config = OhttpConfig::new(OhttpConfigParams {
+            gateway_host: TESTNET_GATEWAY,
+            relay_url: &relays.join(","),
+            keys_dns_name: TESTNET_KEYS_DNS_NAME,
+            signing_pubkey: TESTNET_SIGNING_KEY,
+        })
+        .expect("a relay list");
+        if weights_v2 {
+            let (generation, key) =
+                envelope_v2::parse_relay_weights_pq_key(V2_FIXTURE_WEIGHTS_ML_DSA)
+                    .unwrap()
+                    .expect("a key");
+            config = config
+                .with_relay_weights_key(V2_FIXTURE_WEIGHTS_ED25519)
+                .unwrap()
+                .with_relay_weights_pq_key(generation, &key)
+                .unwrap();
+        }
+        OhttpNetworks::new(None, Some(config)).expect("one network")
+    }
+
+    /// Installs the fixtures' signing pair for testnet on this thread, at the fixtures' time.
+    fn install_v2_fixture_at_its_time() {
+        envelope_v2::install(
+            Network::Testnet,
+            envelope_v2::EnvelopeV2Settings::new(
+                (V2_FIXTURE_ED25519, V2_FIXTURE_SLH_DSA),
+                None,
+                PqFloor::None,
+                0,
+            )
+            .unwrap(),
+            Box::new(envelope_v2::tests::MemoryStorage::default()),
+        )
+        .unwrap();
+        FIXED_NOW.with(|now| now.set(Some(V2_FIXTURE_NOW)));
+    }
+
+    fn uninstall_v2_fixture() {
+        FIXED_NOW.with(|now| now.set(None));
+        envelope_v2::uninstall(Network::Testnet);
+    }
+
+    /// The version 2 envelope through DNS, end to end: the relay cannot deliver, the first
+    /// resolver answers the manifest and then each part it names, and the assembled envelope
+    /// is verified and gives the hybrid key. Only the manifest and its parts are asked for.
+    #[tokio::test]
+    async fn a_version_2_envelope_is_fetched_from_dns_and_accepted() {
+        use base64::Engine as _;
+        use sha2::Digest as _;
+        install_v2_fixture_at_its_time();
+        let relay = "https://v2-dns-happy-path.invalid/relay";
+        let client = OhttpClient::new(
+            &v2_networks_over(&[relay], false),
+            TESTNET_GATEWAY,
+            relay,
+            Dialer::Direct,
+            None,
+            SLIPSTREAM,
+        )
+        .unwrap();
+        serve_in_process_relay(&client, |_req: Request<Incoming>| async {
+            let mut answer = Response::new(Full::new(Bytes::new()).boxed());
+            *answer.status_mut() = StatusCode::SERVICE_UNAVAILABLE;
+            answer
+        })
+        .await;
+
+        // The records as they are published: the manifest and the parts it names.
+        let text = base64::engine::general_purpose::STANDARD.encode(V2_FIXTURE_KEYSET_2);
+        let chunks: Vec<String> = text
+            .as_bytes()
+            .chunks(3_900)
+            .map(|c| String::from_utf8(c.to_vec()).unwrap())
+            .collect();
+        let digest = hex::encode(sha2::Sha256::digest(text.as_bytes()));
+        let manifest_value = format!("v=2;g={digest};n={};l={}", chunks.len(), text.len());
+        let manifest_name = format!("pq.{TESTNET_KEYS_DNS_NAME}");
+        let mut records = HashMap::new();
+        records.insert(manifest_name.clone(), manifest_value.clone());
+        let manifest = EnvelopeV2Manifest::parse(&manifest_value, TESTNET_KEYS_DNS_NAME).unwrap();
+        for (i, name) in manifest.part_names().into_iter().enumerate() {
+            records.insert(name, format!("{i}/{}:{}", chunks.len(), chunks[i]));
+        }
+        let records = Arc::new(records);
+        let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let resolver = parse_https(DOH_RESOLVERS[0]).unwrap();
+        {
+            let (records, asked) = (records.clone(), asked.clone());
+            serve_in_process_peer(
+                &client,
+                format!("{}:{}", resolver.host, resolver.port),
+                move |req: Request<Incoming>| {
+                    let name = req
+                        .uri()
+                        .query()
+                        .and_then(|q| q.split('&').find_map(|kv| kv.strip_prefix("name=")))
+                        .unwrap_or_default()
+                        .to_owned();
+                    asked.lock().unwrap().push(name.clone());
+                    let body = match records.get(&name) {
+                        Some(value) => format!(
+                            r#"{{"Status":0,"Answer":[{{"name":"{name}","type":16,"data":"{value}"}}]}}"#
+                        ),
+                        None => r#"{"Status":3}"#.to_owned(),
+                    };
+                    async move {
+                        Response::new(
+                            Full::new(Bytes::from(body))
+                                .map_err(|never: Infallible| match never {})
+                                .boxed(),
+                        )
+                    }
+                },
+            )
+            .await;
+        }
+
+        let key = client.key_config(false).await.expect("accepted from DNS");
+        assert_eq!(key.key_id(), 9);
+        assert_eq!(key.not_after, V2_FIXTURE_NOT_AFTER);
+        let mut expected = vec![manifest_name];
+        expected.extend(manifest.part_names());
+        assert_eq!(*asked.lock().unwrap(), expected);
+        uninstall_v2_fixture();
+    }
+
+    /// A key fetch whose source gave no relay weights object, with version 2 relay weights on
+    /// and no object in force, asks the next source for the object alone; the key of the first
+    /// source stands. Without the post-quantum relay weights key no other source is asked.
+    #[tokio::test]
+    async fn a_key_fetch_without_a_relay_weights_object_asks_another_source_for_it() {
+        for (weights_v2, relays) in [
+            (
+                true,
+                [
+                    "https://weights-due-a.invalid/relay",
+                    "https://weights-due-b.invalid/relay",
+                ],
+            ),
+            (
+                false,
+                [
+                    "https://weights-off-a.invalid/relay",
+                    "https://weights-off-b.invalid/relay",
+                ],
+            ),
+        ] {
+            // A state of its own each time: the envelope of the other relay is the newer one.
+            install_v2_fixture_at_its_time();
+            let client = OhttpClient::new(
+                &v2_networks_over(&relays, weights_v2),
+                TESTNET_GATEWAY,
+                relays[0],
+                Dialer::Direct,
+                None,
+                SLIPSTREAM,
+            )
+            .unwrap();
+            let fetches = Arc::new(std::sync::Mutex::new(Vec::new()));
+            // One relay gives an envelope without an object; the other one carries one (for
+            // another relay list, so it is refused): neither gives a valid object.
+            for (relay, envelope) in [
+                (relays[0], V2_FIXTURE_KEYSET_2),
+                (relays[1], V2_FIXTURE_WEIGHTS),
+            ] {
+                let fetches = fetches.clone();
+                serve_in_process_relay_at(&client, relay, move |req: Request<Incoming>| {
+                    fetches
+                        .lock()
+                        .unwrap()
+                        .push((relay, req.uri().path().to_owned()));
+                    async move { Response::new(Full::new(Bytes::from_static(envelope)).boxed()) }
+                })
+                .await;
+            }
+            let key = client
+                .key_config(false)
+                .await
+                .expect("the first source's key");
+            assert_eq!(key.key_id(), 9);
+            let fetches = fetches.lock().unwrap().clone();
+            let first = (relays[0], "/ohttp-configs/signed/v2".to_owned());
+            let second = (relays[1], "/ohttp-configs/signed/v2".to_owned());
+            if weights_v2 {
+                // The first source is the crate's draw; whichever it is, the other one is asked
+                // once more, for the object alone.
+                assert_eq!(fetches.len(), 2, "{fetches:?}");
+                assert_eq!(fetches.iter().filter(|f| **f == first).count(), 1);
+                assert_eq!(fetches.iter().filter(|f| **f == second).count(), 1);
+            } else {
+                assert_eq!(fetches, vec![first]);
+            }
+        }
+        uninstall_v2_fixture();
     }
 }

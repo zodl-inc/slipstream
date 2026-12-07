@@ -25,7 +25,10 @@
 //!   public key). A new key configuration for the gateway (a classic one included) discards
 //!   every context of the old one and stops its fill threads; so does `discard` (the key refused
 //!   by the gateway) and [`clear`] (the host's call). Nothing is prepared again until the next
-//!   key load or sealing.
+//!   key load or sealing. A sealing with another key configuration than the pool's (a second
+//!   client of the gateway that still holds the key of before, during a rotation) leaves the
+//!   pool alone and seals inline: only a key load replaces a pool, so two keys in use at once
+//!   never discard each other's contexts in turn.
 //! - **Filled on use only.** A pool is filled up to [`POOL_TARGET`] when a key is loaded and
 //!   again after a request is sealed, never on a timer: an idle app prepares nothing.
 //! - **Single use, never persisted.** A context seals one request and is consumed by it. One
@@ -150,12 +153,31 @@ pub(crate) fn prepare(gateway_host: &str, config: &SuiteKeyConfig) {
         discard(&host);
         return;
     }
+    fill_up(gateway_host, config, true);
+}
+
+/// [`prepare`] after a sealing: fills the gateway's pool for `config` again, or creates it when
+/// the gateway has none, but leaves a pool of another key configuration as it is (the key
+/// loaded last owns the pool; this request's key is an older one still in use).
+fn refill(gateway_host: &str, config: &SuiteKeyConfig) {
+    if pooled(config) {
+        fill_up(gateway_host, config, false);
+    }
+}
+
+/// Fills the gateway's pool for the pooled `config` up to [`POOL_TARGET`] in the background. A
+/// pool of another key configuration is discarded with `replace`, else left alone.
+fn fill_up(gateway_host: &str, config: &SuiteKeyConfig, replace: bool) {
+    let host = host_key(gateway_host);
     let mut pools = pools();
     if pools
         .slots
         .get(&host)
         .is_some_and(|slot| slot.config != *config)
     {
+        if !replace {
+            return;
+        }
         pools.slots.remove(&host);
     }
     let fresh = pools.epoch();
@@ -267,13 +289,12 @@ fn lower_thread_priority() {
 }
 
 /// The oldest context for `config` in the gateway's pool that has not expired. Expired ones are
-/// dropped on the way; a pool of another key configuration is discarded.
+/// dropped on the way; a pool of another key configuration gives nothing and stays as it is.
 fn take(gateway_host: &str, config: &SuiteKeyConfig) -> Option<PreparedChunkedRequest> {
     let host = host_key(gateway_host);
     let mut pools = pools();
     let slot = pools.slots.get_mut(&host)?;
     if slot.config != *config {
-        pools.slots.remove(&host);
         return None;
     }
     let now = SystemTime::now();
@@ -344,7 +365,7 @@ pub(crate) fn seal(
         None => encapsulate_chunked_request_checked(config, floor, pin, encoded)?,
     };
     record(config.suite(), path, started.elapsed());
-    prepare(gateway_host, config);
+    refill(gateway_host, config);
     Ok(sealed)
 }
 
@@ -751,14 +772,44 @@ pub(crate) mod tests {
         prepare(host, &old);
         assert!(wait_for(host, 1));
         let new = hybrid_config(2);
-        // Taking for another key configuration discards the pool and gives nothing.
+        // Taking for another key configuration gives nothing; loading it discards the pool.
         assert!(take(host, &new).is_none());
-        assert_eq!(pooled_contexts(host), 0);
+        assert!(pooled_contexts(host) > 0);
         prepare(host, &new);
+        assert!(take(host, &old).is_none());
         assert!(wait_for(host, 1));
         let context = take(host, &new).expect("a context of the new key");
         assert!(context.is_for(&new));
         assert!(!context.is_for(&old));
+        discard(host);
+    }
+
+    /// Two clients of one gateway with different keys (a rotation): the requests of the one
+    /// whose key is not the pool's seal inline and leave the pool of the key loaded last alone.
+    #[test]
+    fn two_keys_in_use_at_once_do_not_discard_each_others_contexts() {
+        let _serialized = serialized();
+        let host = "pool-two-keys.test";
+        let (older, newer) = (hybrid_config(3), hybrid_config(4));
+        prepare(host, &older);
+        prepare(host, &newer);
+        assert!(wait_for(host, POOL_TARGET));
+        let encoded = b"request";
+        for _ in 0..3 {
+            let mut pin = SuitePin::new();
+            seal(host, &older, PqFloor::Pq1, &mut pin, encoded).expect("sealed inline");
+            // Still the newer key's pool, untouched.
+            assert_eq!(pooled_contexts(host), POOL_TARGET);
+            assert!(take(host, &older).is_none());
+        }
+        let context = take(host, &newer).expect("a context of the newer key");
+        assert!(context.is_for(&newer));
+        // Without a pool the sealing key gets one.
+        discard(host);
+        let mut pin = SuitePin::new();
+        seal(host, &older, PqFloor::Pq1, &mut pin, encoded).expect("sealed inline");
+        assert!(wait_for(host, 1));
+        assert!(take(host, &older).is_some());
         discard(host);
     }
 

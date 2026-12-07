@@ -87,14 +87,15 @@ webpki-roots = "0.26"
 # `default-features = false`: the `client` feature would pull reqwest, and Slipstream does its
 # own I/O.
 #
-# 2.7.0 from crates.io: the hybrid suite MLKEM1024-P384, the prepared sender contexts and the
+# Exactly 2.7.0 from crates.io (its two features below are not covered by semantic versioning, so
+# a later release is taken only by a bump here): the hybrid suite MLKEM1024-P384, the prepared sender contexts and the
 # version 2 envelope. `unstable-anti-rollback`: the version 2 key-configuration envelope
 # (Ed25519 + SLH-DSA-SHA2-256s) and its anti-rollback state, used only when the host installs the
 # network's version 2 settings (`ohttp::envelope_v2`). `unstable-relay-weights-v2`: the version 2
 # relay weights object a policy version 2 envelope carries (Ed25519 and ML-DSA-87, per-relay
 # exclusion), taken when the host's configuration has the network's post-quantum relay weights
 # key (`OhttpConfig::with_relay_weights_pq_key`); without that key nothing changes.
-zodl-ohttp-client = { version = "2.7.0", default-features = false, features = ["unstable-anti-rollback", "unstable-relay-weights-v2"] }
+zodl-ohttp-client = { version = "=2.7.0", default-features = false, features = ["unstable-anti-rollback", "unstable-relay-weights-v2"] }
 
 [dev-dependencies]
 # Hermetic authenticated OHTTP relay fixtures use the same locked crypto primitives.
