@@ -217,7 +217,7 @@ relay weights are off until the host turns them on.
   app prepares nothing. Filling runs on low-priority background threads: one less than the
   device's cores, at least one, at most 2 on a device of up to 4 cores and at most 4 on a larger
   one, and never more than the contexts missing. Contexts are single use, taken oldest first,
-  dropped unused once 15 minutes old by the monotonic or by the wall clock (checked when the pool
+  dropped unused once 5 minutes old by the monotonic or by the wall clock (checked when the pool
   is next used: there is no timer), discarded at once with their fill threads stopped when the
   key changes (to a classic key too) or is refused, zeroized when dropped and never persisted (16
   contexts are about 40 KB). An empty pool means the request seals inline.

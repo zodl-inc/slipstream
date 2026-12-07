@@ -59,7 +59,7 @@ use zodl_ohttp_client::{
 pub const POOL_TARGET: usize = 16;
 /// A context older than this is dropped instead of used (and not replaced until a request
 /// needs the pool again).
-pub const CONTEXT_TTL: Duration = Duration::from_secs(15 * 60);
+pub const CONTEXT_TTL: Duration = Duration::from_secs(5 * 60);
 /// The most background threads that fill one pool at a time on a device of more than
 /// [`SMALL_DEVICE_CORES`] cores (also at most one less than its cores).
 pub const MAX_FILL_THREADS: usize = 4;
