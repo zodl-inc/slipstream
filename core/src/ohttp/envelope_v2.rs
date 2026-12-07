@@ -97,8 +97,8 @@ impl EnvelopeV2Settings {
 
     /// The network's relay weights ML-DSA-87 key, `ml-dsa-87:<generation>:<5184 hex>`; an empty
     /// value means none. Its form is checked and it is kept with the settings; it is not used
-    /// yet (the client crate reads no version 2 relay weights block so far: such a block is
-    /// refused, and the relays keep the shares they have).
+    /// yet (a version 2 envelope that carries a version 2 relay weights object is accepted, the
+    /// object is not read, and the relays keep the shares they have).
     pub fn with_relay_weights_pq_key(mut self, key: &str) -> Result<Self, SettingsError> {
         if key.is_empty() {
             self.relay_weights_pq_key = None;

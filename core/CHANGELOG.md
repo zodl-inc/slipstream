@@ -78,9 +78,9 @@ workspace.
   and certificate signatures stay classical. Arti's TLS to Tor relays uses the process-wide
   default, so it offers X25519MLKEM768 only when Slipstream's provider is the default, which
   also changes that ClientHello.
-- `zodl-ohttp-client` comes from a git revision of the public zodl-ohttp repository (with the
-  feature `unstable-anti-rollback`), temporarily, until the release that carries the hybrid suite
-  and the version 2 envelope is on crates.io.
+- `zodl-ohttp-client` is updated to 2.7.0 (with the feature `unstable-anti-rollback`): the hybrid
+  suite and the version 2 envelope; version 2 envelopes of policy version 2 (which carry a
+  version 2 relay weights object) are accepted, the object itself is not read yet.
 - **Breaking:** `wallet_session::WalletSession::tx_set_signature` returns
   `(u64, u64, u64, u64)` (was `(u64, u64)`): the transaction count and the unreconciled
   count are followed by the count of mined transactions and the sum of their mined heights.

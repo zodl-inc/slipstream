@@ -260,8 +260,8 @@ envelope_v2::install(Network::Mainnet, settings, storage)?;
   compare-and-swap. `FileRollbackStorage` writes exactly such a file.
 
   While version 2 is on, relay weights blocks of version 1 envelopes are not read, and the relays
-  keep the shares the app's configuration gives them, until the client crate verifies version 2
-  weights blocks.
+  keep the shares the app's configuration gives them. A version 2 envelope of policy version 2
+  carries a version 2 relay weights object: the envelope is accepted, the object is not read yet.
 
 - **Measuring a sync burst.** `ohttp::sender_pool::seal_stats()` returns counters and durations
   only (sealings per suite, pool hits and misses, a sealing latency histogram, burst sizes:

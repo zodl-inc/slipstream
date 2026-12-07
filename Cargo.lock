@@ -1462,7 +1462,7 @@ dependencies = [
  "proc-macro-crate",
  "proc-macro2",
  "quote",
- "sha3 0.10.9",
+ "sha3 0.12.0",
  "strum",
  "syn 3.0.9",
  "unicode-ident",
@@ -1542,6 +1542,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f1dd6dbb5841937940781866fa1281a1ff7bd3bf827091440879f9994983d5c2"
 dependencies = [
  "block-buffer 0.12.1",
+ "const-oid 0.10.3",
  "crypto-common 0.2.2",
  "ctutils",
  "zeroize",
@@ -4460,7 +4461,7 @@ dependencies = [
  "derive-deftly",
  "libc",
  "paste",
- "thiserror 1.0.69",
+ "thiserror 2.0.18",
 ]
 
 [[package]]
@@ -8767,8 +8768,9 @@ checksum = "29666d0abbfad1e3dc4dcf6144730dd3a3ab225bbbdac83319345b1b44ccfc1b"
 
 [[package]]
 name = "zodl-ohttp-client"
-version = "2.6.0"
-source = "git+https://github.com/zodl-inc/zodl-ohttp?rev=bf72ae6be7a03d16478bfba4258541411844a7fd#bf72ae6be7a03d16478bfba4258541411844a7fd"
+version = "2.7.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9fecc16978a2c04980883d0f2b495920ef91afcd041bf6ddfc61f95328f11a11"
 dependencies = [
  "aead 0.5.2",
  "aead 0.6.1",
