@@ -299,6 +299,7 @@ fn lower_thread_priority() {
     #[cfg(any(target_os = "linux", target_os = "android"))]
     // SAFETY: plain system calls on the calling thread; no memory is passed.
     unsafe {
+        // Lossless: a thread id is a positive `pid_t`, which fits `id_t`.
         let tid = libc::syscall(libc::SYS_gettid) as libc::id_t;
         let _ = libc::setpriority(libc::PRIO_PROCESS, tid, 10);
     }
@@ -334,6 +335,20 @@ fn take(gateway_host: &str, config: &SuiteKeyConfig) -> Option<PreparedChunkedRe
 /// [`prepare`] for the gateway.
 pub(crate) fn discard(gateway_host: &str) {
     pools().slots.remove(&host_key(gateway_host));
+}
+
+/// [`discard`] only when the gateway's pool is for `config`: a pool of another key
+/// configuration (a newer key loaded meanwhile) stays as it is.
+pub(crate) fn discard_if(gateway_host: &str, config: &SuiteKeyConfig) {
+    let host = host_key(gateway_host);
+    let mut pools = pools();
+    if pools
+        .slots
+        .get(&host)
+        .is_some_and(|slot| slot.config == *config)
+    {
+        pools.slots.remove(&host);
+    }
 }
 
 /// Discards every prepared context of the process and stops every fill thread: nothing is
@@ -457,6 +472,7 @@ impl SealStats {
     /// The share of hybrid sealings that used a pooled context, `None` before the first one.
     pub fn pool_hit_rate(&self) -> Option<f64> {
         let total = self.pool_hits + self.pool_misses;
+        // A ratio for display: counts above 2^53 would round, which no process reaches.
         (total > 0).then(|| self.pool_hits as f64 / total as f64)
     }
 }
@@ -857,6 +873,21 @@ pub(crate) mod tests {
         assert!(wait_for(host, 1));
         assert!(take(host, &older).is_some());
         discard(host);
+    }
+
+    /// A refused key discards its own pool only: the pool of a newer key stays.
+    #[test]
+    fn a_refused_key_discards_only_its_own_pool() {
+        let _serialized = serialized();
+        let host = "pool-refused.test";
+        let (refused, newer) = (hybrid_config(5), hybrid_config(6));
+        prepare(host, &newer);
+        assert!(wait_for(host, 1));
+        discard_if(host, &refused);
+        assert!(pooled_contexts(host) > 0);
+        discard_if(host, &newer);
+        assert_eq!(pooled_contexts(host), 0);
+        assert!(take(host, &newer).is_none());
     }
 
     #[test]

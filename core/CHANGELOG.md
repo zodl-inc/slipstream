@@ -24,7 +24,7 @@ workspace.
   - `ohttp::sender_pool`: a per-process pool of prepared HPKE sender contexts per gateway key
     (hybrid suite only; 16 contexts, filled when a key is loaded and after requests use it, never
     on a timer, on low-priority background threads, at most 2 on devices of up to 4 cores and 4
-    otherwise, never more than the contexts missing; taken oldest first; dropped unused once 15
+    otherwise, never more than the contexts missing; taken oldest first; dropped unused once 5
     minutes old by the monotonic or the wall clock, when the pool is next used; discarded with
     its fill threads stopped on a key change, a classic key or a refused key; zeroized, never
     persisted; inline sealing when empty), `clear()` for the host (on going to the background:

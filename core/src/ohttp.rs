@@ -874,6 +874,12 @@ impl OhttpConnector {
         self.client.key_config_observed(false, Some(health)).await?;
         self.client.check_relay_pause()?;
         health.boundary(HealthStage::Connection);
+        // No connection to a relay that a version 2 relay weights object excludes: the requests
+        // go to the permitted ones, and each opens its own connection.
+        if !self.client.relay_permitted(0) {
+            tracing::debug!("ohttp: the first relay is excluded; no warm connection");
+            return Ok(());
+        }
         if self
             .client
             .h2_sender(&self.client.relay)
@@ -1076,15 +1082,25 @@ impl From<String> for OpenFailure {
 }
 
 /// Whether `error` of a version 2 acceptance is the anti-rollback state's own failure (an
-/// unreadable state, a storage that fails or stays contended), not a verdict on the envelope.
+/// unreadable state, a state of another network, a storage that fails or stays contended), not
+/// a verdict on the envelope. Only the host can repair any of them.
 fn is_state_failure(error: &zodl_ohttp_client::Error) -> bool {
     use zodl_ohttp_client::{Error, RollbackError};
     matches!(
         error,
         Error::Rollback(
-            RollbackError::UnreadableState | RollbackError::Storage(_) | RollbackError::Contended
+            RollbackError::UnreadableState
+                | RollbackError::OtherNetwork
+                | RollbackError::Storage(_)
+                | RollbackError::Contended
         )
     )
+}
+
+/// Whether `error` is the verifier's refusal for having no verification left in its window: a
+/// refusal that says nothing about the envelope.
+fn is_budget_refusal(error: &zodl_ohttp_client::Error) -> bool {
+    matches!(error, zodl_ohttp_client::Error::KeyConfig(detail) if detail.contains("verification budget"))
 }
 
 /// Verify a version 2 envelope `body` for `gateway_host` with the network's installation (both
@@ -1108,13 +1124,31 @@ fn open_envelope_v2(
             "version 2 settings of another network".to_owned(),
         ));
     }
-    let accepted = installation.verifier.accept(body, now).map_err(|e| {
-        if is_state_failure(&e) {
-            OpenFailure::State(e.to_string())
-        } else {
-            OpenFailure::Refused(e.to_string())
+    let state_failure = || {
+        installation
+            .state_failure
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+    };
+    let accepted = match installation.verifier.accept(body, now) {
+        Ok(accepted) => {
+            *state_failure() = None;
+            accepted
         }
-    })?;
+        Err(e) if is_state_failure(&e) => {
+            let detail = e.to_string();
+            *state_failure() = Some(detail.clone());
+            return Err(OpenFailure::State(detail));
+        }
+        // The failed writes used the verifier's budget up: still the state's failure.
+        Err(e) if is_budget_refusal(&e) => {
+            return Err(match state_failure().clone() {
+                Some(detail) => OpenFailure::State(detail),
+                None => OpenFailure::Refused(e.to_string()),
+            });
+        }
+        Err(e) => return Err(OpenFailure::Refused(e.to_string())),
+    };
     let weights_supplied = take_relay_weights_v2(networks, network, &accepted, now);
     let floor = configured_floor(networks, network)
         .max(installation.floors.pq_floor)
@@ -4004,12 +4038,10 @@ impl OhttpClient {
         // The relay's running pause (every relay's, with a list), and a relay or signed config
         // URL that is not https, fail closed before any request and without the DNS fallback.
         self.check_relay_pause()?;
+        // With every source excluded (version 2 relay weights) the order is empty: the DNS
+        // fallback is then the one source left, as when the sources are excluded during the
+        // fetch.
         let order = self.key_source_order();
-        if order.is_empty() {
-            return Err(RoundTripError::Transport(
-                "no relay to fetch the key configuration through".to_owned(),
-            ));
-        }
         let mut sources = Vec::with_capacity(order.len());
         for index in order {
             let (relay_url, _) = self.relay_at(index);
@@ -4031,7 +4063,7 @@ impl OhttpClient {
         // whose pause runs is passed over, as rate limited), then the DNS fallback. A fetch
         // failure holds no relay out of the choice of posts. With a list, each relay but the
         // last gets a bounded time, so that one that does not answer leaves time for the next.
-        let last = sources.len() - 1;
+        let last = sources.len().saturating_sub(1);
         let fetch_started = std::time::Instant::now();
         let mut relay_errs = Vec::new();
         let mut fetched = None;
@@ -4077,6 +4109,9 @@ impl OhttpClient {
                     rest = &sources[n + 1..];
                     break;
                 }
+                // The anti-rollback state refuses every source alike: no source is tried
+                // further, and the host is told it is the state.
+                Err(state @ RoundTripError::EnvelopeState(_)) => return Err(state),
                 Err(relay_err) => relay_errs.push(relay_err.rate_limited_by(Some(*index))),
             }
         }
@@ -4695,8 +4730,9 @@ impl OhttpClient {
             shared.remove(&shared_key);
         }
         drop(shared);
-        // Its prepared sender contexts are of no use any more.
-        sender_pool::discard(&self.gateway_host);
+        // Its prepared sender contexts are of no use any more; a pool of another key (a newer
+        // one loaded meanwhile) stays.
+        sender_pool::discard_if(&self.gateway_host, &refused);
     }
 
     /// [`Self::round_trip_stream_once_observed`] with the same single retry as [`Self::round_trip_observed`] when
@@ -15092,6 +15128,7 @@ pub(crate) mod tests {
             ),
             generation: 1,
             floors: settings.floors(),
+            state_failure: std::sync::Mutex::new(None),
         }
     }
 
@@ -15724,5 +15761,89 @@ pub(crate) mod tests {
         )
         .unwrap();
         assert!(!v1.relay_weights_due(not_after));
+    }
+
+    /// A storage that cannot be written, with a relay list: the first relay's valid envelope
+    /// fails on the state, which ends the fetch there (no other relay, no resolver) as the
+    /// state's failure. It stays the state's failure once the failed writes have used the
+    /// verifier's budget up.
+    #[tokio::test]
+    async fn a_state_failure_ends_the_key_fetch_and_is_reported_as_the_state() {
+        #[derive(Clone)]
+        struct WriteFails;
+        impl envelope_v2::RollbackStorage for WriteFails {
+            fn load(&self) -> Result<Option<Vec<u8>>, envelope_v2::StorageError> {
+                Ok(None)
+            }
+            fn compare_and_swap(
+                &self,
+                _: u64,
+                _: &[u8],
+            ) -> Result<envelope_v2::CasOutcome, envelope_v2::StorageError> {
+                Err(envelope_v2::StorageError("read-only".into()))
+            }
+            fn confirm(
+                &self,
+                _: u64,
+            ) -> Result<envelope_v2::CasOutcome, envelope_v2::StorageError> {
+                Err(envelope_v2::StorageError("read-only".into()))
+            }
+        }
+        envelope_v2::install(
+            Network::Testnet,
+            envelope_v2::EnvelopeV2Settings::new(
+                (V2_FIXTURE_ED25519, V2_FIXTURE_SLH_DSA),
+                None,
+                PqFloor::None,
+                0,
+            )
+            .unwrap(),
+            Box::new(WriteFails),
+        )
+        .unwrap();
+        FIXED_NOW.with(|now| now.set(Some(V2_FIXTURE_NOW)));
+        let relays = [
+            "https://state-failure-a.invalid/relay",
+            "https://state-failure-b.invalid/relay",
+        ];
+        let client = OhttpClient::new(
+            &v2_networks_over(&relays, false),
+            TESTNET_GATEWAY,
+            relays[0],
+            Dialer::Direct,
+            None,
+            SLIPSTREAM,
+        )
+        .unwrap();
+        let fetches = Arc::new(std::sync::Mutex::new(Vec::new()));
+        for relay in relays {
+            let fetches = fetches.clone();
+            serve_in_process_relay_at(&client, relay, move |_req: Request<Incoming>| {
+                fetches.lock().unwrap().push(relay);
+                async move {
+                    Response::new(Full::new(Bytes::from_static(V2_FIXTURE_KEYSET_2)).boxed())
+                }
+            })
+            .await;
+        }
+        let dns = capture_dns_queries(&client).await;
+        // More fetches than the verifier's budget of a window.
+        for attempt in 0..9 {
+            match client.key_config(true).await {
+                Err(RoundTripError::EnvelopeState(_)) => {}
+                Err(other) => panic!("attempt {attempt}: not the state's failure: {other}"),
+                Ok(_) => panic!("attempt {attempt}: a key without its state stored"),
+            }
+        }
+        assert!(
+            fetches
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|relay| *relay == relays[0]),
+            "no source is tried further"
+        );
+        assert!(dns.lock().unwrap().is_empty(), "nor a resolver");
+        uninstall_v2_fixture();
     }
 }

@@ -207,14 +207,17 @@ where
 /// `tower::Service<Uri>` that opens a TCP connection to the URI's host and port with hyper-util's
 /// `HttpConnector`, the connector tonic itself uses: every resolved address is tried, IPv6 and
 /// IPv4 raced with a 300 ms head start for the first family (happy eyeballs), so a host whose
-/// IPv6 address does not answer is still reached over IPv4; no delay on the socket, as tonic
-/// sets.
+/// IPv6 address does not answer is still reached over IPv4; the connect timeout is split over
+/// the resolved addresses, so that one address that does not answer leaves time for the next;
+/// no delay on the socket. All of it as tonic sets its own connector.
 #[derive(Clone, Debug)]
 pub(crate) struct TcpConnector(hyper_util::client::legacy::connect::HttpConnector);
 
 impl TcpConnector {
-    pub(crate) fn new() -> Self {
+    /// The connector whose attempts share `connect_timeout` (each resolved address gets its part).
+    pub(crate) fn new(connect_timeout: Duration) -> Self {
         let mut inner = hyper_util::client::legacy::connect::HttpConnector::new();
+        inner.set_connect_timeout(Some(connect_timeout));
         // The URI is `http://` (TLS is added above it), but the check is not this connector's.
         inner.enforce_http(false);
         inner.set_nodelay(true);
@@ -258,7 +261,7 @@ pub(crate) async fn connect_tls_channel(
     connect_timeout: Duration,
 ) -> Result<Channel, String> {
     let connector = GrpcConnector::tls(
-        TcpConnector::new(),
+        TcpConnector::new(connect_timeout),
         &endpoint.host,
         grpc_client_config(roots)?,
     )?;
@@ -292,10 +295,13 @@ mod tests {
             let _ = listener.accept().await;
         });
         let uri: Uri = format!("http://localhost:{port}").parse().unwrap();
-        let stream = tokio::time::timeout(Duration::from_secs(5), TcpConnector::new().call(uri))
-            .await
-            .expect("connected in time")
-            .expect("connected");
+        let stream = tokio::time::timeout(
+            Duration::from_secs(5),
+            TcpConnector::new(Duration::from_secs(5)).call(uri),
+        )
+        .await
+        .expect("connected in time")
+        .expect("connected");
         assert!(stream.nodelay().unwrap());
     }
 
