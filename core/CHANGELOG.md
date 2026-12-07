@@ -14,27 +14,46 @@ workspace.
 
 ### Added
 
-- Post-quantum OHTTP, off by default:
+- Post-quantum OHTTP (the version 2 envelope and version 2 relay weights stay off until the host
+  turns them on; the hybrid suite and its pool apply whenever a key document offers it):
   - The hybrid HPKE suite MLKEM1024-P384 (`0x0051`) is used whenever the gateway's key document
     offers it (the strongest suite offered, never one below the network's
-    `OhttpConfig::pq_floor`); requests are padded for their suite, and every post of one request
-    is sealed under the suite of its first sealing.
+    `OhttpConfig::pq_floor`); requests are padded for their suite, and every post of one request,
+    across its attempts (the freshness retry included), is sealed under the suite of its first
+    sealing or not at all.
   - `ohttp::sender_pool`: a per-process pool of prepared HPKE sender contexts per gateway key
     (hybrid suite only; 16 contexts, filled when a key is loaded and after requests use it, never
     on a timer, on low-priority background threads, at most 2 on devices of up to 4 cores and 4
-    otherwise; dropped unused after 15 minutes, discarded on a key change, zeroized, never
-    persisted; inline sealing when empty), `clear()` for the host (on going to the background),
-    and `seal_stats()` / `reset_seal_stats()`: counts and durations of the sealings for the
+    otherwise, never more than the contexts missing; taken oldest first; dropped unused once 15
+    minutes old by the monotonic or the wall clock, when the pool is next used; discarded with
+    its fill threads stopped on a key change, a classic key or a refused key; zeroized, never
+    persisted; inline sealing when empty), `clear()` for the host (on going to the background:
+    empties every pool and stops its fill threads until the next key load or request), and
+    `seal_stats()` / `reset_seal_stats()`: counts and durations of the sealings for the
     measurement of a sync burst (no request, host or transaction data); `seal_stats_json()` with
     the debug-only feature `client-trace`, for an SDK's debug FFI.
   - `ohttp::envelope_v2`: the version 2 key-configuration envelope (Ed25519 + SLH-DSA-SHA2-256s)
     with its anti-rollback state in a `RollbackStorage` the host provides
-    (`envelope_v2::install(network, EnvelopeV2Settings, storage)`). Without an installation a
-    network reads the version 1 envelope exactly as before. With one, its clients read the
-    version 2 envelope only, through the relays and then the version 2 DNS manifest and parts.
-  - CLI: the `--ohttp-config` values `pq_floor`, `signing_pubkey_v2_ed25519`,
-    `signing_pubkey_pq`, their `_next` successors, `min_signing_generation`,
-    `relay_weights_pubkey_pq` (checked, not used yet) and `envelope_v2_state`; `--ohttp-seal-stats`.
+    (`envelope_v2::install(network, EnvelopeV2Settings, storage)`, or
+    `envelope_v2::install_verifier` with the host's own verifier, one per process). Without an
+    installation a network reads the version 1 envelope exactly as before. With one, its clients
+    read the version 2 envelope only, through the relays and then the version 2 DNS manifest and
+    parts, verified on a blocking thread. `EnvelopeV2Settings::new` reads keys trimmed in either
+    case, names the field of a refused value and refuses a `min_signing_generation` above the
+    highest configured signing generation.
+  - `SlipstreamError::OhttpState`: the version 2 anti-rollback state could not be read or written
+    (an unreadable state, a failing storage); no envelope is used until the host repairs it.
+  - Version 2 relay weights (Ed25519 + ML-DSA-87, per-relay exclusion): with the network's
+    post-quantum relay weights key on its `OhttpConfig` (`envelope_v2::parse_relay_weights_pq_key`)
+    and its state loaded (`envelope_v2::relay_weights_storage_path`, `FileRelayWeightsStorage`),
+    the object every accepted version 2 envelope carries sets the relays' shares and exclusions;
+    an excluded relay gets no request, probe or key fetch while the object is valid. Without the
+    key nothing changes.
+  - CLI: the `--ohttp-config` values `pq_floor` (`pq1` only with the version 2 envelope),
+    `signing_pubkey_v2_ed25519`, `signing_pubkey_pq`, their `_next` successors,
+    `min_signing_generation`, `envelope_v2_state` and `relay_weights_pubkey_pq` (version 2 relay
+    weights, state next to `envelope_v2_state`; a key that cannot be used is reported and left
+    out); `--ohttp-seal-stats`.
 
 - `SlipstreamError::WalletBusy(error::WalletBusy)`: a wallet database operation failed because
   another connection to the same database held SQLite's lock (`SQLITE_BUSY`, extended codes such
@@ -78,9 +97,12 @@ workspace.
   and certificate signatures stay classical. Arti's TLS to Tor relays uses the process-wide
   default, so it offers X25519MLKEM768 only when Slipstream's provider is the default, which
   also changes that ClientHello.
-- `zodl-ohttp-client` is updated to 2.7.0 (with the feature `unstable-anti-rollback`): the hybrid
-  suite and the version 2 envelope; version 2 envelopes of policy version 2 (which carry a
-  version 2 relay weights object) are accepted, the object itself is not read yet.
+- `zodl-ohttp-client` is updated to 2.7.0 (with the features `unstable-anti-rollback` and
+  `unstable-relay-weights-v2`): the hybrid suite, the version 2 envelope (policy versions 1 and 2)
+  and version 2 relay weights.
+- Direct TLS gRPC connects with hyper-util's `HttpConnector`, as tonic's own connector did: the
+  addresses of a host are tried with IPv6 and IPv4 raced (happy eyeballs), so a host whose IPv6
+  address does not answer is reached over IPv4.
 - **Breaking:** `wallet_session::WalletSession::tx_set_signature` returns
   `(u64, u64, u64, u64)` (was `(u64, u64)`): the transaction count and the unreconciled
   count are followed by the count of mined transactions and the sum of their mined heights.

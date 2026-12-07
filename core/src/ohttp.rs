@@ -288,6 +288,9 @@ pub(crate) const OUTCOME_POLICY_DENIED: &str = "policy-denied";
 pub(crate) const OUTCOME_RATE_LIMITED: &str = "rate-limited";
 /// An outer 413, or a sealed request over 10 MiB that was not sent.
 pub(crate) const OUTCOME_TOO_LARGE: &str = "too-large";
+/// The version 2 anti-rollback state could not be read or written (an unreadable state, a
+/// failing storage): OHTTP of the network stays off until the host repairs it.
+pub(crate) const OUTCOME_ENVELOPE_STATE: &str = "envelope-state";
 
 /// Verified key configurations shared by every connection to the same gateway through the same
 /// relay under the same configuration, so that a new connection (a tip probe, a fetch worker, an
@@ -1009,9 +1012,50 @@ fn select_signed_key(
     })
 }
 
+/// Why an envelope was not used.
+#[derive(Debug)]
+enum OpenFailure {
+    /// The envelope does not verify or offers no usable key (another source may give one).
+    Refused(String),
+    /// The network's version 2 anti-rollback state could not be read or written: no envelope
+    /// from any source is used until the host repairs it.
+    State(String),
+}
+
+impl std::fmt::Display for OpenFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            OpenFailure::Refused(e) => f.write_str(e),
+            OpenFailure::State(e) => write!(f, "version 2 state: {e}"),
+        }
+    }
+}
+
+impl From<String> for OpenFailure {
+    fn from(e: String) -> Self {
+        OpenFailure::Refused(e)
+    }
+}
+
+/// Whether `error` of a version 2 acceptance is the anti-rollback state's own failure (an
+/// unreadable state, a storage that fails or stays contended), not a verdict on the envelope.
+fn is_state_failure(error: &zodl_ohttp_client::Error) -> bool {
+    use zodl_ohttp_client::{Error, RollbackError};
+    matches!(
+        error,
+        Error::Rollback(
+            RollbackError::UnreadableState | RollbackError::Storage(_) | RollbackError::Contended
+        )
+    )
+}
+
 /// Verify a version 2 envelope `body` for `gateway_host` with the network's installation (both
 /// signatures, the anti-rollback state, persisted before this returns) and pick the key out of
-/// it, under the highest of the configured, compiled and signed post-quantum floors.
+/// it, under the highest of the configured, compiled and signed post-quantum floors. When the
+/// network's configuration has the post-quantum relay weights key, the version 2 relay weights
+/// object the envelope carries (policy version 2) is handed to it, checked on its own; whatever
+/// becomes of the object, the envelope's key stands. Blocking (the state's storage I/O): the
+/// async callers run it on a blocking thread.
 fn open_envelope_v2(
     installation: &envelope_v2::Installation,
     networks: &OhttpNetworks,
@@ -1019,25 +1063,62 @@ fn open_envelope_v2(
     body: &[u8],
     gateway_host: &str,
     now: u64,
-) -> Result<CachedKey, String> {
+) -> Result<CachedKey, OpenFailure> {
     let network = gateway_network(networks, gateway_host)?;
     if installation.verifier.network() != network {
-        return Err("version 2 settings of another network".to_owned());
+        return Err(OpenFailure::Refused(
+            "version 2 settings of another network".to_owned(),
+        ));
     }
-    let accepted = installation
-        .verifier
-        .accept(body, now)
-        .map_err(|e| e.to_string())?;
+    let accepted = installation.verifier.accept(body, now).map_err(|e| {
+        if is_state_failure(&e) {
+            OpenFailure::State(e.to_string())
+        } else {
+            OpenFailure::Refused(e.to_string())
+        }
+    })?;
+    take_relay_weights_v2(networks, network, &accepted, now);
     let floor = configured_floor(networks, network)
         .max(installation.floors.pq_floor)
         .max(accepted.floor());
     let config = SuiteKeyConfig::select_with(accepted.configs(), &profile.key_selection, floor)
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| OpenFailure::Refused(e.to_string()))?;
     Ok(CachedKey {
         config,
         floor,
         not_after: accepted.not_after(),
     })
+}
+
+/// The version 2 relay weights object of the accepted envelope `accepted`, taken by the
+/// network's configuration when it has the post-quantum relay weights key (version 2 relay
+/// weights on); nothing otherwise. Its shares and exclusions apply to every relay choice of the
+/// process for that configuration at once, and it is kept in the host's relay weights storage.
+/// A refused object changes nothing (logged by kind, never a value).
+fn take_relay_weights_v2(
+    networks: &OhttpNetworks,
+    network: Network,
+    accepted: &zodl_ohttp_client::AcceptedEnvelopeV2,
+    now: u64,
+) {
+    let Some(config) = networks
+        .get(network)
+        .filter(|config| config.relay_weights_pq_key().is_some())
+    else {
+        return;
+    };
+    match config.take_relay_weights_v2_from_envelope_v2_for(network, accepted, now) {
+        Ok(_) => tracing::debug!(
+            network = network.as_str(),
+            "ohttp: version 2 relay weights taken"
+        ),
+        Err(zodl_ohttp_client::RelayWeightsV2Refused::Absent) => {}
+        Err(refused) => tracing::debug!(
+            network = network.as_str(),
+            refused = ?refused,
+            "ohttp: version 2 relay weights object not taken"
+        ),
+    }
 }
 
 /// The DoH query URL for `resolver` and the TXT record `name`, in the form of
@@ -1373,7 +1454,11 @@ impl OuterAnswer for RelayStream {
 /// the relay's running pause, is the relay's back-off signal, not a relay that could not deliver:
 /// the client waits instead of asking the resolvers.
 fn relay_failure_has_dns_fallback(err: &RoundTripError) -> bool {
-    !matches!(err, RoundTripError::RateLimited { .. })
+    // A broken version 2 state refuses the envelope from DNS too.
+    !matches!(
+        err,
+        RoundTripError::RateLimited { .. } | RoundTripError::EnvelopeState(_)
+    )
 }
 
 /// The headers of a DoH query: the client's fixed key-fetch headers (`Accept-Encoding`,
@@ -1634,6 +1719,7 @@ impl RequestHealth {
             RoundTripError::Transport(_) => {
                 classified.unwrap_or(HealthOutcome::TransportUnavailable)
             }
+            RoundTripError::EnvelopeState(_) => HealthOutcome::ConfigurationFailure,
         };
         self.finish(outcome, stage);
     }
@@ -1800,6 +1886,10 @@ enum RoundTripError {
     /// at it, or its opened body is longer than the caller allowed (gRPC `RESOURCE_EXHAUSTED`,
     /// not retried). The request had been sent.
     ResponseTooLarge(String),
+    /// The network's version 2 anti-rollback state could not be read or written (an unreadable
+    /// state, a failing storage): no envelope is used until the host repairs it (gRPC
+    /// `UNAVAILABLE`, marked [`OUTCOME_ENVELOPE_STATE`]; `SlipstreamError::OhttpState`).
+    EnvelopeState(String),
 }
 
 impl From<RoundTripError> for crate::error::SlipstreamError {
@@ -1811,6 +1901,7 @@ impl From<RoundTripError> for crate::error::SlipstreamError {
             RoundTripError::TooLarge(detail) | RoundTripError::ResponseTooLarge(detail) => {
                 Self::RequestTooLarge(detail)
             }
+            RoundTripError::EnvelopeState(detail) => Self::OhttpState(detail),
         }
     }
 }
@@ -1853,6 +1944,7 @@ impl std::fmt::Display for RoundTripError {
             RoundTripError::Transport(e)
             | RoundTripError::TooLarge(e)
             | RoundTripError::ResponseTooLarge(e) => f.write_str(e),
+            RoundTripError::EnvelopeState(e) => write!(f, "OHTTP version 2 state: {e}"),
             RoundTripError::Decode(e) => write!(f, "bhttp decode: {e}"),
             RoundTripError::RateLimited { detail, .. } => f.write_str(detail),
         }
@@ -2025,7 +2117,9 @@ where
     RF: Future<Output = ()>,
 {
     let key = CachedKey::classic(key, u64::MAX);
-    run_exchange_chunked_observed(&key, "gateway.invalid", request, post, drop_key, None).await
+    let pin = std::sync::Mutex::new(SuitePin::new());
+    run_exchange_chunked_observed(&key, "gateway.invalid", request, &pin, post, drop_key, None)
+        .await
 }
 
 /// The relay POST loop for chunked OHTTP. Returns the decoder and the relay's answer (buffered
@@ -2049,6 +2143,7 @@ async fn run_exchange_chunked_observed<A, P, PF, R, RF>(
     key: &CachedKey,
     gateway_host: &str,
     request: &BhttpRequest,
+    pin: &std::sync::Mutex<SuitePin>,
     mut post: P,
     drop_key: R,
     health: Option<&RequestHealth>,
@@ -2064,9 +2159,9 @@ where
         health.boundary(HealthStage::Connection);
     }
     let mut resent = false;
-    // The suite of the request's first sealing: a later post of it is sealed under the same suite
-    // or not sent.
-    let mut pin = SuitePin::new();
+    // `pin` holds the suite of the request's first sealing, across every post of it and across
+    // its attempts (the freshness retry included, which may run under a key fetched afresh): a
+    // later post is sealed under the same suite or not sent.
     let (opener, answer) = loop {
         // Padded for the key's suite (a hybrid request pads less, so that it is as long on the
         // wire as a classic one of its size class).
@@ -2090,15 +2185,18 @@ where
         })?;
         // A prepared sender context of the gateway's pool when it has one (the hybrid suite),
         // else inline; both under the key's floor and the request's pin.
-        let (sealed, opener) =
-            sender_pool::seal(gateway_host, &key.config, key.floor, &mut pin, &encoded).map_err(
-                |e| {
-                    if let Some(health) = health {
-                        health.classify(HealthOutcome::ConfigurationFailure);
-                    }
-                    RoundTripError::Transport(e.to_string())
-                },
-            )?;
+        let sealed = {
+            let mut pin = pin
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            sender_pool::seal(gateway_host, &key.config, key.floor, &mut pin, &encoded)
+        };
+        let (sealed, opener) = sealed.map_err(|e| {
+            if let Some(health) = health {
+                health.classify(HealthOutcome::ConfigurationFailure);
+            }
+            RoundTripError::Transport(e.to_string())
+        })?;
         check_size(sealed.len(), Some(GATEWAY_MAX_ENCAPSULATED_REQUEST_BYTES))
             .map_err(|e| RoundTripError::TooLarge(format!("sealed request not sent: {e}")))?;
         match post(sealed).await {
@@ -3424,6 +3522,49 @@ impl OhttpClient {
         Some((index, probe))
     }
 
+    /// The configuration of this client's gateway when it has version 2 relay weights on (the
+    /// post-quantum relay weights key), else `None`.
+    fn weights_v2_config(&self) -> Option<&OhttpConfig> {
+        gateway_network(&self.ohttp, &self.gateway_host)
+            .ok()
+            .and_then(|network| self.ohttp.get(network))
+            .filter(|config| config.relay_weights_pq_key().is_some())
+    }
+
+    /// Whether relay `index` may be sent to now: always, unless version 2 relay weights are on
+    /// and a valid object excludes it (`OhttpConfig::relay_permitted`). Checked right before a
+    /// post or a key fetch uses a relay chosen earlier.
+    fn relay_permitted(&self, index: usize) -> bool {
+        self.weights_v2_config()
+            .is_none_or(|config| config.relay_permitted(self.relay_at(index).0))
+    }
+
+    /// The relays to fetch the signed key configuration through, as indexes of
+    /// [`Self::relay_at`], in the order to try them: list order; with version 2 relay weights
+    /// on, the configuration's envelope sources instead (`OhttpConfig::signed_config_sources`:
+    /// none through an excluded relay, the first drawn among the relays above weight 0, relays
+    /// of weight 0 last), each named by its first relay.
+    fn key_source_order(&self) -> Vec<usize> {
+        let all = || (0..self.relay_count()).collect::<Vec<_>>();
+        let Some(config) = self.weights_v2_config() else {
+            return all();
+        };
+        match config.signed_config_sources(self.profile.signed_config_url) {
+            Ok(sources) => sources
+                .iter()
+                .filter_map(|source| {
+                    let first = source.relay_urls.first()?;
+                    (0..self.relay_count()).find(|&i| self.relay_at(i).0 == first)
+                })
+                .collect(),
+            // A list whose relays all give one envelope URL: the relays not excluded, in order.
+            Err(_) => all()
+                .into_iter()
+                .filter(|&i| self.relay_permitted(i))
+                .collect(),
+        }
+    }
+
     /// What is left of the `Retry-After` pause of relay `index`, if one runs.
     fn relay_paused(&self, index: usize) -> Option<Duration> {
         RelayBackoff::global().remaining(&self.pause_key(self.relay_at(index).0))
@@ -3450,8 +3591,10 @@ impl OhttpClient {
     /// stays out until its window ends (`RELAY_PROBE_WINDOW`, 30 s), which only moves load.
     fn relay_for_post(&self, pick: &RelayPick) -> Result<(usize, RelayProbe), HttpsError> {
         let (index, probe) = match pick.take_next() {
-            Some(next) => next,
-            None => {
+            // A relay set earlier (a move or the resend) is checked again against the version 2
+            // relay weights in force now: one excluded since then takes nothing.
+            Some(next) if self.relay_permitted(next.0) => next,
+            _ => {
                 if let Some((index, wait)) = self.shortest_pause() {
                     pick.note_last(index);
                     return Err(HttpsError::RelayPaused(relay_pause_message(wait)));
@@ -3727,8 +3870,14 @@ impl OhttpClient {
         // The relay's running pause (every relay's, with a list), and a relay or signed config
         // URL that is not https, fail closed before any request and without the DNS fallback.
         self.check_relay_pause()?;
-        let mut sources = Vec::with_capacity(self.relay_count());
-        for index in 0..self.relay_count() {
+        let order = self.key_source_order();
+        if order.is_empty() {
+            return Err(RoundTripError::Transport(
+                "no relay to fetch the key configuration through".to_owned(),
+            ));
+        }
+        let mut sources = Vec::with_capacity(order.len());
+        for index in order {
             let (relay_url, _) = self.relay_at(index);
             parse_https(relay_url).map_err(RoundTripError::Transport)?;
             let mut signed_config_url_str =
@@ -3752,6 +3901,10 @@ impl OhttpClient {
         let mut relay_errs = Vec::new();
         let mut fetched = None;
         for (n, (index, target)) in sources.iter().enumerate() {
+            // Excluded since the order was taken (a version 2 relay weights object): skipped.
+            if !self.relay_permitted(*index) {
+                continue;
+            }
             if let Some(wait) = self.relay_paused(*index) {
                 relay_errs.push(RoundTripError::RateLimited {
                     detail: relay_pause_message(wait),
@@ -3797,6 +3950,12 @@ impl OhttpClient {
                 // The error of the first relay, or with a list the first that has the DNS
                 // fallback: a relay that paused the client does not keep it from the resolvers
                 // when another relay could not deliver.
+                if relay_errs.is_empty() {
+                    // Every source was excluded while the fetch ran.
+                    relay_errs.push(RoundTripError::Transport(
+                        "no relay left to fetch the key configuration through".to_owned(),
+                    ));
+                }
                 let position = relay_errs
                     .iter()
                     .position(relay_failure_has_dns_fallback)
@@ -3824,18 +3983,31 @@ impl OhttpClient {
     }
 
     /// The signed envelope `body` verified the way this client reads envelopes (version 2 when
-    /// its network has an installation, else version 1), and its key.
-    fn open_envelope(&self, body: &[u8], now: u64) -> Result<CachedKey, String> {
+    /// its network has an installation, else version 1), and its key. A version 2 envelope is
+    /// verified on a blocking thread: its anti-rollback state does file I/O (a lock, a write and
+    /// syncs) that must not stall the runtime's workers.
+    async fn open_envelope(&self, body: Vec<u8>, now: u64) -> Result<CachedKey, OpenFailure> {
         match &self.envelope_v2 {
-            Some(installation) => open_envelope_v2(
-                installation,
-                &self.ohttp,
-                &self.profile,
-                body,
-                &self.gateway_host,
-                now,
-            ),
-            None => open_signed_keys(&self.ohttp, &self.profile, body, &self.gateway_host, now),
+            Some(installation) => {
+                let installation = Arc::clone(installation);
+                let networks = self.ohttp.clone();
+                let profile = self.profile;
+                let gateway_host = self.gateway_host.clone();
+                tokio::task::spawn_blocking(move || {
+                    open_envelope_v2(
+                        &installation,
+                        &networks,
+                        &profile,
+                        &body,
+                        &gateway_host,
+                        now,
+                    )
+                })
+                .await
+                .map_err(|e| OpenFailure::Refused(format!("verification task: {e}")))?
+            }
+            None => open_signed_keys(&self.ohttp, &self.profile, &body, &self.gateway_host, now)
+                .map_err(OpenFailure::Refused),
         }
     }
 
@@ -3908,11 +4080,16 @@ impl OhttpClient {
         }
 
         let now = unix_now().map_err(RoundTripError::Transport)?;
-        let cfg = self.open_envelope(&answer.body, now).map_err(|e| {
+        let cfg = self.open_envelope(answer.body, now).await.map_err(|e| {
             if let Some(health) = health {
                 health.classify(HealthOutcome::ConfigurationFailure);
             }
-            RoundTripError::Transport(format!("relay envelope verification failed: {e}"))
+            match e {
+                OpenFailure::State(e) => RoundTripError::EnvelopeState(e),
+                OpenFailure::Refused(e) => {
+                    RoundTripError::Transport(format!("relay envelope verification failed: {e}"))
+                }
+            }
         })?;
         tracing::debug!("ohttp: key config fetched and verified from relay");
         Ok(cfg)
@@ -4029,7 +4206,7 @@ impl OhttpClient {
         let manifest_name = envelope_v2_manifest_name(&dns_name);
         for resolver in DOH_RESOLVERS {
             self.check_relay_pause()?;
-            let dns_result = async {
+            let dns_result: Result<CachedKey, OpenFailure> = async {
                 let body = self
                     .fetch_dns_key_config(&doh_txt_query_url(resolver, &manifest_name), health)
                     .await?;
@@ -4047,8 +4224,7 @@ impl OhttpClient {
                 let envelope = manifest
                     .assemble_from_doh_json(&parts)
                     .map_err(|e| format!("parts: {e}"))?;
-                self.open_envelope(&envelope, unix_now()?)
-                    .map_err(|e| format!("verification failed: {e}"))
+                self.open_envelope(envelope, unix_now()?).await
             }
             .await;
             match dns_result {
@@ -4056,6 +4232,8 @@ impl OhttpClient {
                     tracing::info!(resolver = %resolver, "ohttp: v2 key config fetched and verified from DNS");
                     return Ok(cfg);
                 }
+                // The state refuses every source alike.
+                Err(OpenFailure::State(e)) => return Err(RoundTripError::EnvelopeState(e)),
                 Err(e) => {
                     tracing::debug!(resolver = %resolver, err = %e, "ohttp: v2 DNS resolver failed");
                 }
@@ -4242,8 +4420,18 @@ impl OhttpClient {
         D: Fn(),
     {
         let dispatch = once_dispatch(on_dispatch);
+        // One suite pin for the request, across both attempts.
+        let pin = std::sync::Mutex::new(SuitePin::new());
         let result = with_freshness_retry(
-            || self.round_trip_once_observed(request, max_response_bytes, &dispatch, Some(&health)),
+            || {
+                self.round_trip_once_observed(
+                    request,
+                    max_response_bytes,
+                    &dispatch,
+                    &pin,
+                    Some(&health),
+                )
+            },
             |r: &BhttpResponse| zodl_ohttp_client::freshness::is_rejection(r.status, &r.headers),
         )
         .await;
@@ -4283,6 +4471,7 @@ impl OhttpClient {
         request: &BhttpRequest,
         max_response_bytes: Option<usize>,
         on_dispatch: &D,
+        pin: &std::sync::Mutex<SuitePin>,
         health: Option<&RequestHealth>,
     ) -> Result<BhttpResponse, RoundTripError>
     where
@@ -4301,6 +4490,7 @@ impl OhttpClient {
             &key,
             &self.gateway_host,
             request,
+            pin,
             move |body| this.post_sealed_observed(body, guard, on_dispatch, health, pick),
             move || this.drop_refused_key(refused),
             health,
@@ -4371,9 +4561,18 @@ impl OhttpClient {
         D: Fn(),
     {
         let dispatch = once_dispatch(on_dispatch);
+        // One suite pin for the request, across both attempts.
+        let pin = std::sync::Mutex::new(SuitePin::new());
         // A refused first attempt is dropped (its decoding task ends with the receiver).
         let result = with_freshness_retry(
-            || self.round_trip_stream_once_observed(request.clone(), &dispatch, Some(&health)),
+            || {
+                self.round_trip_stream_once_observed(
+                    request.clone(),
+                    &dispatch,
+                    &pin,
+                    Some(&health),
+                )
+            },
             |(status, headers, _): &(u16, HeaderMap, EventStream)| {
                 let fields: Vec<(&[u8], &[u8])> = headers
                     .iter()
@@ -4455,6 +4654,7 @@ impl OhttpClient {
         &self,
         request: BhttpRequest,
         on_dispatch: &D,
+        pin: &std::sync::Mutex<SuitePin>,
         health: Option<&RequestHealth>,
     ) -> Result<(u16, HeaderMap, EventStream), RoundTripError>
     where
@@ -4473,6 +4673,7 @@ impl OhttpClient {
             &key,
             &self.gateway_host,
             &request,
+            pin,
             move |body| this.post_sealed_stream(body, on_dispatch, head_wait, pick),
             move || this.drop_refused_key(refused),
             health,
@@ -4578,6 +4779,14 @@ impl OhttpClient {
             Ok(Err(RoundTripError::Transport(e))) => {
                 tracing::warn!(path = %path, err = %e, "ohttp: round trip failed");
                 return grpc_error(GRPC_UNAVAILABLE, &format!("ohttp: {e}"));
+            }
+            Ok(Err(RoundTripError::EnvelopeState(e))) => {
+                tracing::warn!(path = %path, err = %e, "ohttp: version 2 state unusable");
+                return grpc_error_with(
+                    GRPC_UNAVAILABLE,
+                    &format!("ohttp: version 2 state: {e}"),
+                    Some(OUTCOME_ENVELOPE_STATE),
+                );
             }
             Ok(Err(RoundTripError::RateLimited {
                 detail,
@@ -9272,6 +9481,66 @@ pub(crate) mod tests {
         .await
         .expect("a chunked 200 is handed back unread");
         assert_eq!(answer.status, StatusCode::OK);
+    }
+
+    /// The suite pin is the request's, not the attempt's: an attempt sealed hybrid pins the
+    /// request, and a later attempt of it under a classic key fetched afresh (the freshness
+    /// retry) is not sealed, so nothing goes out classic.
+    #[tokio::test]
+    async fn one_pin_holds_across_the_attempts_of_a_request() {
+        fn ok() -> RelayStream {
+            RelayStream {
+                status: StatusCode::OK,
+                content_type: Some(CONTENT_TYPE_CHUNKED_RES.to_string()),
+                retry_after: None,
+                body: Full::new(Bytes::from_static(b"x"))
+                    .map_err(|never: Infallible| match never {})
+                    .boxed(),
+                activity: None,
+                relay: None,
+            }
+        }
+        let host = "pin-across-attempts.test";
+        let pin = std::sync::Mutex::new(SuitePin::new());
+        let hybrid = CachedKey {
+            config: sender_pool::tests::hybrid_config(21),
+            floor: PqFloor::None,
+            not_after: u64::MAX,
+        };
+        run_exchange_chunked_observed(
+            &hybrid,
+            host,
+            &test_request(),
+            &pin,
+            |_sealed| async { Ok::<_, HttpsError>(ok()) },
+            || async {},
+            None,
+        )
+        .await
+        .expect("the first attempt is sealed hybrid");
+        let classic = CachedKey::classic(test_key(), u64::MAX);
+        let posted = std::sync::atomic::AtomicBool::new(false);
+        let err = run_exchange_chunked_observed(
+            &classic,
+            host,
+            &test_request(),
+            &pin,
+            |_sealed| {
+                posted.store(true, std::sync::atomic::Ordering::SeqCst);
+                async { Ok::<_, HttpsError>(ok()) }
+            },
+            || async {},
+            None,
+        )
+        .await
+        .err()
+        .expect("the second attempt is refused");
+        assert!(matches!(err, RoundTripError::Transport(_)), "{err:?}");
+        assert!(
+            !posted.load(std::sync::atomic::Ordering::SeqCst),
+            "nothing was posted"
+        );
+        sender_pool::discard(host);
     }
 
     /// Chunked OHTTP streaming test: verify that the first gRPC message frame is received
@@ -14415,7 +14684,10 @@ pub(crate) mod tests {
             let json = testnet_envelope_signed_now(&document);
             let key = open_signed_keys(&networks, &SLIPSTREAM, &json, testnet_gateway(), now)
                 .expect("verified");
-            assert_eq!(key.config.suite(), Suite::MlKem1024P384HkdfSha384Aes256Gcm);
+            assert_eq!(
+                key.config.suite(),
+                zodl_ohttp_client::Suite::MlKem1024P384HkdfSha384Aes256Gcm
+            );
             assert_eq!(key.key_id(), 2);
             assert_eq!(key.floor, PqFloor::None);
         }
@@ -14438,7 +14710,10 @@ pub(crate) mod tests {
         let both = testnet_envelope_signed_now(&[classic, hybrid].concat());
         let key = open_signed_keys(&pq1, &SLIPSTREAM, &both, testnet_gateway(), now)
             .expect("hybrid under pq1");
-        assert_eq!(key.config.suite(), Suite::MlKem1024P384HkdfSha384Aes256Gcm);
+        assert_eq!(
+            key.config.suite(),
+            zodl_ohttp_client::Suite::MlKem1024P384HkdfSha384Aes256Gcm
+        );
         assert_eq!(key.floor, PqFloor::Pq1);
     }
 
@@ -14518,6 +14793,299 @@ pub(crate) mod tests {
             client.h2_pool.lock().await.insert(key, sender);
         }
         queries
+    }
+
+    // ── Version 2 envelopes signed once with synthetic test keys ───────────────────────────
+    //
+    // `testdata/envelope-v2-*.bin` were signed once with the gateway's signer at a fixed time
+    // (`V2_FIXTURE_T`), with test seeds only: testnet, signing generation 1, floor `pq1`, the
+    // classic key 1 and the hybrid key 9; key-set generations 2, 1 and 3, the last of policy
+    // version 2 carrying a version 2 relay weights object for `V2_FIXTURE_RELAYS` (weights
+    // `[100, 0]`, the second relay excluded), signed with the test weights keys. They are
+    // verified at `V2_FIXTURE_NOW`, inside their validity.
+
+    const V2_FIXTURE_T: u64 = 1_800_000_000;
+    const V2_FIXTURE_NOW: u64 = V2_FIXTURE_T + 60;
+    const V2_FIXTURE_NOT_AFTER: u64 = 1_800_021_300;
+    const V2_FIXTURE_ED25519: &str =
+        "ed25519:1:48075a597e721a156e2e0799de5cc0c5324dc6e7eaf1cdd46250868ec53215dd";
+    const V2_FIXTURE_SLH_DSA: &str = "slh-dsa-sha2-256s:1:3434343434343434343434343434343434343434343434343434343434343434533f57c78fa2b6b59f8b2aa4fe8a4c826a78281aeed1896942e5d001aaac89ea";
+    const V2_FIXTURE_KEYSET_2: &[u8] = include_bytes!("ohttp/testdata/envelope-v2-keyset2.bin");
+    const V2_FIXTURE_KEYSET_1: &[u8] = include_bytes!("ohttp/testdata/envelope-v2-keyset1.bin");
+    const V2_FIXTURE_WEIGHTS: &[u8] =
+        include_bytes!("ohttp/testdata/envelope-v2-keyset3-weights.bin");
+    const V2_FIXTURE_RELAYS: [&str; 2] = [
+        "https://relay-a-v2.example/relay",
+        "https://relay-b-v2.example/relay",
+    ];
+    const V2_FIXTURE_WEIGHTS_ED25519: &str =
+        "db995fe25169d141cab9bbba92baa01f9f2e1ece7df4cb2ac05190f37fcc1f9d";
+    const V2_FIXTURE_WEIGHTS_ML_DSA: &str =
+        include_str!("ohttp/testdata/relay-weights-v2-test-mldsa87.txt");
+
+    /// The testnet configuration of the fixtures' relays; with `weights_v2`, the test relay
+    /// weights keys (Ed25519 and the post-quantum key: version 2 relay weights on).
+    fn v2_fixture_networks(weights_v2: bool) -> OhttpNetworks {
+        let mut config = OhttpConfig::new(OhttpConfigParams {
+            gateway_host: TESTNET_GATEWAY,
+            relay_url: &V2_FIXTURE_RELAYS.join(","),
+            keys_dns_name: TESTNET_KEYS_DNS_NAME,
+            signing_pubkey: TESTNET_SIGNING_KEY,
+        })
+        .expect("a relay list");
+        if weights_v2 {
+            let (generation, key) =
+                envelope_v2::parse_relay_weights_pq_key(V2_FIXTURE_WEIGHTS_ML_DSA)
+                    .unwrap()
+                    .expect("a key");
+            config = config
+                .with_relay_weights_key(V2_FIXTURE_WEIGHTS_ED25519)
+                .unwrap()
+                .with_relay_weights_pq_key(generation, &key)
+                .unwrap();
+        }
+        OhttpNetworks::new(None, Some(config)).expect("one network")
+    }
+
+    /// An installation of the fixtures' signing pair over `storage`, floor `none` (the
+    /// envelopes sign `pq1`).
+    fn v2_fixture_installation(
+        storage: Box<dyn envelope_v2::RollbackStorage>,
+    ) -> envelope_v2::Installation {
+        let settings = envelope_v2::EnvelopeV2Settings::new(
+            (V2_FIXTURE_ED25519, V2_FIXTURE_SLH_DSA),
+            None,
+            PqFloor::None,
+            0,
+        )
+        .unwrap();
+        let rollback = Arc::new(zodl_ohttp_client::AntiRollback::new(
+            Network::Testnet,
+            settings.floors(),
+            storage,
+        ));
+        let keys =
+            zodl_ohttp_client::EnvelopeV2Keys::new(&[(V2_FIXTURE_ED25519, V2_FIXTURE_SLH_DSA)])
+                .unwrap();
+        envelope_v2::Installation {
+            verifier: Arc::new(
+                zodl_ohttp_client::EnvelopeV2Verifier::new(Network::Testnet, keys, rollback)
+                    .unwrap(),
+            ),
+            generation: 1,
+            floors: settings.floors(),
+        }
+    }
+
+    fn open_v2_fixture(
+        installation: &envelope_v2::Installation,
+        networks: &OhttpNetworks,
+        body: &[u8],
+    ) -> Result<CachedKey, OpenFailure> {
+        open_envelope_v2(
+            installation,
+            networks,
+            &SLIPSTREAM,
+            body,
+            TESTNET_GATEWAY,
+            V2_FIXTURE_NOW,
+        )
+    }
+
+    /// A valid version 2 envelope: its hybrid key under the highest floor (the signed `pq1`),
+    /// valid until the envelope ends, and the anti-rollback state stored before the key is
+    /// handed out.
+    #[test]
+    fn a_version_2_envelope_gives_its_hybrid_key_and_stores_the_state_first() {
+        let storage = envelope_v2::tests::MemoryStorage::default();
+        let installation = v2_fixture_installation(Box::new(storage.clone()));
+        let key = open_v2_fixture(
+            &installation,
+            &v2_fixture_networks(false),
+            V2_FIXTURE_KEYSET_2,
+        )
+        .expect("accepted");
+        assert_eq!(
+            key.config.suite(),
+            zodl_ohttp_client::Suite::MlKem1024P384HkdfSha384Aes256Gcm
+        );
+        assert_eq!(key.key_id(), 9);
+        assert_eq!(key.floor, PqFloor::Pq1);
+        assert_eq!(key.not_after, V2_FIXTURE_NOT_AFTER);
+        assert!(storage.0.lock().unwrap().is_some(), "state stored");
+        // Outside its validity the same envelope is refused.
+        assert!(matches!(
+            open_envelope_v2(
+                &installation,
+                &v2_fixture_networks(false),
+                &SLIPSTREAM,
+                V2_FIXTURE_KEYSET_2,
+                TESTNET_GATEWAY,
+                V2_FIXTURE_NOT_AFTER + 3_600,
+            ),
+            Err(OpenFailure::Refused(_))
+        ));
+    }
+
+    /// After a newer key set, an older one is refused (a rollback), also by a new verifier
+    /// over the same stored state (a restart); neither is a failure of the state itself.
+    #[test]
+    fn an_older_key_set_is_refused_across_a_restart() {
+        let storage = envelope_v2::tests::MemoryStorage::default();
+        let networks = v2_fixture_networks(false);
+        let first = v2_fixture_installation(Box::new(storage.clone()));
+        open_v2_fixture(&first, &networks, V2_FIXTURE_KEYSET_2).expect("newer");
+        assert!(matches!(
+            open_v2_fixture(&first, &networks, V2_FIXTURE_KEYSET_1),
+            Err(OpenFailure::Refused(e)) if e.contains("older")
+        ));
+        let restarted = v2_fixture_installation(Box::new(storage));
+        assert!(matches!(
+            open_v2_fixture(&restarted, &networks, V2_FIXTURE_KEYSET_1),
+            Err(OpenFailure::Refused(_))
+        ));
+        open_v2_fixture(&restarted, &networks, V2_FIXTURE_KEYSET_2).expect("the same again");
+    }
+
+    /// A storage that fails, or that holds no readable state, is the state's failure: typed
+    /// apart from a refused envelope (`RoundTripError::EnvelopeState`, `OhttpState`).
+    #[test]
+    fn a_failing_or_unreadable_state_is_a_state_failure() {
+        #[derive(Clone)]
+        struct Failing;
+        impl envelope_v2::RollbackStorage for Failing {
+            fn load(&self) -> Result<Option<Vec<u8>>, envelope_v2::StorageError> {
+                Err(envelope_v2::StorageError("unavailable".into()))
+            }
+            fn compare_and_swap(
+                &self,
+                _: u64,
+                _: &[u8],
+            ) -> Result<envelope_v2::CasOutcome, envelope_v2::StorageError> {
+                Err(envelope_v2::StorageError("unavailable".into()))
+            }
+            fn confirm(
+                &self,
+                _: u64,
+            ) -> Result<envelope_v2::CasOutcome, envelope_v2::StorageError> {
+                Err(envelope_v2::StorageError("unavailable".into()))
+            }
+        }
+        let networks = v2_fixture_networks(false);
+        assert!(matches!(
+            open_v2_fixture(
+                &v2_fixture_installation(Box::new(Failing)),
+                &networks,
+                V2_FIXTURE_KEYSET_2
+            ),
+            Err(OpenFailure::State(_))
+        ));
+        let damaged = envelope_v2::tests::MemoryStorage(Arc::new(std::sync::Mutex::new(Some(
+            b"not a state".to_vec(),
+        ))));
+        assert!(matches!(
+            open_v2_fixture(
+                &v2_fixture_installation(Box::new(damaged)),
+                &networks,
+                V2_FIXTURE_KEYSET_2
+            ),
+            Err(OpenFailure::State(_))
+        ));
+        assert!(!relay_failure_has_dns_fallback(
+            &RoundTripError::EnvelopeState("x".into())
+        ));
+    }
+
+    /// A policy version 2 envelope hands its relay weights object to a configuration with the
+    /// post-quantum relay weights key: its exclusion applies at once. Without the key the object
+    /// is not read and every relay stays in; the envelope's key stands either way.
+    #[test]
+    fn a_policy_2_envelope_sets_the_relay_weights_of_a_configuration_with_the_key() {
+        let storage = envelope_v2::tests::MemoryStorage::default();
+        let installation = v2_fixture_installation(Box::new(storage));
+        let without = v2_fixture_networks(false);
+        open_v2_fixture(&installation, &without, V2_FIXTURE_WEIGHTS).expect("accepted");
+        let config = without.get(Network::Testnet).unwrap();
+        assert_eq!(
+            config.excluded_relays_at(V2_FIXTURE_NOW),
+            vec![false, false]
+        );
+
+        let storage = envelope_v2::tests::MemoryStorage::default();
+        let installation = v2_fixture_installation(Box::new(storage));
+        let with = v2_fixture_networks(true);
+        let key = open_v2_fixture(&installation, &with, V2_FIXTURE_WEIGHTS).expect("accepted");
+        assert_eq!(key.key_id(), 9);
+        let config = with.get(Network::Testnet).unwrap();
+        assert_eq!(config.excluded_relays_at(V2_FIXTURE_NOW), vec![false, true]);
+        // A configuration with another post-quantum key generation refuses the object: nothing
+        // is excluded, and the envelope still gives its key.
+        let (_, key_hex) = envelope_v2::parse_relay_weights_pq_key(V2_FIXTURE_WEIGHTS_ML_DSA)
+            .unwrap()
+            .unwrap();
+        let other = OhttpNetworks::new(
+            None,
+            Some(
+                OhttpConfig::new(OhttpConfigParams {
+                    gateway_host: TESTNET_GATEWAY,
+                    relay_url: &V2_FIXTURE_RELAYS.join(","),
+                    keys_dns_name: TESTNET_KEYS_DNS_NAME,
+                    signing_pubkey: TESTNET_SIGNING_KEY,
+                })
+                .unwrap()
+                .with_relay_weights_key(V2_FIXTURE_WEIGHTS_ED25519)
+                .unwrap()
+                .with_relay_weights_pq_key(2, &key_hex)
+                .unwrap(),
+            ),
+        )
+        .unwrap();
+        let installation =
+            v2_fixture_installation(Box::new(envelope_v2::tests::MemoryStorage::default()));
+        open_v2_fixture(&installation, &other, V2_FIXTURE_WEIGHTS).expect("accepted");
+        assert_eq!(
+            other
+                .get(Network::Testnet)
+                .unwrap()
+                .excluded_relays_at(V2_FIXTURE_NOW),
+            vec![false, false]
+        );
+    }
+
+    /// The DNS parts of a version 2 envelope (a manifest and immutable parts) assemble to the
+    /// same bytes, which verify as the relay's do.
+    #[test]
+    fn a_version_2_envelope_from_its_dns_parts_verifies_as_from_the_relay() {
+        use base64::Engine as _;
+        use sha2::Digest as _;
+        let text = base64::engine::general_purpose::STANDARD.encode(V2_FIXTURE_KEYSET_2);
+        let chunks: Vec<&str> = text
+            .as_bytes()
+            .chunks(3_900)
+            .map(|c| std::str::from_utf8(c).unwrap())
+            .collect();
+        let digest = hex::encode(sha2::Sha256::digest(text.as_bytes()));
+        let manifest = EnvelopeV2Manifest::parse(
+            &format!("v=2;g={digest};n={};l={}", chunks.len(), text.len()),
+            TESTNET_KEYS_DNS_NAME,
+        )
+        .expect("manifest");
+        let values: Vec<String> = chunks
+            .iter()
+            .enumerate()
+            .map(|(i, c)| format!("{i}/{}:{c}", chunks.len()))
+            .collect();
+        let parts: Vec<&str> = values.iter().map(String::as_str).collect();
+        let envelope = manifest.assemble(&parts).expect("assembled");
+        assert_eq!(envelope, V2_FIXTURE_KEYSET_2);
+        let installation =
+            v2_fixture_installation(Box::new(envelope_v2::tests::MemoryStorage::default()));
+        open_v2_fixture(&installation, &v2_fixture_networks(false), &envelope).expect("accepted");
+        // A part missing or out of place is refused before any verification.
+        let mut swapped = parts.clone();
+        swapped.swap(0, 1);
+        assert!(manifest.assemble(&swapped).is_err());
+        assert!(manifest.assemble(&parts[1..]).is_err());
     }
 
     /// With version 2 installed for its network, a client fetches only the version 2 envelope

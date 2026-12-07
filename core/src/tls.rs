@@ -204,28 +204,37 @@ where
     }
 }
 
-/// `tower::Service<Uri>` that opens a TCP connection to the URI's host and port (no delay, as
-/// tonic's own connector sets).
-#[derive(Clone, Copy, Debug, Default)]
-pub(crate) struct TcpConnector;
+/// `tower::Service<Uri>` that opens a TCP connection to the URI's host and port with hyper-util's
+/// `HttpConnector`, the connector tonic itself uses: every resolved address is tried, IPv6 and
+/// IPv4 raced with a 300 ms head start for the first family (happy eyeballs), so a host whose
+/// IPv6 address does not answer is still reached over IPv4; no delay on the socket, as tonic
+/// sets.
+#[derive(Clone, Debug)]
+pub(crate) struct TcpConnector(hyper_util::client::legacy::connect::HttpConnector);
+
+impl TcpConnector {
+    pub(crate) fn new() -> Self {
+        let mut inner = hyper_util::client::legacy::connect::HttpConnector::new();
+        // The URI is `http://` (TLS is added above it), but the check is not this connector's.
+        inner.enforce_http(false);
+        inner.set_nodelay(true);
+        inner.set_happy_eyeballs_timeout(Some(Duration::from_millis(300)));
+        Self(inner)
+    }
+}
 
 impl Service<Uri> for TcpConnector {
     type Response = tokio::net::TcpStream;
     type Error = BoxError;
     type Future = Pin<Box<dyn Future<Output = Result<Self::Response, Self::Error>> + Send>>;
 
-    fn poll_ready(&mut self, _: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
-        Poll::Ready(Ok(()))
+    fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        self.0.poll_ready(cx).map_err(Into::into)
     }
 
     fn call(&mut self, uri: Uri) -> Self::Future {
-        Box::pin(async move {
-            let host = uri.host().ok_or("endpoint uri without host")?.to_string();
-            let port = uri.port_u16().ok_or("endpoint uri without port")?;
-            let stream = tokio::net::TcpStream::connect((host.as_str(), port)).await?;
-            stream.set_nodelay(true)?;
-            Ok(stream)
-        })
+        let connect = self.0.call(uri);
+        Box::pin(async move { Ok(connect.await?.into_inner()) })
     }
 }
 
@@ -248,7 +257,11 @@ pub(crate) async fn connect_tls_channel(
     roots: Arc<RootCertStore>,
     connect_timeout: Duration,
 ) -> Result<Channel, String> {
-    let connector = GrpcConnector::tls(TcpConnector, &endpoint.host, grpc_client_config(roots)?)?;
+    let connector = GrpcConnector::tls(
+        TcpConnector::new(),
+        &endpoint.host,
+        grpc_client_config(roots)?,
+    )?;
     tls_endpoint(endpoint)?
         .connect_timeout(connect_timeout)
         .connect_with_connector(connector)
@@ -267,6 +280,24 @@ mod tests {
     use crate::ohttp::tests::{fixture_ca_roots, loopback_tls_acceptor_with};
     use rustls::HandshakeKind;
     use std::sync::Mutex;
+
+    /// The direct TCP connector tries the addresses of a name in turn (IPv6 and IPv4 raced):
+    /// a listener on the IPv4 loopback only is reached through `localhost`, whatever that
+    /// resolves to first.
+    #[tokio::test]
+    async fn the_tcp_connector_reaches_an_ipv4_only_listener_by_name() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let _ = listener.accept().await;
+        });
+        let uri: Uri = format!("http://localhost:{port}").parse().unwrap();
+        let stream = tokio::time::timeout(Duration::from_secs(5), TcpConnector::new().call(uri))
+            .await
+            .expect("connected in time")
+            .expect("connected");
+        assert!(stream.nodelay().unwrap());
+    }
 
     #[test]
     fn provider_offers_post_quantum_hybrid_first() {

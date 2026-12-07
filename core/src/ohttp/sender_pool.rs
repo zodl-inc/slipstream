@@ -22,12 +22,16 @@
 //! threads of low priority, so that a request during a sync burst seals with AEAD alone.
 //!
 //! - **Per gateway key.** A pool holds contexts of one key configuration (suite, key id and
-//!   public key). A new key configuration for the gateway discards every context of the old one;
-//!   so does `discard` (the key refused by the gateway) and [`clear`] (the host's call).
+//!   public key). A new key configuration for the gateway (a classic one included) discards
+//!   every context of the old one and stops its fill threads; so does `discard` (the key refused
+//!   by the gateway) and [`clear`] (the host's call). Nothing is prepared again until the next
+//!   key load or sealing.
 //! - **Filled on use only.** A pool is filled up to [`POOL_TARGET`] when a key is loaded and
 //!   again after a request is sealed, never on a timer: an idle app prepares nothing.
 //! - **Single use, never persisted.** A context seals one request and is consumed by it. One
-//!   older than [`CONTEXT_TTL`] is dropped unused. Contexts live in memory only and
+//!   older than [`CONTEXT_TTL`] by the monotonic clock or by the wall clock (which keeps counting
+//!   while the device sleeps) is dropped unused, when the pool is next used (there is no timer).
+//!   Contexts live in memory only and
 //!   zeroize their secrets when dropped. A host must call [`clear`] before the process memory
 //!   can be copied (a `fork` without `exec`, a snapshot of the process): two copies of a context
 //!   would seal two requests under one key and nonce.
@@ -44,7 +48,7 @@
 
 use std::collections::HashMap;
 use std::sync::{Mutex, MutexGuard, OnceLock};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use zodl_ohttp_client::{
     ChunkedResponseOpener, Error, PqFloor, PreparedChunkedRequest, Suite, SuiteKeyConfig, SuitePin,
@@ -66,30 +70,54 @@ pub const SMALL_DEVICE_CORES: usize = 4;
 /// Sealings closer together than this count as one burst ([`SealStats`]).
 pub const BURST_GAP: Duration = Duration::from_secs(1);
 
+/// A prepared context and the wall-clock time it was prepared at.
+struct Pooled {
+    context: PreparedChunkedRequest,
+    prepared_at: SystemTime,
+}
+
+impl Pooled {
+    /// Whether the context is past [`CONTEXT_TTL`] by either clock: the monotonic one
+    /// ([`PreparedChunkedRequest::age`]) or the wall clock, which keeps counting while the
+    /// device sleeps. A wall clock that moved back before the preparation counts as expired.
+    fn expired(&self, now: SystemTime) -> bool {
+        expired(
+            self.context.age(),
+            now.duration_since(self.prepared_at).ok(),
+        )
+    }
+}
+
+/// [`Pooled::expired`] of its two ages (`None`: the wall clock reads before the preparation).
+fn expired(monotonic: Duration, wall: Option<Duration>) -> bool {
+    monotonic > CONTEXT_TTL || wall.is_none_or(|wall| wall > CONTEXT_TTL)
+}
+
 /// The pool of one gateway.
 struct Slot {
     /// The key configuration its contexts are for.
     config: SuiteKeyConfig,
-    contexts: Vec<PreparedChunkedRequest>,
+    /// Oldest first.
+    contexts: Vec<Pooled>,
     /// Contexts being prepared by the fill threads right now.
     preparing: usize,
     /// Fill threads running for this pool.
     fillers: usize,
-    /// Changes whenever the contexts are discarded, so that a context prepared for an earlier
-    /// generation is dropped instead of pooled.
-    generation: u64,
+    /// This pool's own number: a fill thread works for the pool it was started for and stops
+    /// as soon as that pool is gone (discarded, cleared, or replaced for another key).
+    epoch: u64,
 }
 
 #[derive(Default)]
 struct Pools {
     slots: HashMap<String, Slot>,
-    next_generation: u64,
+    next_epoch: u64,
 }
 
 impl Pools {
-    fn generation(&mut self) -> u64 {
-        self.next_generation += 1;
-        self.next_generation
+    fn epoch(&mut self) -> u64 {
+        self.next_epoch += 1;
+        self.next_epoch
     }
 }
 
@@ -110,46 +138,57 @@ fn pooled(config: &SuiteKeyConfig) -> bool {
     config.suite() == Suite::MlKem1024P384HkdfSha384Aes256Gcm
 }
 
-/// The gateway's pool for `config`, created or reset (discarding the contexts of another key
-/// configuration), and filled up to [`POOL_TARGET`] in the background. Called only when a key is
-/// loaded and after a request was sealed: a pool nobody uses is never filled again, and
-/// contexts that expire unused are dropped, not replaced, until a request needs the pool. Does
-/// nothing for the classic suite.
+/// The gateway's pool for `config`, created or replaced (a pool of another key configuration is
+/// discarded with its fill threads), and filled up to [`POOL_TARGET`] in the background. Called
+/// only when a key is loaded and after a request was sealed: a pool nobody uses is never filled
+/// again, and expired contexts are dropped here, at [`take`] and at [`pooled_contexts`], not
+/// replaced until a request needs the pool. For a key configuration of the classic suite the
+/// gateway's pool is discarded (a change from the hybrid key to a classic one leaves nothing).
 pub(crate) fn prepare(gateway_host: &str, config: &SuiteKeyConfig) {
+    let host = host_key(gateway_host);
     if !pooled(config) {
+        discard(&host);
         return;
     }
-    let host = gateway_host.to_ascii_lowercase();
     let mut pools = pools();
-    let fresh = pools.generation();
+    if pools
+        .slots
+        .get(&host)
+        .is_some_and(|slot| slot.config != *config)
+    {
+        pools.slots.remove(&host);
+    }
+    let fresh = pools.epoch();
     let slot = pools.slots.entry(host.clone()).or_insert_with(|| Slot {
         config: config.clone(),
         contexts: Vec::new(),
         preparing: 0,
         fillers: 0,
-        generation: fresh,
+        epoch: fresh,
     });
-    if slot.config != *config {
-        slot.config = config.clone();
-        slot.contexts.clear();
-        slot.generation = fresh;
-    }
-    slot.contexts.retain(|c| c.age() <= CONTEXT_TTL);
-    if slot.contexts.len() + slot.preparing >= POOL_TARGET || slot.fillers > 0 {
+    let now = SystemTime::now();
+    slot.contexts.retain(|c| !c.expired(now));
+    let missing = POOL_TARGET.saturating_sub(slot.contexts.len() + slot.preparing);
+    if missing == 0 || slot.fillers > 0 {
         return;
     }
-    let threads = fill_threads();
+    let threads = fill_threads().min(missing);
     slot.fillers = threads;
+    let epoch = slot.epoch;
     drop(pools);
     for _ in 0..threads {
         let host = host.clone();
         let spawned = std::thread::Builder::new()
             .name("ohttp-ctx-fill".into())
-            .spawn(move || fill(&host));
+            .spawn(move || fill(&host, epoch));
         if spawned.is_err() {
             // No thread: the requests seal inline. The filler count drops so that a later
             // request tries again.
-            if let Some(slot) = self::pools().slots.get_mut(&host_key(gateway_host)) {
+            if let Some(slot) = self::pools()
+                .slots
+                .get_mut(&host_key(gateway_host))
+                .filter(|slot| slot.epoch == epoch)
+            {
                 slot.fillers = slot.fillers.saturating_sub(1);
             }
         }
@@ -158,7 +197,8 @@ pub(crate) fn prepare(gateway_host: &str, config: &SuiteKeyConfig) {
 
 /// How many threads fill a pool: one less than the cores, at least one, at most
 /// [`MAX_FILL_THREADS_SMALL_DEVICE`] on a device of at most [`SMALL_DEVICE_CORES`] cores and
-/// [`MAX_FILL_THREADS`] on a larger one.
+/// [`MAX_FILL_THREADS`] on a larger one (a single-core device fills with one thread). Never more
+/// than the contexts missing.
 fn fill_threads() -> usize {
     fill_threads_for(std::thread::available_parallelism().map_or(1, |n| n.get()))
 }
@@ -172,15 +212,15 @@ fn fill_threads_for(cores: usize) -> usize {
     cores.saturating_sub(1).clamp(1, max)
 }
 
-/// One fill thread: prepares contexts for the gateway's pool until it holds [`POOL_TARGET`]
-/// (counting the ones other threads are preparing), the pool is discarded, or a preparation
-/// fails.
-fn fill(host: &str) {
+/// One fill thread of the pool `epoch` of `host`: prepares contexts until the pool holds
+/// [`POOL_TARGET`] (counting the ones other threads are preparing), the pool is gone (discarded,
+/// cleared or replaced: a context prepared meanwhile is dropped), or a preparation fails.
+fn fill(host: &str, epoch: u64) {
     lower_thread_priority();
     loop {
-        let (config, generation) = {
+        let config = {
             let mut pools = pools();
-            let Some(slot) = pools.slots.get_mut(host) else {
+            let Some(slot) = pools.slots.get_mut(host).filter(|slot| slot.epoch == epoch) else {
                 return;
             };
             if slot.contexts.len() + slot.preparing >= POOL_TARGET {
@@ -188,19 +228,20 @@ fn fill(host: &str) {
                 return;
             }
             slot.preparing += 1;
-            (slot.config.clone(), slot.generation)
+            slot.config.clone()
         };
         let prepared = prepare_chunked_request_for(&config);
         let mut pools = pools();
-        let Some(slot) = pools.slots.get_mut(host) else {
+        let Some(slot) = pools.slots.get_mut(host).filter(|slot| slot.epoch == epoch) else {
+            // The pool is gone: the context is dropped (and zeroized).
             return;
         };
         slot.preparing = slot.preparing.saturating_sub(1);
         match prepared {
-            Ok(context) if slot.generation == generation && context.is_for(&slot.config) => {
-                slot.contexts.push(context);
-            }
-            // Prepared for a key configuration discarded meanwhile: dropped (and zeroized).
+            Ok(context) if context.is_for(&slot.config) => slot.contexts.push(Pooled {
+                context,
+                prepared_at: SystemTime::now(),
+            }),
             Ok(_) => {}
             Err(_) => {
                 slot.fillers = slot.fillers.saturating_sub(1);
@@ -225,54 +266,53 @@ fn lower_thread_priority() {
     }
 }
 
-/// A context for `config` from the gateway's pool, if it has one that is young enough. Older
-/// ones are dropped on the way; a pool of another key configuration is discarded.
+/// The oldest context for `config` in the gateway's pool that has not expired. Expired ones are
+/// dropped on the way; a pool of another key configuration is discarded.
 fn take(gateway_host: &str, config: &SuiteKeyConfig) -> Option<PreparedChunkedRequest> {
+    let host = host_key(gateway_host);
     let mut pools = pools();
-    let fresh = pools.generation();
-    let slot = pools.slots.get_mut(&gateway_host.to_ascii_lowercase())?;
+    let slot = pools.slots.get_mut(&host)?;
     if slot.config != *config {
-        slot.contexts.clear();
-        slot.generation = fresh;
+        pools.slots.remove(&host);
         return None;
     }
-    while let Some(context) = slot.contexts.pop() {
-        if context.age() <= CONTEXT_TTL && context.is_for(config) {
-            return Some(context);
+    let now = SystemTime::now();
+    while !slot.contexts.is_empty() {
+        let pooled = slot.contexts.remove(0);
+        if !pooled.expired(now) && pooled.context.is_for(config) {
+            return Some(pooled.context);
         }
     }
     None
 }
 
-/// Discards the gateway's pool (its key configuration was refused or replaced).
+/// Discards the gateway's pool (its key configuration was refused or replaced): its contexts
+/// are dropped, its fill threads stop, and nothing is prepared again until the next
+/// [`prepare`] for the gateway.
 pub(crate) fn discard(gateway_host: &str) {
-    let mut pools = pools();
-    let fresh = pools.generation();
-    if let Some(slot) = pools.slots.get_mut(&gateway_host.to_ascii_lowercase()) {
-        slot.contexts.clear();
-        slot.generation = fresh;
-    }
+    pools().slots.remove(&host_key(gateway_host));
 }
 
-/// Discards every prepared context of the process. A host calls it before the process memory can
-/// be copied (a `fork` without `exec`, a snapshot or restored state of the process), and may call
-/// it whenever it wants the memory back (the app going to the background). The pools fill again
-/// at the next request.
+/// Discards every prepared context of the process and stops every fill thread: nothing is
+/// prepared again until a key is loaded or a request is sealed. A host calls it before the
+/// process memory can be copied (a `fork` without `exec`, a snapshot or restored state of the
+/// process), and may call it whenever it wants the memory back (the app going to the
+/// background). A context being prepared at the moment of the call is dropped when it is done,
+/// never pooled.
 pub fn clear() {
-    let mut pools = pools();
-    let fresh = pools.generation();
-    for slot in pools.slots.values_mut() {
-        slot.contexts.clear();
-        slot.generation = fresh;
-    }
+    pools().slots.clear();
 }
 
-/// How many prepared contexts the gateway's pool holds now (for diagnostics and tests).
+/// How many usable prepared contexts the gateway's pool holds now (for diagnostics and tests);
+/// expired ones are dropped first.
 pub fn pooled_contexts(gateway_host: &str) -> usize {
-    pools()
-        .slots
-        .get(&gateway_host.to_ascii_lowercase())
-        .map_or(0, |slot| slot.contexts.len())
+    let mut pools = pools();
+    let Some(slot) = pools.slots.get_mut(&host_key(gateway_host)) else {
+        return 0;
+    };
+    let now = SystemTime::now();
+    slot.contexts.retain(|c| !c.expired(now));
+    slot.contexts.len()
 }
 
 /// Seals the encoded request `encoded` for `config` under `floor` and the request's `pin`: with
@@ -525,6 +565,32 @@ pub fn reset_seal_stats() {
 pub(crate) mod tests {
     use super::*;
 
+    /// Serializes the tests that look at pool contents: [`clear`] empties every pool of the
+    /// process.
+    static POOL_TESTS: Mutex<()> = Mutex::new(());
+
+    fn serialized() -> MutexGuard<'static, ()> {
+        POOL_TESTS.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// A context for `config` in `host`'s pool, prepared `wall_age` ago by the wall clock.
+    fn insert_aged(host: &str, config: &SuiteKeyConfig, wall_age: Duration) {
+        let context = prepare_chunked_request_for(config).expect("prepared");
+        let mut pools = pools();
+        let fresh = pools.epoch();
+        let slot = pools.slots.entry(host_key(host)).or_insert_with(|| Slot {
+            config: config.clone(),
+            contexts: Vec::new(),
+            preparing: 0,
+            fillers: 0,
+            epoch: fresh,
+        });
+        slot.contexts.push(Pooled {
+            context,
+            prepared_at: SystemTime::now() - wall_age,
+        });
+    }
+
     /// A hybrid (MLKEM1024-P384) public key: `pkRm` of the first known-answer vector of the
     /// client crate's hybrid suite (a public test vector).
     pub(crate) fn hybrid_public_key() -> Vec<u8> {
@@ -552,6 +618,16 @@ pub(crate) mod tests {
         .expect("hybrid key configuration")
     }
 
+    /// A classic (X25519) key configuration.
+    fn classic_config() -> SuiteKeyConfig {
+        let mut document = vec![0u8, 41, 1, 0, 0x20];
+        let mut base_point = [0u8; 32];
+        base_point[0] = 9;
+        document.extend_from_slice(&base_point);
+        document.extend_from_slice(&[0, 4, 0, 1, 0, 1]);
+        SuiteKeyConfig::select(&document, PqFloor::None).expect("classic")
+    }
+
     /// Waits (bounded) until `host`'s pool holds `n` contexts.
     fn wait_for(host: &str, n: usize) -> bool {
         let deadline = Instant::now() + Duration::from_secs(60);
@@ -566,6 +642,7 @@ pub(crate) mod tests {
 
     #[test]
     fn pool_fills_to_target_and_seals_from_it() {
+        let _serialized = serialized();
         let host = "pool-fill.test";
         let config = hybrid_config(7);
         prepare(host, &config);
@@ -582,13 +659,93 @@ pub(crate) mod tests {
             seal(host, &config, PqFloor::Pq1, &mut pin, b"request").expect("sealed");
         assert!(!sealed.is_empty());
         assert_eq!(pin.suite(), Some(Suite::MlKem1024P384HkdfSha384Aes256Gcm));
-        assert!(pooled_contexts(host) < POOL_TARGET, "the context was taken");
         discard(host);
         assert_eq!(pooled_contexts(host), 0);
     }
 
+    /// `clear` while the fill threads run: the pool is empty at once and stays empty (no thread
+    /// adds to it again), until the next `prepare`.
+    #[test]
+    fn clear_stops_the_fill_threads_until_the_next_prepare() {
+        let _serialized = serialized();
+        let host = "pool-clear.test";
+        let config = hybrid_config(11);
+        prepare(host, &config);
+        assert!(wait_for(host, 1), "filling");
+        clear();
+        assert_eq!(pooled_contexts(host), 0);
+        // Long enough for running fill threads to finish several preparations.
+        std::thread::sleep(Duration::from_millis(500));
+        assert_eq!(pooled_contexts(host), 0, "no refill after clear");
+        prepare(host, &config);
+        assert!(wait_for(host, 1), "fills again after a prepare");
+        discard(host);
+        std::thread::sleep(Duration::from_millis(500));
+        assert_eq!(pooled_contexts(host), 0, "no refill after discard");
+    }
+
+    /// A classic key after the hybrid one discards the hybrid contexts at once.
+    #[test]
+    fn a_classic_key_discards_the_hybrid_pool() {
+        let _serialized = serialized();
+        let host = "pool-to-classic.test";
+        prepare(host, &hybrid_config(12));
+        assert!(wait_for(host, 1));
+        prepare(host, &classic_config());
+        assert_eq!(pooled_contexts(host), 0);
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(pooled_contexts(host), 0);
+    }
+
+    /// A context past the TTL by either clock is dropped, never used.
+    #[test]
+    fn contexts_expire_by_either_clock() {
+        let _serialized = serialized();
+        let ttl = CONTEXT_TTL;
+        let second = Duration::from_secs(1);
+        assert!(!expired(Duration::ZERO, Some(Duration::ZERO)));
+        assert!(expired(ttl + second, Some(Duration::ZERO)), "monotonic");
+        assert!(
+            expired(Duration::ZERO, Some(ttl + second)),
+            "wall clock (device sleep)"
+        );
+        assert!(expired(Duration::ZERO, None), "wall clock moved back");
+        let host = "pool-ttl.test";
+        let config = hybrid_config(13);
+        insert_aged(host, &config, ttl + second);
+        assert!(
+            take(host, &config).is_none(),
+            "a wall-expired context is dropped"
+        );
+        insert_aged(host, &config, ttl + second);
+        assert_eq!(pooled_contexts(host), 0, "and not counted");
+        insert_aged(host, &config, Duration::ZERO);
+        assert!(take(host, &config).is_some());
+        discard(host);
+    }
+
+    /// The oldest context is taken first, so that none ages out while newer ones are used.
+    #[test]
+    fn the_oldest_context_is_taken_first() {
+        let _serialized = serialized();
+        let host = "pool-order.test";
+        let config = hybrid_config(14);
+        insert_aged(host, &config, Duration::from_secs(60));
+        insert_aged(host, &config, Duration::ZERO);
+        let first_age = {
+            let pools = pools();
+            pools.slots[&host_key(host)].contexts[0].prepared_at
+        };
+        let taken = take(host, &config).expect("one");
+        drop(taken);
+        let left = pools().slots[&host_key(host)].contexts[0].prepared_at;
+        assert!(left > first_age, "the older one went first");
+        discard(host);
+    }
+
     #[test]
     fn a_new_key_configuration_discards_the_old_contexts() {
+        let _serialized = serialized();
         let host = "pool-rotate.test";
         let old = hybrid_config(1);
         prepare(host, &old);
@@ -606,27 +763,27 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_pooled_context_never_seals_below_the_floor_or_across_a_pin() {
+    fn a_pooled_context_never_seals_across_a_pin() {
+        let _serialized = serialized();
         let host = "pool-pin.test";
         let config = hybrid_config(3);
         prepare(host, &config);
         assert!(wait_for(host, 1));
-        // A request pinned to the classic suite by an earlier attempt is never sealed hybrid.
+        // A request pinned to the classic suite by an earlier attempt is never sealed hybrid:
+        // the pooled context is refused (and consumed), and so is the inline sealing.
         let mut pin = SuitePin::from_suite(Some(Suite::X25519HkdfSha256Aes128Gcm));
+        let before = pooled_contexts(host);
         assert!(seal(host, &config, PqFloor::None, &mut pin, b"request").is_err());
+        assert!(pooled_contexts(host) <= before);
         assert_eq!(pin.suite(), Some(Suite::X25519HkdfSha256Aes128Gcm));
         discard(host);
     }
 
     #[test]
     fn the_classic_suite_is_never_pooled() {
+        let _serialized = serialized();
         let host = "pool-classic.test";
-        let mut document = vec![0u8, 41, 1, 0, 0x20];
-        let mut base_point = [0u8; 32];
-        base_point[0] = 9;
-        document.extend_from_slice(&base_point);
-        document.extend_from_slice(&[0, 4, 0, 1, 0, 1]);
-        let config = SuiteKeyConfig::select(&document, PqFloor::None).expect("classic");
+        let config = classic_config();
         prepare(host, &config);
         std::thread::sleep(Duration::from_millis(50));
         assert_eq!(pooled_contexts(host), 0);

@@ -43,15 +43,19 @@ struct Cli {
     /// network's `relay_url` (wallet commands refuse the other network's gateway). Without this option OHTTP is off and every `--server` is dialled
     /// directly.
     ///
-    /// Optional post-quantum values of a network (absent or empty: off): `pq_floor` (`none` or
-    /// `pq1`: only the hybrid suite), and the version 2 envelope, on when
-    /// `signing_pubkey_v2_ed25519` is set: `signing_pubkey_v2_ed25519`
+    /// Optional post-quantum values of a network (absent or empty: off): the version 2 envelope,
+    /// on when `signing_pubkey_v2_ed25519` is set: `signing_pubkey_v2_ed25519`
     /// (`ed25519:<generation>:<64 hex>`) and `signing_pubkey_pq`
     /// (`slh-dsa-sha2-256s:<generation>:<128 hex>`), the successor pair
     /// `signing_pubkey_v2_ed25519_next` / `signing_pubkey_pq_next`, `min_signing_generation`
-    /// (a number, default 0), `relay_weights_pubkey_pq` (`ml-dsa-87:<generation>:<hex>`, checked,
-    /// not used yet) and `envelope_v2_state` (the file that keeps the network's anti-rollback
-    /// state; required with version 2).
+    /// (a number, default 0, at most the highest configured signing generation), `pq_floor`
+    /// (`none` or `pq1`: only the hybrid suite; `pq1` only with the version 2 envelope),
+    /// `envelope_v2_state` (the file that keeps the network's anti-rollback state; required with
+    /// version 2) and `relay_weights_pubkey_pq` (`ml-dsa-87:<generation>:<hex>`): with it and
+    /// `relay_weights_pubkey`, version 2 relay weights (the object a version 2 envelope carries,
+    /// with per-relay exclusion), their state in `ohttp-relay-weights-v2-<network>.bin` next to
+    /// `envelope_v2_state`. A `relay_weights_pubkey_pq` that cannot be used is reported and left
+    /// out (the relay weights stay as without it). Values are read trimmed, in either case.
     #[arg(long, global = true, value_name = "PATH")]
     ohttp_config: Option<std::path::PathBuf>,
     /// Print the OHTTP sealing statistics (sealings per burst, pool hit rate, sealing latency;
@@ -528,7 +532,8 @@ struct OhttpNetworkFile {
     /// The release's minimum signing generation.
     #[serde(default)]
     min_signing_generation: u64,
-    /// The relay weights ML-DSA-87 key (checked, not used yet).
+    /// The relay weights ML-DSA-87 key: version 2 relay weights with `relay_weights_pubkey`
+    /// and the version 2 envelope.
     #[serde(default)]
     relay_weights_pubkey_pq: String,
     /// The anti-rollback state file of the network (version 2 only).
@@ -548,26 +553,27 @@ fn envelope_v2_settings(
     )>,
     String,
 > {
-    use zodl_slipstream::ohttp::envelope_v2::EnvelopeV2Settings;
-    if n.signing_pubkey_v2_ed25519.is_empty() {
-        let others = !n.signing_pubkey_pq.is_empty()
-            || !n.signing_pubkey_v2_ed25519_next.is_empty()
-            || !n.signing_pubkey_pq_next.is_empty()
-            || !n.relay_weights_pubkey_pq.is_empty()
+    use zodl_slipstream::ohttp::envelope_v2::{EnvelopeV2Settings, PqFloor};
+    if n.signing_pubkey_v2_ed25519.trim().is_empty() {
+        let others = !n.signing_pubkey_pq.trim().is_empty()
+            || !n.signing_pubkey_v2_ed25519_next.trim().is_empty()
+            || !n.signing_pubkey_pq_next.trim().is_empty()
             || n.min_signing_generation != 0
             || n.envelope_v2_state.is_some();
         return if others {
             Err("version 2 values without signing_pubkey_v2_ed25519".to_owned())
+        } else if floor == PqFloor::Pq1 {
+            Err("pq_floor: pq1 only together with the version 2 envelope (signing_pubkey_v2_ed25519)".to_owned())
         } else {
             Ok(None)
         };
     }
-    if n.signing_pubkey_pq.is_empty() {
+    if n.signing_pubkey_pq.trim().is_empty() {
         return Err("signing_pubkey_pq: required with signing_pubkey_v2_ed25519".to_owned());
     }
     let successor = match (
-        n.signing_pubkey_v2_ed25519_next.as_str(),
-        n.signing_pubkey_pq_next.as_str(),
+        n.signing_pubkey_v2_ed25519_next.trim(),
+        n.signing_pubkey_pq_next.trim(),
     ) {
         ("", "") => None,
         ("", _) | (_, "") => {
@@ -587,7 +593,6 @@ fn envelope_v2_settings(
         floor,
         n.min_signing_generation,
     )
-    .and_then(|s| s.with_relay_weights_pq_key(&n.relay_weights_pubkey_pq))
     .map_err(|e| e.to_string())?;
     Ok(Some((settings, state)))
 }
@@ -632,6 +637,62 @@ struct LoadedOhttp {
         zodl_slipstream::ohttp::envelope_v2::EnvelopeV2Settings,
         std::path::PathBuf,
     )>,
+    /// The networks with version 2 relay weights on, and the file of their state.
+    relay_weights_v2: Vec<(
+        zodl_slipstream::ohttp::envelope_v2::Network,
+        std::path::PathBuf,
+    )>,
+}
+
+/// `config` with the network's post-quantum relay weights key when it can be used: the key
+/// well-formed, the Ed25519 relay weights key set and the version 2 envelope on (`state`, the
+/// network's anti-rollback state file, whose directory then also holds the relay weights state).
+/// Otherwise `config` as it is, the reason reported by field name (never a value): relay
+/// weights stay as without the key. Returns the relay weights state file when the key is set.
+fn with_relay_weights_v2(
+    config: OhttpConfig,
+    n: &OhttpNetworkFile,
+    network: zodl_slipstream::ohttp::envelope_v2::Network,
+    state: Option<&std::path::Path>,
+) -> (OhttpConfig, Option<std::path::PathBuf>) {
+    use zodl_slipstream::ohttp::envelope_v2::{
+        parse_relay_weights_pq_key, relay_weights_storage_path,
+    };
+    let not_used = |why: &str| {
+        tracing::warn!(
+            network = network.as_str(),
+            "relay_weights_pubkey_pq: {why}; not used"
+        );
+    };
+    let key = match parse_relay_weights_pq_key(&n.relay_weights_pubkey_pq) {
+        Ok(None) => return (config, None),
+        Ok(Some(key)) => key,
+        Err(e) => {
+            not_used(&e.0);
+            return (config, None);
+        }
+    };
+    let Some(state) = state else {
+        not_used("needs the version 2 envelope");
+        return (config, None);
+    };
+    if config.relay_weights_key().is_none() {
+        not_used("needs relay_weights_pubkey");
+        return (config, None);
+    }
+    match config.clone().with_relay_weights_pq_key(key.0, &key.1) {
+        Ok(with) => {
+            let dir = state
+                .parent()
+                .filter(|d| !d.as_os_str().is_empty())
+                .unwrap_or(std::path::Path::new("."));
+            (with, Some(relay_weights_storage_path(dir, network)))
+        }
+        Err(e) => {
+            not_used(&e.to_string());
+            (config, None)
+        }
+    }
 }
 
 /// Loads the OHTTP configuration of `--ohttp-config` with the version 2 settings; no option means
@@ -642,6 +703,7 @@ fn load_ohttp_settings(path: Option<&std::path::Path>) -> Result<LoadedOhttp, St
         return Ok(LoadedOhttp {
             networks: OhttpNetworks::default(),
             envelope_v2: Vec::new(),
+            relay_weights_v2: Vec::new(),
         });
     };
     let text = std::fs::read_to_string(path)
@@ -654,10 +716,11 @@ fn load_ohttp_settings(path: Option<&std::path::Path>) -> Result<LoadedOhttp, St
         )
     })?;
     let mut envelope_v2 = Vec::new();
+    let mut relay_weights_v2 = Vec::new();
     let mut build = |name: &str, id: Network, network: Option<OhttpNetworkFile>| {
         network
             .map(|n| {
-                let floor = match n.pq_floor.as_str() {
+                let floor = match n.pq_floor.trim().to_ascii_lowercase().as_str() {
                     "" => Ok(PqFloor::None),
                     other => PqFloor::from_name(other)
                         .ok_or_else(|| "pq_floor: must be none or pq1".to_owned()),
@@ -676,7 +739,17 @@ fn load_ohttp_settings(path: Option<&std::path::Path>) -> Result<LoadedOhttp, St
                                 .map_err(|e| e.to_string())
                         })?
                         .with_pq_floor(floor);
-                        if let Some((settings, state)) = envelope_v2_settings(&n, floor)? {
+                        let v2 = envelope_v2_settings(&n, floor)?;
+                        let (config, weights) = with_relay_weights_v2(
+                            config,
+                            &n,
+                            id,
+                            v2.as_ref().map(|(_, state)| state.as_path()),
+                        );
+                        if let Some(weights) = weights {
+                            relay_weights_v2.push((id, weights));
+                        }
+                        if let Some((settings, state)) = v2 {
                             envelope_v2.push((id, settings, state));
                         }
                         Ok(config)
@@ -692,12 +765,43 @@ fn load_ohttp_settings(path: Option<&std::path::Path>) -> Result<LoadedOhttp, St
     Ok(LoadedOhttp {
         networks,
         envelope_v2,
+        relay_weights_v2,
     })
 }
 
 /// Turns the version 2 envelope on for each network that has its settings, with a file storage
 /// of its anti-rollback state.
 fn install_envelope_v2(loaded: LoadedOhttp) -> Result<OhttpNetworks, String> {
+    // The relay weights state first, before any request: a storage that cannot be opened
+    // (another writer holds it, a directory that cannot be written) is reported, and the
+    // object then works from memory: never a lockout.
+    if !loaded.relay_weights_v2.is_empty() {
+        let _ = zodl_slipstream::ohttp::envelope_v2::set_relay_weights_v2_observer(|event| {
+            tracing::warn!(event = ?event, "ohttp: relay weights v2");
+        });
+    }
+    #[cfg(unix)]
+    for (network, path) in &loaded.relay_weights_v2 {
+        let Some(config) = loaded.networks.get(*network) else {
+            continue;
+        };
+        let loaded_state =
+            zodl_slipstream::ohttp::envelope_v2::FileRelayWeightsStorage::open(path.clone())
+                .map_err(|e| e.to_string())
+                .and_then(|storage| {
+                    config
+                        .load_relay_weights_v2(*network, std::sync::Arc::new(storage))
+                        .map_err(|e| e.to_string())
+                });
+        match loaded_state {
+            Ok(found) => {
+                tracing::info!(network = network.as_str(), state = ?found, "ohttp: relay weights v2 state loaded")
+            }
+            Err(e) => {
+                tracing::warn!(network = network.as_str(), err = %e, "ohttp: relay weights v2 state not loaded; working from memory")
+            }
+        }
+    }
     for (network, settings, state) in loaded.envelope_v2 {
         #[cfg(unix)]
         {
@@ -2212,23 +2316,20 @@ mod tests {
 
     #[test]
     fn load_ohttp_config_pq_floor() {
+        // `pq1` only with the version 2 envelope (the version 1 key document lists the classic
+        // key only): alone it is refused, by name.
         let (_dir, path) = ohttp_config_file(&format!(
             r#"{{"testnet": {}}}"#,
             with_members(TESTNET_JSON, r#""pq_floor": "pq1""#)
         ));
-        let loaded = load_ohttp_settings(Some(&path)).expect("pq1");
-        let testnet = loaded
-            .networks
-            .get(zodl_slipstream::ohttp::envelope_v2::Network::Testnet)
-            .expect("testnet");
-        assert_eq!(
-            testnet.pq_floor(),
-            zodl_slipstream::ohttp::envelope_v2::PqFloor::Pq1
-        );
-        assert!(
-            loaded.envelope_v2.is_empty(),
-            "a floor alone is no version 2"
-        );
+        let error = load_ohttp_settings(Some(&path)).err().expect("pq1 alone");
+        assert!(error.contains("testnet: pq_floor"), "{error}");
+        let (_dir, path) = ohttp_config_file(&format!(
+            r#"{{"testnet": {}}}"#,
+            with_members(TESTNET_JSON, r#""pq_floor": " NONE ""#)
+        ));
+        let loaded = load_ohttp_settings(Some(&path)).expect("none, trimmed, any case");
+        assert!(loaded.envelope_v2.is_empty());
 
         let (_dir, path) = ohttp_config_file(&format!(
             r#"{{"testnet": {}}}"#,
@@ -2299,6 +2400,129 @@ mod tests {
             let error = load_ohttp_settings(Some(&path)).err().expect("refused");
             assert!(error.contains(field), "{field}: {error}");
             assert!(!error.contains(&"ab".repeat(64)), "{error}");
+        }
+    }
+
+    /// The version 2 values of a network with the test pair, plus `extra`.
+    fn v2_members(state: &str, extra: &str) -> String {
+        let ed = format!("ed25519:1:{}", TESTNET_WEIGHTS_KEY);
+        let slh = format!("slh-dsa-sha2-256s:1:{}", "ab".repeat(64));
+        let mut members = format!(
+            r#""signing_pubkey_v2_ed25519": " {} ", "signing_pubkey_pq": "{slh}", "pq_floor": "pq1", "envelope_v2_state": "{state}""#,
+            ed.to_uppercase()
+        );
+        if !extra.is_empty() {
+            members.push_str(", ");
+            members.push_str(extra);
+        }
+        members
+    }
+
+    #[test]
+    fn load_ohttp_config_envelope_v2_checks_like_the_app_configuration() {
+        // Trimmed and in either case.
+        let (_dir, path) = ohttp_config_file(&format!(
+            r#"{{"testnet": {}}}"#,
+            with_members(TESTNET_JSON, &v2_members("/tmp/s/state-testnet", ""))
+        ));
+        let loaded = load_ohttp_settings(Some(&path)).expect("version 2");
+        assert_eq!(loaded.envelope_v2.len(), 1);
+        // A minimum signing generation above the configured ones would refuse every envelope.
+        let (_dir, path) = ohttp_config_file(&format!(
+            r#"{{"testnet": {}}}"#,
+            with_members(
+                TESTNET_JSON,
+                &v2_members("/tmp/s/state-testnet", r#""min_signing_generation": 2"#)
+            )
+        ));
+        let error = load_ohttp_settings(Some(&path)).err().expect("refused");
+        assert!(error.contains("min_signing_generation"), "{error}");
+        // A malformed key names its own field.
+        for (members, field) in [
+            (
+                r#""signing_pubkey_v2_ed25519": "ed25519:1:00", "signing_pubkey_pq": "slh-dsa-sha2-256s:1:00", "envelope_v2_state": "/tmp/s""#,
+                "signing_pubkey_v2_ed25519",
+            ),
+            (
+                &format!(
+                    r#""signing_pubkey_v2_ed25519": "ed25519:1:{TESTNET_WEIGHTS_KEY}", "signing_pubkey_pq": "slh-dsa-sha2-256s:2:{}", "envelope_v2_state": "/tmp/s""#,
+                    "ab".repeat(64)
+                ),
+                "signing_pubkey_pq",
+            ),
+        ] {
+            let (_dir, path) = ohttp_config_file(&format!(
+                r#"{{"testnet": {}}}"#,
+                with_members(TESTNET_JSON, members)
+            ));
+            let error = load_ohttp_settings(Some(&path)).err().expect("refused");
+            assert!(error.contains(field), "{field}: {error}");
+        }
+    }
+
+    #[test]
+    fn load_ohttp_config_relay_weights_v2() {
+        let pq = format!("ml-dsa-87:1:{}", "ab".repeat(2592));
+        let weights = format!(r#""relay_weights_pubkey": "{TESTNET_WEIGHTS_KEY}""#);
+        // With the version 2 envelope and the Ed25519 weights key: on, its state next to the
+        // anti-rollback state.
+        let (_dir, path) = ohttp_config_file(&format!(
+            r#"{{"testnet": {}}}"#,
+            with_members(
+                TESTNET_JSON,
+                &v2_members(
+                    "/tmp/s/state-testnet",
+                    &format!(
+                        r#"{weights}, "relay_weights_pubkey_pq": " {} ""#,
+                        pq.to_uppercase()
+                    )
+                )
+            )
+        ));
+        let loaded = load_ohttp_settings(Some(&path)).expect("weights v2");
+        let testnet = zodl_slipstream::ohttp::envelope_v2::Network::Testnet;
+        assert_eq!(
+            loaded.relay_weights_v2,
+            vec![(
+                testnet,
+                std::path::PathBuf::from("/tmp/s/ohttp-relay-weights-v2-testnet.bin")
+            )]
+        );
+        assert!(
+            loaded
+                .networks
+                .get(testnet)
+                .unwrap()
+                .relay_weights_pq_key()
+                .is_some()
+        );
+        // Not usable (malformed, without the Ed25519 key, without version 2): left out, the
+        // rest of the configuration loads.
+        for members in [
+            v2_members(
+                "/tmp/s/state-testnet",
+                &format!(r#"{weights}, "relay_weights_pubkey_pq": "ml-dsa-87:1:00""#),
+            ),
+            v2_members(
+                "/tmp/s/state-testnet",
+                &format!(r#""relay_weights_pubkey_pq": "{pq}""#),
+            ),
+            format!(r#"{weights}, "relay_weights_pubkey_pq": "{pq}""#),
+        ] {
+            let (_dir, path) = ohttp_config_file(&format!(
+                r#"{{"testnet": {}}}"#,
+                with_members(TESTNET_JSON, &members)
+            ));
+            let loaded = load_ohttp_settings(Some(&path)).expect("loads without weights v2");
+            assert!(loaded.relay_weights_v2.is_empty());
+            assert!(
+                loaded
+                    .networks
+                    .get(testnet)
+                    .unwrap()
+                    .relay_weights_pq_key()
+                    .is_none()
+            );
         }
     }
 

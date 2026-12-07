@@ -1023,6 +1023,7 @@ mod tests {
                 crate::ohttp::OUTCOME_POLICY_DENIED,
                 crate::ohttp::OUTCOME_RATE_LIMITED,
                 crate::ohttp::OUTCOME_TOO_LARGE,
+                crate::ohttp::OUTCOME_ENVELOPE_STATE,
             ] {
                 let mut status = tonic::Status::unavailable("remote failure");
                 status
@@ -1048,6 +1049,7 @@ mod tests {
             (crate::ohttp::OUTCOME_POLICY_DENIED, "policy"),
             (crate::ohttp::OUTCOME_RATE_LIMITED, "rate"),
             (crate::ohttp::OUTCOME_TOO_LARGE, "size"),
+            (crate::ohttp::OUTCOME_ENVELOPE_STATE, "state"),
         ] {
             let status = crate::ohttp::tests::bridge_outcome_status(outcome);
             let result = super::status_err("local", status);
@@ -1056,6 +1058,7 @@ mod tests {
                 ("policy", SlipstreamError::PolicyDenied(_))
                     | ("rate", SlipstreamError::RateLimited(_))
                     | ("size", SlipstreamError::RequestTooLarge(_))
+                    | ("state", SlipstreamError::OhttpState(_))
             ));
         }
     }

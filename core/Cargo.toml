@@ -66,7 +66,9 @@ http-body-util = "0.1"
 hyper = { version = "1", features = ["client", "server", "http1", "http2"] }
 # TCP keep-alive on direct relay sockets (ohttp.rs, DIRECT_TCP_KEEPALIVE_TIME); `all` for the probe count.
 socket2 = { version = "0.6", features = ["all"] }
-hyper-util = { version = "0.1", features = ["tokio"] }
+# `client-legacy`: its `HttpConnector` opens the direct TCP connections of TLS gRPC (`tls.rs`), with
+# the IPv6/IPv4 fallback (happy eyeballs) tonic's own connector has.
+hyper-util = { version = "0.1", features = ["tokio", "client-legacy"] }
 # aws-lc-rs provider with `prefer-post-quantum`: TLS 1.3 connections offer the hybrid
 # post-quantum key exchange X25519MLKEM768 first and fall back to X25519 for servers without
 # it (ring has no post-quantum groups). See `tls::crypto_provider`.
@@ -88,10 +90,11 @@ webpki-roots = "0.26"
 # 2.7.0 from crates.io: the hybrid suite MLKEM1024-P384, the prepared sender contexts and the
 # version 2 envelope. `unstable-anti-rollback`: the version 2 key-configuration envelope
 # (Ed25519 + SLH-DSA-SHA2-256s) and its anti-rollback state, used only when the host installs the
-# network's version 2 settings (`ohttp::envelope_v2`). Envelopes of policy version 2 (with a
-# version 2 relay weights object) are accepted; without `unstable-relay-weights-v2` the object is
-# not read (it is covered by the envelope's signatures) and the relays keep the shares they have.
-zodl-ohttp-client = { version = "2.7.0", default-features = false, features = ["unstable-anti-rollback"] }
+# network's version 2 settings (`ohttp::envelope_v2`). `unstable-relay-weights-v2`: the version 2
+# relay weights object a policy version 2 envelope carries (Ed25519 and ML-DSA-87, per-relay
+# exclusion), taken when the host's configuration has the network's post-quantum relay weights
+# key (`OhttpConfig::with_relay_weights_pq_key`); without that key nothing changes.
+zodl-ohttp-client = { version = "2.7.0", default-features = false, features = ["unstable-anti-rollback", "unstable-relay-weights-v2"] }
 
 [dev-dependencies]
 # Hermetic authenticated OHTTP relay fixtures use the same locked crypto primitives.
