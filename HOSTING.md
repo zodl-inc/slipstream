@@ -251,7 +251,8 @@ envelope_v2::install(Network::Mainnet, settings, storage)?;
   Call `install` once at startup, after building the `OhttpNetworks` and before the first sync
   or request of the network: an OHTTP client reads the installation of its network when it is
   created. A host that verifies envelopes itself as well (an SDK with its own OHTTP calls) passes
-  its own verifier of the network with `envelope_v2::install_verifier` instead, so that the
+  its own verifier of the network with `envelope_v2::install_verifier` instead (with the floors
+  the verifier's anti-rollback state was built with; others are refused), so that the
   process has one verifier per network (one SLH-DSA budget, one in-memory state). From then on
   every OHTTP client of that network reads only `/ohttp-configs/signed/v2` through the relays
   and, as the last resort, the version 2 DNS manifest and parts; never the version 1 envelope or

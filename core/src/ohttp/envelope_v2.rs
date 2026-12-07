@@ -274,7 +274,9 @@ pub fn install(
 /// [`install`] with a verifier the host already has (its own `EnvelopeV2Verifier` of the
 /// network, built over the network's anti-rollback state with the release's `floors`), so that
 /// the host and Slipstream share one verifier per process: one SLH-DSA budget and one in-memory
-/// state for the network. The verifier must be of `network`.
+/// state for the network. The verifier must be of `network`, and `floors` the ones its
+/// anti-rollback state was built with (the verifier enforces those; others are refused, so that
+/// a floor or a minimum generation passed here is never one nothing checks).
 pub fn install_verifier(
     network: Network,
     verifier: Arc<EnvelopeV2Verifier>,
@@ -283,6 +285,11 @@ pub fn install_verifier(
     if verifier.network() != network {
         return Err(SettingsError(
             "verifier: must be of the network it is installed for".to_owned(),
+        ));
+    }
+    if verifier.rollback().compiled() != floors {
+        return Err(SettingsError(
+            "floors: must be the ones the verifier's anti-rollback state was built with".to_owned(),
         ));
     }
     with_installed(|all| {
@@ -459,6 +466,24 @@ pub(crate) mod tests {
         assert!(
             install_verifier(Network::Testnet, Arc::clone(&verifier), settings.floors()).is_err()
         );
+        // Floors other than the ones the verifier enforces are refused.
+        assert!(
+            install_verifier(
+                Network::Mainnet,
+                Arc::clone(&verifier),
+                CompiledFloors::new(PqFloor::Pq1, 0)
+            )
+            .is_err()
+        );
+        assert!(
+            install_verifier(
+                Network::Mainnet,
+                Arc::clone(&verifier),
+                CompiledFloors::new(PqFloor::None, 1)
+            )
+            .is_err()
+        );
+        assert!(installation(Network::Mainnet).is_none());
         install_verifier(Network::Mainnet, Arc::clone(&verifier), settings.floors()).unwrap();
         let installed = installation(Network::Mainnet).expect("installed");
         assert!(Arc::ptr_eq(&installed.verifier, &verifier));

@@ -308,7 +308,7 @@ struct SharedKeyId {
 }
 
 /// Every value of the configuration a client works under: its gateway's network and that
-/// network's gateway host, relay URL, keys DNS name, signing key and relay weights key. The cache keys hold the
+/// network's gateway host, relay URL, keys DNS name, signing key and relay weights keys. The cache keys hold the
 /// values themselves (an [`OhttpConfig`] is not `Hash`), so that nothing cached under one
 /// configuration serves another, a key verified under another signer included. The Tor
 /// client's shared connections are kept with it too (`connector::TorConn`).
@@ -325,6 +325,10 @@ pub(crate) struct ConfigurationKey {
     /// The key that signs relay weights blocks, if one is configured: a client draws and checks
     /// blocks under it, so a client built without it or with another must not be reused.
     relay_weights_key: Option<[u8; 32]>,
+    /// The post-quantum relay weights key, if one is configured (its generation and key id):
+    /// only a client built with it takes version 2 relay weights objects and keeps to their
+    /// exclusions, so a client built without it or with another must not be reused.
+    relay_weights_pq_key: Option<(u64, String)>,
     /// The network's post-quantum floor ([`OhttpConfig::pq_floor`]): a key selected under a lower
     /// floor must not serve a client of a higher one.
     pq_floor: PqFloor,
@@ -357,6 +361,9 @@ impl ConfigurationKey {
             keys_dns_name: config.keys_dns_name().to_owned(),
             signing_pubkey: config.signing_pubkey().to_bytes(),
             relay_weights_key: config.relay_weights_key().map(|key| key.to_bytes()),
+            relay_weights_pq_key: config
+                .relay_weights_pq_key()
+                .map(|key| (key.generation(), key.key_id())),
             pq_floor: config.pq_floor(),
             envelope_v2: envelope_v2::installation(network).map(|i| i.generation),
         })
@@ -14847,6 +14854,53 @@ pub(crate) mod tests {
         OhttpNetworks::new(None, Some(config)).expect("one network")
     }
 
+    /// A client built without the post-quantum relay weights key takes no version 2 object and
+    /// keeps to no exclusion, so the cache keys tell it from one built with the key, and one
+    /// key generation from another.
+    #[test]
+    fn configuration_keys_tell_the_post_quantum_relay_weights_key_apart() {
+        let (generation, key_hex) =
+            envelope_v2::parse_relay_weights_pq_key(V2_FIXTURE_WEIGHTS_ML_DSA)
+                .unwrap()
+                .expect("a key");
+        let base = || {
+            OhttpConfig::new(OhttpConfigParams {
+                gateway_host: TESTNET_GATEWAY,
+                relay_url: &V2_FIXTURE_RELAYS.join(","),
+                keys_dns_name: TESTNET_KEYS_DNS_NAME,
+                signing_pubkey: TESTNET_SIGNING_KEY,
+            })
+            .unwrap()
+            .with_relay_weights_key(V2_FIXTURE_WEIGHTS_ED25519)
+            .unwrap()
+        };
+        let key_of = |config: OhttpConfig| {
+            let networks = OhttpNetworks::new(None, Some(config)).expect("one network");
+            ConfigurationKey::of(&networks, TESTNET_GATEWAY).expect("configured")
+        };
+        let without = key_of(base());
+        let with = key_of(
+            base()
+                .with_relay_weights_pq_key(generation, &key_hex)
+                .unwrap(),
+        );
+        let next = key_of(
+            base()
+                .with_relay_weights_pq_key(generation + 1, &key_hex)
+                .unwrap(),
+        );
+        assert!(without == key_of(base()));
+        assert!(without != with);
+        assert!(with != next);
+        assert!(
+            with == key_of(
+                base()
+                    .with_relay_weights_pq_key(generation, &key_hex)
+                    .unwrap()
+            )
+        );
+    }
+
     /// An installation of the fixtures' signing pair over `storage`, floor `none` (the
     /// envelopes sign `pq1`).
     fn v2_fixture_installation(
@@ -14975,6 +15029,36 @@ pub(crate) mod tests {
         assert!(matches!(
             open_v2_fixture(
                 &v2_fixture_installation(Box::new(Failing)),
+                &networks,
+                V2_FIXTURE_KEYSET_2
+            ),
+            Err(OpenFailure::State(_))
+        ));
+        // A storage that reads (nothing stored yet) and then cannot be written: the state is
+        // persisted before a key is used, so the envelope gives no key.
+        #[derive(Clone)]
+        struct WriteFails;
+        impl envelope_v2::RollbackStorage for WriteFails {
+            fn load(&self) -> Result<Option<Vec<u8>>, envelope_v2::StorageError> {
+                Ok(None)
+            }
+            fn compare_and_swap(
+                &self,
+                _: u64,
+                _: &[u8],
+            ) -> Result<envelope_v2::CasOutcome, envelope_v2::StorageError> {
+                Err(envelope_v2::StorageError("read-only".into()))
+            }
+            fn confirm(
+                &self,
+                _: u64,
+            ) -> Result<envelope_v2::CasOutcome, envelope_v2::StorageError> {
+                Err(envelope_v2::StorageError("read-only".into()))
+            }
+        }
+        assert!(matches!(
+            open_v2_fixture(
+                &v2_fixture_installation(Box::new(WriteFails)),
                 &networks,
                 V2_FIXTURE_KEYSET_2
             ),
