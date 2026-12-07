@@ -28,8 +28,9 @@
 //!   key load or sealing. A sealing with another key configuration than the pool's (a second
 //!   client of the gateway that still holds the key of before, during a rotation) leaves the
 //!   pool alone and seals inline while the pool's key is in use (it gave a context within
-//!   [`POOL_TAKEOVER_IDLE`]), so two keys in use at once never discard each other's contexts in
-//!   turn; a pool whose key is no longer used is taken over by the key that seals.
+//!   [`POOL_TAKEOVER_IDLE`], the lifetime of a context), so two keys in use at once never discard
+//!   each other's contexts in turn; a pool whose key is no longer used is taken over by the key
+//!   that seals.
 //! - **Filled on use only.** A pool is filled up to [`POOL_TARGET`] when a key is loaded and
 //!   again after a request is sealed, never on a timer: an idle app prepares nothing.
 //! - **Single use, never persisted.** A context seals one request and is consumed by it. One
@@ -72,8 +73,11 @@ pub const MAX_FILL_THREADS_SMALL_DEVICE: usize = 2;
 /// Devices with at most this many cores fill with [`MAX_FILL_THREADS_SMALL_DEVICE`] threads.
 pub const SMALL_DEVICE_CORES: usize = 4;
 /// A sealing with another key than the pool's takes the pool over once the pool gave no context
-/// for this long (its key is no longer in use); until then it seals inline.
-pub const POOL_TAKEOVER_IDLE: Duration = Duration::from_secs(10);
+/// for this long (its key is no longer in use); until then it seals inline. The lifetime of a
+/// context: a pool idle that long holds nothing a request could still use, so a takeover wastes
+/// no prepared context, and two keys that each seal now and then never take the pool from each
+/// other in turn.
+pub const POOL_TAKEOVER_IDLE: Duration = CONTEXT_TTL;
 /// Sealings closer together than this count as one burst ([`SealStats`]).
 pub const BURST_GAP: Duration = Duration::from_secs(1);
 
@@ -164,8 +168,9 @@ pub(crate) fn prepare(gateway_host: &str, config: &SuiteKeyConfig) {
 }
 
 /// [`prepare`] after a sealing: fills the gateway's pool for `config` again, or creates it when
-/// the gateway has none, but leaves a pool of another key configuration as it is (the key
-/// loaded last owns the pool; this request's key is an older one still in use).
+/// the gateway has none. A pool of another key configuration is left as it is while that key is
+/// in use (the key loaded last owns the pool; this request's key is an older one still in
+/// use), and taken over once it gave no context for [`POOL_TAKEOVER_IDLE`].
 fn refill(gateway_host: &str, config: &SuiteKeyConfig) {
     if pooled(config) {
         fill_up(gateway_host, config, false);
@@ -822,11 +827,23 @@ pub(crate) mod tests {
         }
         let context = take(host, &newer).expect("a context of the newer key");
         assert!(context.is_for(&newer));
-        // A pool that gave no context for a while is no longer in use: the sealing key takes it.
+        // A pool that gave no context for the lifetime of a context is no longer in use: the
+        // sealing key takes it. (Not checked on a machine whose monotonic clock is younger.)
+        let Some(long_ago) =
+            Instant::now().checked_sub(POOL_TAKEOVER_IDLE + Duration::from_secs(1))
+        else {
+            discard(host);
+            return;
+        };
+        // Just short of it, the pool still belongs to its key.
         if let Some(slot) = pools().slots.get_mut(host) {
-            slot.last_hit = Instant::now()
-                .checked_sub(POOL_TAKEOVER_IDLE + Duration::from_secs(1))
-                .expect("a clock past the takeover time");
+            slot.last_hit = long_ago + Duration::from_secs(30);
+        }
+        let mut pin = SuitePin::new();
+        seal(host, &older, PqFloor::Pq1, &mut pin, encoded).expect("sealed inline");
+        assert!(take(host, &older).is_none());
+        if let Some(slot) = pools().slots.get_mut(host) {
+            slot.last_hit = long_ago;
         }
         let mut pin = SuitePin::new();
         seal(host, &older, PqFloor::Pq1, &mut pin, encoded).expect("sealed inline");

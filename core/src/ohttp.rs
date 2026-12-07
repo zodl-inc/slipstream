@@ -3651,7 +3651,8 @@ impl OhttpClient {
     /// [`WEIGHTS_ONLY_SOURCE_TIMEOUT`] (none with less than
     /// [`MIN_WEIGHTS_ONLY_SOURCE_TIMEOUT`]). The envelope of such a source is verified like any
     /// other (its object is taken on the way); its key is not used, and no failure here fails
-    /// the key fetch.
+    /// the key fetch. When the sources before the one that gave the key already used up that
+    /// time, nothing is asked: the next key fetch looks again.
     async fn look_for_relay_weights(
         &self,
         sources: &[(usize, HttpsTarget)],
