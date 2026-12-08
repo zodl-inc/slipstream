@@ -217,13 +217,21 @@ impl TcpConnector {
     /// The connector whose attempts share `connect_timeout` (each resolved address gets its part).
     pub(crate) fn new(connect_timeout: Duration) -> Self {
         let mut inner = hyper_util::client::legacy::connect::HttpConnector::new();
-        inner.set_connect_timeout(Some(connect_timeout));
-        // The URI is `http://` (TLS is added above it), but the check is not this connector's.
-        inner.enforce_http(false);
-        inner.set_nodelay(true);
-        inner.set_happy_eyeballs_timeout(Some(Duration::from_millis(300)));
+        tcp_settings(&mut inner, connect_timeout);
         Self(inner)
     }
+}
+
+/// The settings of [`TcpConnector`], on a connector of any resolver (the tests give their own).
+fn tcp_settings<R>(
+    inner: &mut hyper_util::client::legacy::connect::HttpConnector<R>,
+    connect_timeout: Duration,
+) {
+    inner.set_connect_timeout(Some(connect_timeout));
+    // The URI is `http://` (TLS is added above it), but the check is not this connector's.
+    inner.enforce_http(false);
+    inner.set_nodelay(true);
+    inner.set_happy_eyeballs_timeout(Some(Duration::from_millis(300)));
 }
 
 impl Service<Uri> for TcpConnector {
@@ -303,6 +311,56 @@ mod tests {
         .expect("connected in time")
         .expect("connected");
         assert!(stream.nodelay().unwrap());
+    }
+
+    /// A name that resolves to the addresses it was built with, in their order.
+    #[derive(Clone)]
+    struct FixedAddresses(Vec<std::net::SocketAddr>);
+
+    impl Service<hyper_util::client::legacy::connect::dns::Name> for FixedAddresses {
+        type Response = std::vec::IntoIter<std::net::SocketAddr>;
+        type Error = std::io::Error;
+        type Future = std::future::Ready<Result<Self::Response, Self::Error>>;
+
+        fn poll_ready(&mut self, _: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn call(&mut self, _: hyper_util::client::legacy::connect::dns::Name) -> Self::Future {
+            std::future::ready(Ok(self.0.clone().into_iter()))
+        }
+    }
+
+    /// The connect timeout is shared by the addresses of a name: a first address that does not
+    /// answer (192.0.2.1, of the range reserved for documentation, which no host has) uses up
+    /// its part only, and the listener at the second address is reached within the whole.
+    /// Without the timeout the first address would be waited on for as long as the system
+    /// keeps trying.
+    #[tokio::test]
+    async fn an_address_that_does_not_answer_leaves_time_for_the_next_one() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let _ = listener.accept().await;
+        });
+        let silent = std::net::SocketAddr::from(([192, 0, 2, 1], port));
+        let reachable = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+        let mut connector = hyper_util::client::legacy::connect::HttpConnector::new_with_resolver(
+            FixedAddresses(vec![silent, reachable]),
+        );
+        let connect_timeout = Duration::from_secs(2);
+        tcp_settings(&mut connector, connect_timeout);
+        let uri: Uri = format!("http://two-addresses.invalid:{port}")
+            .parse()
+            .unwrap();
+        let started = std::time::Instant::now();
+        let stream = tokio::time::timeout(Duration::from_secs(10), connector.call(uri))
+            .await
+            .expect("connected in time")
+            .expect("connected through the second address");
+        assert_eq!(stream.inner().peer_addr().unwrap(), reachable);
+        // The first address had at most its part of the timeout (half, with two addresses).
+        assert!(started.elapsed() < connect_timeout + Duration::from_secs(1));
     }
 
     #[test]
