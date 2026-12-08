@@ -8304,9 +8304,9 @@ checksum = "29666d0abbfad1e3dc4dcf6144730dd3a3ab225bbbdac83319345b1b44ccfc1b"
 
 [[package]]
 name = "zodl-ohttp-client"
-version = "2.1.0"
+version = "2.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0128bf5984e799592ae61bbad680914ca24b7ca4e9d11acaf16964c637bd2150"
+checksum = "a209a451c64dec273a4ac9554703a65bb6ea3a576d463225e33574dcc5e1ee8e"
 dependencies = [
  "aes-gcm",
  "base64",
@@ -8325,13 +8325,14 @@ dependencies = [
 
 [[package]]
 name = "zodl-slipstream"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "aes-gcm",
  "arti-client",
  "base64",
  "bls12_381",
  "bytes",
+ "ed25519-dalek",
  "ff 0.14.0",
  "futures-util",
  "group 0.14.0",

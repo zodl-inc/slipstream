@@ -131,7 +131,7 @@
 
   <p><strong>Deviations (honest record):</strong></p>
   <ul>
-    <li><strong>D3</strong>: No new <code>Following</code> FFI state. Done between passes, Syncing during catch-up. Zodl shows <code>.synced</code> at tip (correct), never <code>.disconnected</code>.</li>
+    <li><strong>D3</strong>: No new <code>Following</code> FFI state. Done between passes, Syncing during catch-up. Zodl shows <code>.synced</code> at tip (correct). Since MOB-2182, two outstanding probe or catch-up transport failures report Idle (<code>.disconnected</code>) until the wallet reaches the server tip again — a wallet that lost its server no longer shows <code>.synced</code> over a frozen tip.</li>
     <li><strong>D4</strong>: Brief <code>.syncing</code> flap during each catch-up pass (~1-2 blocks; seconds). Tip-gating (no pass unless tip advanced) means flap frequency equals block arrival rate — same as old SDK's 10–30 s restart timer.</li>
   </ul>
 
