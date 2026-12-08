@@ -580,7 +580,7 @@ Feed the result into account creation (your `zcash_client_sqlite` calls, or
 ## 9. Host responsibilities — the contract in one list
 
 **You must:**
-- **(Breaking since 0.8.0)** Call `zodl_slipstream::tls::install_default_crypto_provider()`
+- **(Breaking in the release after 0.8.0)** Call `zodl_slipstream::tls::install_default_crypto_provider()`
   once at start-up (library-load init), before any other TLS use in the process, or install a
   rustls provider of your own. Two rustls providers are compiled in, so rustls picks no default
   by itself, and `ClientConfig::builder()` (Arti, `zcash_client_backend`'s Tor HTTP client)

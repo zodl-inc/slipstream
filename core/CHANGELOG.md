@@ -10,8 +10,6 @@ workspace.
 
 ## [Unreleased]
 
-## [0.8.0] - 2026-12-04
-
 ### Added
 
 - Post-quantum OHTTP (the version 2 envelope and version 2 relay weights stay off until the host
@@ -55,17 +53,6 @@ workspace.
     weights, state next to `envelope_v2_state`; a key that cannot be used is reported and left
     out); `--ohttp-seal-stats`.
 
-- `SlipstreamError::WalletBusy(error::WalletBusy)`: a wallet database operation failed because
-  another connection to the same database held SQLite's lock (`SQLITE_BUSY`, extended codes such
-  as `SQLITE_BUSY_SNAPSHOT` included, or `SQLITE_LOCKED`). It is told from the typed `rusqlite`
-  error, never from message text, and displays exactly as `SlipstreamError::Wallet` does
-  (`wallet db: <operation>: database is locked`). `error::WalletBusy::lock()` returns which lock
-  it was, as `error::SqliteLock` (`Busy` or `Locked`, the primary result code).
-  `SlipstreamError::wallet(context, &err)` builds `WalletBusy` or `Wallet` from a typed wallet
-  error. `is_transient()` and `counts_as_unreachable()` are unchanged: a busy wallet is neither a
-  transport failure nor a sign the server is unreachable.
-- `events::Progress::note_tx_set_signature` folds a tx-set signature into `tx_set_version`:
-  it bumps the version when the signature differs from the last one noted on the handle.
 - `tls::install_default_crypto_provider()` installs Slipstream's rustls provider (aws-lc-rs,
   X25519MLKEM768 offered first) as the process-wide default unless a default is installed
   already, and returns `tls::ProcessDefault`: `Slipstream`, or `Other { post_quantum }` for a
@@ -74,7 +61,7 @@ workspace.
 
 ### Changed
 
-- **Breaking (host action, ships in 0.8.0):** Slipstream's TLS moves from the ring to the
+- **Breaking (host action):** Slipstream's TLS moves from the ring to the
   aws-lc-rs provider of rustls, and `zcash_client_backend`'s Tor support keeps ring compiled
   in. With both providers in the graph, rustls no longer picks a process-wide default by
   itself, and every `rustls::ClientConfig::builder()` in the host process panics until one is
@@ -103,6 +90,25 @@ workspace.
 - Direct TLS gRPC connects with hyper-util's `HttpConnector`, as tonic's own connector did: the
   addresses of a host are tried with IPv6 and IPv4 raced (happy eyeballs), so a host whose IPv6
   address does not answer is reached over IPv4.
+
+## [0.8.0] - 2026-12-04
+
+### Added
+
+- `SlipstreamError::WalletBusy(error::WalletBusy)`: a wallet database operation failed because
+  another connection to the same database held SQLite's lock (`SQLITE_BUSY`, extended codes such
+  as `SQLITE_BUSY_SNAPSHOT` included, or `SQLITE_LOCKED`). It is told from the typed `rusqlite`
+  error, never from message text, and displays exactly as `SlipstreamError::Wallet` does
+  (`wallet db: <operation>: database is locked`). `error::WalletBusy::lock()` returns which lock
+  it was, as `error::SqliteLock` (`Busy` or `Locked`, the primary result code).
+  `SlipstreamError::wallet(context, &err)` builds `WalletBusy` or `Wallet` from a typed wallet
+  error. `is_transient()` and `counts_as_unreachable()` are unchanged: a busy wallet is neither a
+  transport failure nor a sign the server is unreachable.
+- `events::Progress::note_tx_set_signature` folds a tx-set signature into `tx_set_version`:
+  it bumps the version when the signature differs from the last one noted on the handle.
+
+### Changed
+
 - **Breaking:** `wallet_session::WalletSession::tx_set_signature` returns
   `(u64, u64, u64, u64)` (was `(u64, u64)`): the transaction count and the unreconciled
   count are followed by the count of mined transactions and the sum of their mined heights.
