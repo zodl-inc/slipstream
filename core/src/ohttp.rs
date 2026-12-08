@@ -1124,30 +1124,38 @@ fn open_envelope_v2(
             "version 2 settings of another network".to_owned(),
         ));
     }
-    let state_failure = || {
-        installation
+    let accepted = {
+        // Held across the acceptance, so that what is recorded is the outcome of the latest
+        // acceptance of the network (the verifier takes one at a time as well).
+        let mut state_failure = installation
             .state_failure
             .lock()
-            .unwrap_or_else(|p| p.into_inner())
-    };
-    let accepted = match installation.verifier.accept(body, now) {
-        Ok(accepted) => {
-            *state_failure() = None;
-            accepted
+            .unwrap_or_else(|p| p.into_inner());
+        match installation.verifier.accept(body, now) {
+            Ok(accepted) => {
+                *state_failure = None;
+                accepted
+            }
+            Err(e) if is_state_failure(&e) => {
+                let detail = e.to_string();
+                *state_failure = Some((detail.clone(), std::time::Instant::now()));
+                return Err(OpenFailure::State(detail));
+            }
+            // The failed writes used the verifier's budget up: still the state's failure,
+            // while the verifications of that failure are in the budget's window. Later the
+            // refusal is the budget's own (the state may have been repaired since).
+            Err(e) if is_budget_refusal(&e) => {
+                return Err(match state_failure.as_ref() {
+                    Some((detail, at))
+                        if at.elapsed() < zodl_ohttp_client::ENVELOPE_V2_VERIFICATION_WINDOW =>
+                    {
+                        OpenFailure::State(detail.clone())
+                    }
+                    _ => OpenFailure::Refused(e.to_string()),
+                });
+            }
+            Err(e) => return Err(OpenFailure::Refused(e.to_string())),
         }
-        Err(e) if is_state_failure(&e) => {
-            let detail = e.to_string();
-            *state_failure() = Some(detail.clone());
-            return Err(OpenFailure::State(detail));
-        }
-        // The failed writes used the verifier's budget up: still the state's failure.
-        Err(e) if is_budget_refusal(&e) => {
-            return Err(match state_failure().clone() {
-                Some(detail) => OpenFailure::State(detail),
-                None => OpenFailure::Refused(e.to_string()),
-            });
-        }
-        Err(e) => return Err(OpenFailure::Refused(e.to_string())),
     };
     let weights_supplied = take_relay_weights_v2(networks, network, &accepted, now);
     let floor = configured_floor(networks, network)
@@ -3692,20 +3700,25 @@ impl OhttpClient {
     /// weight 0, each for half of what is left until `deadline`, at most
     /// [`WEIGHTS_ONLY_SOURCE_TIMEOUT`] (none with less than
     /// [`MIN_WEIGHTS_ONLY_SOURCE_TIMEOUT`]). The envelope of such a source is verified like any
-    /// other (its object is taken on the way); its key is not used, and no failure here fails
-    /// the key fetch. When the sources before the one that gave the key already used up that
-    /// time, nothing is asked: the next key fetch looks again.
+    /// other (its object is taken on the way), and no failure here fails the key fetch. Its key
+    /// is not used, with one exception: an envelope that signs a higher post-quantum floor than
+    /// `floor` (the floor of the key the fetch has) gives the key to use, which is returned,
+    /// so that the fetch does not go on under a floor the network has raised. When the sources
+    /// before the one that gave the key already used up that time, nothing is asked: the next
+    /// key fetch looks again.
     async fn look_for_relay_weights(
         &self,
         sources: &[(usize, HttpsTarget)],
         deadline: std::time::Instant,
-    ) {
+        floor: PqFloor,
+    ) -> Option<CachedKey> {
         let Ok(now) = unix_now() else {
-            return;
+            return None;
         };
         if !self.relay_weights_due(now) {
-            return;
+            return None;
         }
+        let mut stricter: Option<CachedKey> = None;
         let mut asked = 0;
         for (index, target) in sources {
             if asked == MAX_WEIGHTS_ONLY_SOURCES {
@@ -3724,13 +3737,18 @@ impl OhttpClient {
             asked += 1;
             let pause_key = self.pause_key(self.relay_at(*index).0);
             let fetch = self.fetch_signed_keys_via(target, &pause_key, None);
-            if let Ok(Ok(key)) = tokio::time::timeout(budget, fetch).await
-                && key.weights_supplied
-            {
-                tracing::debug!("ohttp: version 2 relay weights taken from another source");
-                return;
+            if let Ok(Ok(key)) = tokio::time::timeout(budget, fetch).await {
+                let supplied = key.weights_supplied;
+                if key.floor > stricter.as_ref().map_or(floor, |k| k.floor) {
+                    stricter = Some(key);
+                }
+                if supplied {
+                    tracing::debug!("ohttp: version 2 relay weights taken from another source");
+                    break;
+                }
             }
         }
+        stricter
     }
 
     /// What is left of the `Retry-After` pause of relay `index`, if one runs.
@@ -4126,10 +4144,17 @@ impl OhttpClient {
                     } else {
                         KEY_FETCH_RELAY_TIMEOUT
                     };
-                    self.look_for_relay_weights(rest, fetch_started + bound)
-                        .await;
+                    match self
+                        .look_for_relay_weights(rest, fetch_started + bound, cfg.floor)
+                        .await
+                    {
+                        // Another source's envelope signs a higher floor: its key is used.
+                        Some(stricter) => stricter,
+                        None => cfg,
+                    }
+                } else {
+                    cfg
                 }
-                cfg
             }
             None => {
                 // The error of the first relay, or with a list the first that has the DNS
@@ -15835,12 +15860,10 @@ pub(crate) mod tests {
                 Ok(_) => panic!("attempt {attempt}: a key without its state stored"),
             }
         }
+        let fetches = fetches.lock().unwrap();
+        assert!(!fetches.is_empty(), "the first source is asked");
         assert!(
-            fetches
-                .lock()
-                .unwrap()
-                .iter()
-                .all(|relay| *relay == relays[0]),
+            fetches.iter().all(|relay| *relay == relays[0]),
             "no source is tried further"
         );
         assert!(dns.lock().unwrap().is_empty(), "nor a resolver");

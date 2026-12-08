@@ -213,11 +213,12 @@ pub(crate) struct Installation {
     pub(crate) verifier: Arc<EnvelopeV2Verifier>,
     pub(crate) generation: u64,
     pub(crate) floors: CompiledFloors,
-    /// The anti-rollback state's last failure (an unreadable state, a storage that fails), until
-    /// an envelope is accepted again. The verifications such failures use up are not given
-    /// back, so the refusals that follow ("verification budget used up") are the state's
-    /// failure too and are reported as such.
-    pub(crate) state_failure: std::sync::Mutex<Option<String>>,
+    /// The anti-rollback state's last failure (an unreadable state, a storage that fails) and
+    /// when it happened, until an envelope is accepted again. The verifications such failures
+    /// use up are not given back, so the refusals that follow ("verification budget used up")
+    /// within the budget's window are the state's failure too and are reported as such. The
+    /// lock is held across an acceptance.
+    pub(crate) state_failure: std::sync::Mutex<Option<(String, std::time::Instant)>>,
 }
 
 #[derive(Default)]
