@@ -122,6 +122,9 @@ serde_json = "1"
 base64 = "0.22"
 # The hybrid test key of the sender pool tests (ohttp/sender_pool.rs).
 hex = "0.4"
+# Signs the version 2 relay weights objects that the tests make themselves (ohttp.rs): the
+# ML-DSA-87 implementation and version `zodl-ohttp-client` verifies with.
+ml-dsa = { version = "=0.1.2", default-features = false }
 
 [features]
 default = ["zcash_client_sqlite"]

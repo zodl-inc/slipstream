@@ -8880,6 +8880,7 @@ dependencies = [
  "incrementalmerkletree",
  "jubjub",
  "libc",
+ "ml-dsa",
  "orchard",
  "pasta_curves",
  "prost",

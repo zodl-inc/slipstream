@@ -15697,6 +15697,173 @@ pub(crate) mod tests {
         uninstall_v2_fixture();
     }
 
+    /// The seeds of the keys that sign the relay weights objects made by the tests themselves
+    /// (Ed25519 and ML-DSA-87), for objects that are valid at the time the test runs.
+    const LIVE_WEIGHTS_ED_SEED: [u8; 32] = [0x61; 32];
+    const LIVE_WEIGHTS_ML_SEED: [u8; 32] = [0x62; 32];
+
+    fn live_weights_ml_key() -> ml_dsa::ExpandedSigningKey<ml_dsa::MlDsa87> {
+        ml_dsa::ExpandedSigningKey::<ml_dsa::MlDsa87>::from_seed(&ml_dsa::Seed::from(
+            LIVE_WEIGHTS_ML_SEED,
+        ))
+    }
+
+    /// The testnet configuration over `relays` with the keys of the tests' own relay weights
+    /// objects (version 2 relay weights on, key generation 1).
+    fn live_weights_networks(relays: &[&str]) -> OhttpNetworks {
+        let ed = ed25519_dalek::SigningKey::from_bytes(&LIVE_WEIGHTS_ED_SEED);
+        let config = OhttpConfig::new(OhttpConfigParams {
+            gateway_host: TESTNET_GATEWAY,
+            relay_url: &relays.join(","),
+            keys_dns_name: TESTNET_KEYS_DNS_NAME,
+            signing_pubkey: TESTNET_SIGNING_KEY,
+        })
+        .expect("a relay list")
+        .with_relay_weights_key(&hex::encode(ed.verifying_key().to_bytes()))
+        .unwrap()
+        .with_relay_weights_pq_key(
+            1,
+            &hex::encode(live_weights_ml_key().verifying_key().encode()),
+        )
+        .unwrap();
+        OhttpNetworks::new(None, Some(config)).expect("one network")
+    }
+
+    /// A version 2 relay weights object for `config`'s relays with `weights` and `exclude`,
+    /// signed now with the tests' keys and valid for a week (the layout of the crate's
+    /// `weights_v2` module documentation).
+    fn live_weights_object(config: &OhttpConfig, weights: &[u8], exclude: &[u8]) -> Vec<u8> {
+        use ed25519_dalek::Signer as _;
+        use sha2::Digest as _;
+        use zodl_ohttp_client::{
+            RELAY_WEIGHTS_V2_ALG_ED25519, RELAY_WEIGHTS_V2_ALG_ML_DSA_87, RELAY_WEIGHTS_V2_CONTEXT,
+            RELAY_WEIGHTS_V2_MAGIC, relay_set_v2,
+        };
+        let seq = unix_now().unwrap();
+        let urls: Vec<&str> = config.relays().iter().map(|r| r.url()).collect();
+        let mut t = RELAY_WEIGHTS_V2_MAGIC.to_vec();
+        t.push(2);
+        t.push(7);
+        t.extend_from_slice(b"testnet");
+        for x in [1u64, seq, seq - 300, seq - 300 + 7 * 86_400] {
+            t.extend_from_slice(&x.to_be_bytes());
+        }
+        t.extend_from_slice(&relay_set_v2(urls).unwrap());
+        t.push(u8::try_from(weights.len()).unwrap());
+        t.extend_from_slice(weights);
+        t.extend_from_slice(exclude);
+        let mut message = RELAY_WEIGHTS_V2_CONTEXT.to_vec();
+        message.push(0);
+        message.extend_from_slice(&t);
+        let ed = ed25519_dalek::SigningKey::from_bytes(&LIVE_WEIGHTS_ED_SEED);
+        let ml = live_weights_ml_key();
+        let mut out = t.clone();
+        out.push(RELAY_WEIGHTS_V2_ALG_ED25519);
+        out.extend_from_slice(&sha2::Sha256::digest(ed.verifying_key().as_bytes()));
+        out.extend_from_slice(&ed.sign(&message).to_bytes());
+        out.push(RELAY_WEIGHTS_V2_ALG_ML_DSA_87);
+        out.extend_from_slice(&sha2::Sha256::digest(ml.verifying_key().encode()));
+        out.extend_from_slice(
+            &ml.sign_deterministic(&t, RELAY_WEIGHTS_V2_CONTEXT)
+                .unwrap()
+                .encode(),
+        );
+        out
+    }
+
+    /// `networks`' testnet configuration takes an object that gives its relays `weights` and
+    /// `exclude`, in force from now.
+    fn take_live_weights(networks: &OhttpNetworks, weights: &[u8], exclude: &[u8]) {
+        let config = networks.get(Network::Testnet).unwrap();
+        let object = live_weights_object(config, weights, exclude);
+        config
+            .take_relay_weights_v2_for(Network::Testnet, &object, unix_now().unwrap())
+            .expect("a valid object");
+    }
+
+    /// A key fetch that finds no source in its order goes on to the DNS fallback: no relay is
+    /// asked, and the resolvers are. A client built for a relay that is not its network's first
+    /// one is a client of that relay alone, so an object that excludes that relay leaves it
+    /// without a source.
+    #[tokio::test]
+    async fn a_key_fetch_with_no_source_in_its_order_goes_on_to_dns() {
+        let relays = [
+            "https://no-source-a.invalid/relay",
+            "https://no-source-b.invalid/relay",
+        ];
+        let networks = live_weights_networks(&relays);
+        take_live_weights(&networks, &[100, 0], &[0, 1]);
+        let client = OhttpClient::new(
+            &networks,
+            TESTNET_GATEWAY,
+            relays[1],
+            Dialer::Direct,
+            None,
+            SLIPSTREAM,
+        )
+        .unwrap();
+        assert!(!client.relay_permitted(0), "its one relay is excluded");
+        assert!(client.key_source_order().is_empty());
+        let fetches = Arc::new(std::sync::Mutex::new(0));
+        let asked = fetches.clone();
+        serve_in_process_relay_at(&client, relays[1], move |_req: Request<Incoming>| {
+            *asked.lock().unwrap() += 1;
+            async move { Response::new(Full::new(Bytes::new()).boxed()) }
+        })
+        .await;
+        let dns = capture_dns_queries(&client).await;
+        let fetched = client.key_config(true).await;
+        assert!(fetched.is_err(), "the resolvers of this test give no key");
+        assert_eq!(
+            *fetches.lock().unwrap(),
+            0,
+            "the excluded relay is not asked"
+        );
+        assert!(!dns.lock().unwrap().is_empty(), "the resolvers are asked");
+    }
+
+    /// Warming up opens no connection to a first relay that a version 2 relay weights object
+    /// excludes. The relay is served by nothing here (its name does not resolve), so a
+    /// connection to it would fail the warm-up.
+    #[tokio::test]
+    async fn warm_up_opens_no_connection_to_an_excluded_first_relay() {
+        let relays = [
+            "https://warm-excluded-a.invalid/relay",
+            "https://warm-excluded-b.invalid/relay",
+        ];
+        let networks = live_weights_networks(&relays);
+        take_live_weights(&networks, &[0, 100], &[1, 0]);
+        let client = Arc::new(
+            OhttpClient::new(
+                &networks,
+                TESTNET_GATEWAY,
+                relays[0],
+                Dialer::Direct,
+                None,
+                SLIPSTREAM,
+            )
+            .unwrap(),
+        );
+        // A key in the cache: warming up has no key to fetch.
+        cache_fixture_key(&client).await;
+        assert!(
+            !client.relay_permitted(0),
+            "the object excludes the first relay"
+        );
+        assert!(client.relay_permitted(1));
+        OhttpConnector {
+            client: client.clone(),
+            health: None,
+        }
+        .warm_up_typed()
+        .await
+        .expect("warm without the excluded relay");
+        assert!(
+            client.h2_pool.lock().await.is_empty(),
+            "no connection was opened"
+        );
+    }
+
     /// The time a source gets for the relay weights object alone: half of what the key fetch
     /// has left, at most 2 s, and none at all below 250 ms. Two sources in a row share what is
     /// left the same way.
