@@ -30,7 +30,7 @@ use zcash_protocol::consensus::BlockHeight;
 /// gated by `gpu_subtree_build_matches_cpu` + the engine oracle).
 pub(crate) fn build_subtrees_gpu<const SHARD_HEIGHT: u8>(
     start_position: Position,
-    commitments: &mut [Option<(MerkleHashOrchard, Retention<BlockHeight>)>],
+    commitments: &[(MerkleHashOrchard, Retention<BlockHeight>)],
 ) -> Vec<(
     LocatedPrunableTree<MerkleHashOrchard>,
     BTreeMap<BlockHeight, Position>,
@@ -51,14 +51,13 @@ mod tests {
     fn gpu_subtree_build_matches_cpu() {
         for n in [1usize, 7, 1000, 1024, 2000, 5000] {
             let start = Position::from(0);
-            let mut a = crate::lookup_build::tests::synth(n);
-            let mut b = crate::lookup_build::tests::synth(n);
+            let leaves = crate::lookup_build::tests::synth(n);
             let cpu = crate::persist::build_subtrees::<MerkleHashOrchard, ORCHARD_SHARD_HEIGHT>(
                 start,
-                &mut a,
+                &leaves,
                 crate::persist::BUILD_CHUNK_SIZE,
             );
-            let gpu = build_subtrees_gpu::<ORCHARD_SHARD_HEIGHT>(start, &mut b);
+            let gpu = build_subtrees_gpu::<ORCHARD_SHARD_HEIGHT>(start, &leaves);
             assert_eq!(cpu, gpu, "GPU subtree build diverged from CPU at n={n}");
         }
     }

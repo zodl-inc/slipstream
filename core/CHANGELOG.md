@@ -10,6 +10,28 @@ workspace.
 
 ## [Unreleased]
 
+### Changed
+
+- Builds against unreleased librustzcash from git rev `9fc2d94f`: librustzcash main with
+  zcash/librustzcash#2333, #3273 and NU8, plus Arti 0.44. With it come `orchard 0.17.0-pre.0`,
+  `sapling-crypto 0.10.0-pre.0` and `zcash_transparent 0.12`. The sparse persistence lane follows
+  upstream's `put_blocks` checkpoint planning and anchor retention (#3273), so it writes the note
+  commitment tree checkpoints that upstream's `put_blocks` writes.
+- Queued `ScanPriority::Anchor` work (#2333: the unscanned part of the chain-tip pruning window)
+  counts as pending tip work. At the start of a pass, `Progress::spendable()` is not set while an
+  `Anchor` range is queued. It is set when an `Anchor` range finishes scanning, as for `ChainTip`.
+- A block-hash mismatch between a scanned batch and the blocks the wallet holds is now a
+  continuity error, and so is a note commitment tree conflict while a batch is persisted. Before,
+  both were `SlipstreamError::Wallet`. `scheduler::run_to_completion` recovers from it as from a
+  reorg: it truncates to 10 blocks below the error height and rescans. After five back-to-back
+  recoveries it returns `SlipstreamError::ScanContinuity`.
+- `EngineConfig::anchor_retention` set to `None` (the default) now applies the wallet's own
+  anchor-retention policy (`WalletDb::anchor_retention`), as upstream's `put_blocks` does. Before,
+  `None` turned retention off.
+- **Breaking:** `census::BenchSummary` drops `persist_frontier_s` and `persist_ensure_s`, and
+  `persist::lane_stats::Totals` drops `frontier_ms` and `ensure_ms`. The lane no longer has those
+  stages.
+
 ## [0.8.0] - 2026-12-04
 
 ### Added

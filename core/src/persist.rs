@@ -39,7 +39,7 @@ use shardtree::{
     store::{Checkpoint, ShardStore},
 };
 use tracing::info;
-use transparent::{address::TransparentAddress, bundle::OutPoint, keys::TransparentKeyScope};
+use transparent::{address::TransparentAddress, bundle::OutPoint};
 use zip32::DiversifierIndex;
 
 use zcash_client_backend::data_api::anchor_retention::AnchorRetention;
@@ -66,7 +66,7 @@ use zcash_client_backend::wallet::{
 };
 use zcash_client_sqlite::error::SqliteClientError;
 use zcash_keys::address::UnifiedAddress;
-use zcash_keys::keys::transparent::gap_limits::GapLimits;
+use zcash_keys::keys::transparent::{TransparentKeyScope, gap_limits::GapLimits};
 use zcash_keys::keys::{UnifiedAddressRequest, UnifiedFullViewingKey, UnifiedSpendingKey};
 use zcash_primitives::block::BlockHash;
 use zcash_primitives::transaction::{Transaction, TxId};
@@ -670,9 +670,9 @@ impl GraftCtx {
     }
 }
 
-/// One contiguous build segment: its start position and per-row payload
-/// (`None` = a passthrough gap; `Some((hash, retention))` = a row to build).
-type BuildSegment<H> = (Position, Vec<Option<(H, Retention<BlockHeight>)>>);
+/// One contiguous build segment: its start position and the `(hash, retention)` of
+/// each row to build.
+type BuildSegment<H> = (Position, Vec<(H, Retention<BlockHeight>)>);
 
 /// One pool's build plan for one put_blocks call: contiguous row segments to
 /// build inside the main txn (passthrough spans, eager note flushes, and — in
@@ -705,7 +705,7 @@ struct PoolPlan<H> {
 /// them instead and lost 97 of 100 checkpoint rows vs the OFF path).
 fn rows_to_segment<H>(rows: Vec<crate::graft_accumulator::AccRow<H>>) -> Option<BuildSegment<H>> {
     let first = rows.first()?.0;
-    let seg = rows.into_iter().map(|(_, h, r)| Some((h, r))).collect();
+    let seg = rows.into_iter().map(|(_, h, r)| (h, r)).collect();
     Some((Position::from(first), seg))
 }
 
@@ -979,11 +979,11 @@ where
     }
     // The build's rayon work runs on the persist lane's pool, as every build does.
     let build = || {
-        let mut rows: Vec<_> = run
+        let rows: Vec<_> = run
             .iter()
-            .map(|(_, hash, retention)| Some((hash.clone(), *retention)))
+            .map(|(_, hash, retention)| (hash.clone(), *retention))
             .collect();
-        build_subtrees::<_, SHARD_HEIGHT>(first, &mut rows, BUILD_CHUNK_SIZE)
+        build_subtrees::<_, SHARD_HEIGHT>(first, &rows, BUILD_CHUNK_SIZE)
     };
     let subtrees = match persist_pool() {
         Some(workers) => workers.install(build),
@@ -1374,9 +1374,9 @@ pub fn sparse_put_blocks(
     let mut orch_stream = vec![];
     let mut iw_stream = vec![];
     for block in &blocks {
-        sap_stream.extend(block.sapling().commitments().iter().cloned().map(Some));
-        orch_stream.extend(block.orchard().commitments().iter().cloned().map(Some));
-        iw_stream.extend(block.ironwood().commitments().iter().cloned().map(Some));
+        sap_stream.extend(block.sapling().commitments().iter().cloned());
+        orch_stream.extend(block.orchard().commitments().iter().cloned());
+        iw_stream.extend(block.ironwood().commitments().iter().cloned());
     }
     let BatchCheckpoints {
         checkpoint_floor,
@@ -1439,8 +1439,6 @@ pub fn sparse_put_blocks(
             &mut missing_orchard,
         );
         orch_pre_assign_ms = t.elapsed().as_millis();
-        let sap_stream: Vec<_> = sap_stream.into_iter().flatten().collect();
-        let orch_stream: Vec<_> = orch_stream.into_iter().flatten().collect();
         let mut sap_notes = vec![];
         let mut orch_notes = vec![];
         for block in &blocks {
@@ -1548,12 +1546,16 @@ pub fn sparse_put_blocks(
         // exactly what the tree stage needs. GapLimits: the engine opens
         // `WalletDb` without `with_gap_limits`, so `default()` is the same
         // value upstream's own `put_blocks` passes; thread the configured
-        // value through here if the engine ever customizes gap limits.
+        // value through here if the engine ever customizes gap limits. The
+        // network parameters are the wallet's own, as upstream's `put_blocks`
+        // passes them.
+        let params = *wdb.params();
         let rows = put_blocks_rows::<
+            _,
             _,
             SqliteClientError,
             zcash_client_sqlite::wallet::commitment_tree::Error,
-        >(wdb, GapLimits::default(), from_state, blocks)
+        >(wdb, &params, GapLimits::default(), from_state, blocks)
         .map_err(LaneTxnError::from_batch)?;
         rows_ms = t_rows.elapsed().as_millis();
         if let Some(t) = timings {
@@ -1674,7 +1676,7 @@ pub fn sparse_put_blocks(
                                 &mut missing_sapling,
                             );
                             assign_ms += t.elapsed().as_millis();
-                            build_subtrees::<_, SAPLING_SHARD_HEIGHT>(sap_start, &mut sapling_commitments, BUILD_CHUNK_SIZE)
+                            build_subtrees::<_, SAPLING_SHARD_HEIGHT>(sap_start, &sapling_commitments, BUILD_CHUNK_SIZE)
                         }
                         Some(plan) => {
                             let mut out = vec![];
@@ -1688,7 +1690,7 @@ pub fn sparse_put_blocks(
                                     &mut missing_sapling,
                                 );
                                 assign_ms += t.elapsed().as_millis();
-                                out.extend(build_subtrees::<_, SAPLING_SHARD_HEIGHT>(seg_start, &mut rows, BUILD_CHUNK_SIZE));
+                                out.extend(build_subtrees::<_, SAPLING_SHARD_HEIGHT>(seg_start, &rows, BUILD_CHUNK_SIZE));
                             }
                             // Task 8 installs: upstream's own root-only shape
                             // (put_shard_roots, commitment_tree.rs:1105) — put_shard
@@ -1780,7 +1782,7 @@ pub fn sparse_put_blocks(
                                 &mut missing_orchard,
                             );
                             assign_ms += t.elapsed().as_millis();
-                            build_orchard_subtrees(gpu_on, batch_on, orch_start, &mut orchard_commitments)
+                            build_orchard_subtrees(gpu_on, batch_on, orch_start, &orchard_commitments)
                         }
                         Some(plan) => {
                             let mut out = vec![];
@@ -1796,7 +1798,7 @@ pub fn sparse_put_blocks(
                                 assign_ms += t.elapsed().as_millis();
                                 // Plan B applies to the combines that SURVIVE grafting
                                 // (noted/fallback/audit shards) — graft+batch compose.
-                                out.extend(build_orchard_subtrees(false, batch_on, seg_start, &mut rows));
+                                out.extend(build_orchard_subtrees(false, batch_on, seg_start, &rows));
                             }
                             for (idx, root) in plan.grafts {
                                 let located = LocatedTree::from_parts(
@@ -1885,7 +1887,7 @@ pub fn sparse_put_blocks(
                 );
                 let ironwood_subtrees = build_subtrees::<_, ORCHARD_SHARD_HEIGHT>(
                     iw_start,
-                    &mut ironwood_commitments,
+                    &ironwood_commitments,
                     BUILD_CHUNK_SIZE,
                 );
                 update_tree(
@@ -2105,15 +2107,14 @@ impl From<LaneTxnError> for PutBlocksError<SqliteClientError> {
 /// ([`assign_block_end_retention`]) and returns how many checkpoints it demoted (a block
 /// end that gives up its checkpoint without carrying a planned one).
 fn assign_retention<H>(
-    commitments: &mut [Option<(H, Retention<BlockHeight>)>],
+    commitments: &mut [(H, Retention<BlockHeight>)],
     start_position: Position,
     checkpoint_floor: BlockHeight,
     anchor_retention: Option<&AnchorRetention>,
     missing_checkpoints: &mut Vec<(BlockHeight, Checkpoint)>,
 ) -> u64 {
-    let checkpoints = |rows: &[Option<(H, Retention<BlockHeight>)>]| {
+    let checkpoints = |rows: &[(H, Retention<BlockHeight>)]| {
         rows.iter()
-            .flatten()
             .filter(|(_, r)| matches!(r, Retention::Checkpoint { .. }))
             .count() as u64
     };
@@ -2139,7 +2140,7 @@ fn build_orchard_subtrees(
     gpu: bool,
     batch: bool,
     start: Position,
-    commitments: &mut [Option<(orchard::tree::MerkleHashOrchard, Retention<BlockHeight>)>],
+    commitments: &[(orchard::tree::MerkleHashOrchard, Retention<BlockHeight>)],
 ) -> Vec<(
     LocatedPrunableTree<orchard::tree::MerkleHashOrchard>,
     BTreeMap<BlockHeight, Position>,
@@ -2290,7 +2291,6 @@ where
     };
     let last_block = rows
         .iter()
-        .flatten()
         .filter_map(|(_, r)| match r {
             Retention::Checkpoint { id, .. } => Some(*id),
             _ => None,
@@ -2305,7 +2305,7 @@ where
         &mut Vec::new(),
     );
     for (subtree, checkpoints) in
-        build_subtrees::<_, SHARD_HEIGHT>(seg_start, &mut rows, BUILD_CHUNK_SIZE)
+        build_subtrees::<_, SHARD_HEIGHT>(seg_start, &rows, BUILD_CHUNK_SIZE)
     {
         for h in checkpoints
             .keys()
@@ -5672,11 +5672,9 @@ mod graft_resume_seed_tests {
     ) -> Vec<(u64, u64)> {
         let mut out = vec![];
         for (seg_start, rows) in &plan.segments {
-            for (i, row) in rows.iter().enumerate() {
+            for (i, (h, _)) in rows.iter().enumerate() {
                 let at = u64::from(*seg_start) + i as u64;
-                if let Some((h, _)) = row
-                    && *h != node(at)
-                {
+                if *h != node(at) {
                     let belongs = if out.len() < 5 {
                         candidates
                             .clone()
