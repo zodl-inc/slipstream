@@ -12,8 +12,8 @@ workspace.
 
 ### Changed
 
-- Builds against unreleased librustzcash from git rev `9fc2d94f`: librustzcash main with
-  zcash/librustzcash#2333, #3273 and NU8, plus Arti 0.44. With it come `orchard 0.17.0-pre.0`,
+- Builds against unreleased librustzcash from git rev `709c8d91`: librustzcash main with
+  zcash/librustzcash#2333, #3273 and NU8, plus Arti 0.44 (#3507). With it come `orchard 0.17.0-pre.0`,
   `sapling-crypto 0.10.0-pre.0` and `zcash_transparent 0.12`. The sparse persistence lane follows
   upstream's `put_blocks` checkpoint planning and anchor retention (#3273), so it writes the note
   commitment tree checkpoints that upstream's `put_blocks` writes.

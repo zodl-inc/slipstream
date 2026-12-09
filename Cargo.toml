@@ -82,20 +82,20 @@ ff = "0.14"
 # main still uses has a guard sampler that returns no guards while the Tor
 # consensus omits its bandwidth-weights line. Until a release carries both, every
 # librustzcash workspace crate in our graph comes from public zcash/librustzcash
-# branch michal/MOB-2959/MOB-2961-main-arti-0.44: librustzcash main, with #2333,
-# #3273 and NU8 (on orchard 0.17.0-pre.0 and sapling-crypto 0.10.0-pre.0), plus
-# the Arti 0.44 move. All of them must move together: the git crates depend on
-# each other by path, so leaving one on crates.io would put two copies of it in
-# the graph. Remove this section once a librustzcash release carries both.
+# main at 709c8d91, which has #2333, #3273 and NU8 (on orchard 0.17.0-pre.0 and
+# sapling-crypto 0.10.0-pre.0), and includes the Arti 0.44 move (#3507). All of
+# them must move together: the git crates depend on each other by path, so
+# leaving one on crates.io would put two copies of it in the graph. Remove this
+# section once a librustzcash release carries all of these.
 [patch.crates-io]
-zcash_client_backend = { git = "https://github.com/zcash/librustzcash.git", rev = "9fc2d94f8f6911419deb5ed2c23bbf921229f581" }
-zcash_client_sqlite = { git = "https://github.com/zcash/librustzcash.git", rev = "9fc2d94f8f6911419deb5ed2c23bbf921229f581" }
-zcash_keys = { git = "https://github.com/zcash/librustzcash.git", rev = "9fc2d94f8f6911419deb5ed2c23bbf921229f581" }
-zcash_primitives = { git = "https://github.com/zcash/librustzcash.git", rev = "9fc2d94f8f6911419deb5ed2c23bbf921229f581" }
-zcash_protocol = { git = "https://github.com/zcash/librustzcash.git", rev = "9fc2d94f8f6911419deb5ed2c23bbf921229f581" }
-zcash_address = { git = "https://github.com/zcash/librustzcash.git", rev = "9fc2d94f8f6911419deb5ed2c23bbf921229f581" }
-zcash_encoding = { git = "https://github.com/zcash/librustzcash.git", rev = "9fc2d94f8f6911419deb5ed2c23bbf921229f581" }
-zcash_transparent = { git = "https://github.com/zcash/librustzcash.git", rev = "9fc2d94f8f6911419deb5ed2c23bbf921229f581" }
-zcash_pool_migration = { git = "https://github.com/zcash/librustzcash.git", rev = "9fc2d94f8f6911419deb5ed2c23bbf921229f581" }
-pczt = { git = "https://github.com/zcash/librustzcash.git", rev = "9fc2d94f8f6911419deb5ed2c23bbf921229f581" }
-zip321 = { git = "https://github.com/zcash/librustzcash.git", rev = "9fc2d94f8f6911419deb5ed2c23bbf921229f581" }
+zcash_client_backend = { git = "https://github.com/zcash/librustzcash.git", rev = "709c8d918dc9e4df71c8700e30178a6c78443aa9" }
+zcash_client_sqlite = { git = "https://github.com/zcash/librustzcash.git", rev = "709c8d918dc9e4df71c8700e30178a6c78443aa9" }
+zcash_keys = { git = "https://github.com/zcash/librustzcash.git", rev = "709c8d918dc9e4df71c8700e30178a6c78443aa9" }
+zcash_primitives = { git = "https://github.com/zcash/librustzcash.git", rev = "709c8d918dc9e4df71c8700e30178a6c78443aa9" }
+zcash_protocol = { git = "https://github.com/zcash/librustzcash.git", rev = "709c8d918dc9e4df71c8700e30178a6c78443aa9" }
+zcash_address = { git = "https://github.com/zcash/librustzcash.git", rev = "709c8d918dc9e4df71c8700e30178a6c78443aa9" }
+zcash_encoding = { git = "https://github.com/zcash/librustzcash.git", rev = "709c8d918dc9e4df71c8700e30178a6c78443aa9" }
+zcash_transparent = { git = "https://github.com/zcash/librustzcash.git", rev = "709c8d918dc9e4df71c8700e30178a6c78443aa9" }
+zcash_pool_migration = { git = "https://github.com/zcash/librustzcash.git", rev = "709c8d918dc9e4df71c8700e30178a6c78443aa9" }
+pczt = { git = "https://github.com/zcash/librustzcash.git", rev = "709c8d918dc9e4df71c8700e30178a6c78443aa9" }
+zip321 = { git = "https://github.com/zcash/librustzcash.git", rev = "709c8d918dc9e4df71c8700e30178a6c78443aa9" }
