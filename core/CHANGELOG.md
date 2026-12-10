@@ -12,9 +12,13 @@ workspace.
 
 ### Changed
 
-- Builds against unreleased librustzcash from git rev `709c8d91`: librustzcash main with
-  zcash/librustzcash#2333, #3273 and NU8, plus Arti 0.44 (#3507). With it come `orchard 0.17.0-pre.0`,
-  `sapling-crypto 0.10.0-pre.0` and `zcash_transparent 0.12`. The sparse persistence lane follows
+- Builds against unreleased librustzcash from git rev `15e2d9cb`: librustzcash main with
+  zcash/librustzcash#2333, #3273 and NU8, plus Arti 0.44 (#3507), the post-quantum P2SH receivers
+  (ZIP 273) and the NU8 Sapling rules (ZIP 219). With it come `orchard 0.17.0-pre.0`,
+  `sapling-crypto 0.10.0-pre.0`, `zcash_transparent 0.13.0-pre.0`, `zcash_primitives 0.32.0-pre.0`,
+  `zcash_keys 0.18.0-pre.0`, `zcash_protocol 0.12.0-pre.0`, `zcash_address 0.15.0-pre.0` and
+  `zcash_script 0.7.0-pre.0`. Slipstream itself handles no unified-address receivers, so no
+  behaviour of its own changes. The sparse persistence lane follows
   upstream's `put_blocks` checkpoint planning and anchor retention (#3273), so it writes the note
   commitment tree checkpoints that upstream's `put_blocks` writes.
 - Queued `ScanPriority::Anchor` work (#2333: the unscanned part of the chain-tip pruning window)
