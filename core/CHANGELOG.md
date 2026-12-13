@@ -12,15 +12,21 @@ workspace.
 
 ### Changed
 
-- Builds against unreleased librustzcash from git rev `5cb957bc`: librustzcash main with
+- Builds against unreleased librustzcash from git rev `e7a3eb01`: librustzcash main with
   zcash/librustzcash#2333, #3273 and NU8, plus Arti 0.44 (#3507), the post-quantum P2SH receivers
   (ZIP 273) and the NU8 Sapling rules (ZIP 219). With it come `orchard 0.17.0-pre.0`,
-  `sapling-crypto 0.10.0-pre.0`, `zcash_transparent 0.13.0-pre.0`, `zcash_primitives 0.32.0-pre.0`,
-  `zcash_keys 0.18.0-pre.0`, `zcash_protocol 0.12.0-pre.1`, `zcash_address 0.15.0-pre.0` and
+  `sapling-crypto 0.10.0-pre.0`, `zcash_transparent 0.13.0-pre.1`, `zcash_primitives 0.32.0-pre.1`,
+  `zcash_keys 0.18.0-pre.1`, `zcash_protocol 0.12.0-pre.1`, `zcash_address 0.15.0-pre.1` and
   `zcash_script 0.7.0-pre.0`. Slipstream itself handles no unified-address receivers, so no
   behaviour of its own changes. The sparse persistence lane follows
   upstream's `put_blocks` checkpoint planning and anchor retention (#3273), so it writes the note
   commitment tree checkpoints that upstream's `put_blocks` writes.
+- The sparse persistence facade forwards the transaction expiry that
+  `reserve_next_n_ephemeral_addresses` now takes (ZIP 333 address windows; zcash/librustzcash#3578),
+  so librustzcash releases an ephemeral address reservation whose transaction expired unmined.
+- UTXOs that `refresh_utxos` stores through `put_received_transparent_utxo` are now queued by
+  librustzcash for enhancement and spend detection (zcash/librustzcash#3227). Upgrading an existing
+  wallet database runs a one-time backfill of that queue.
 - Queued `ScanPriority::Anchor` work (#2333: the unscanned part of the chain-tip pruning window)
   counts as pending tip work. At the start of a pass, `Progress::spendable()` is not set while an
   `Anchor` range is queued. It is set when an `Anchor` range finishes scanning, as for `ChainTip`.
