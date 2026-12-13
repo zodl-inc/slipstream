@@ -52,8 +52,9 @@ use zcash_client_backend::data_api::{
     AccountBirthday, AccountPurpose, AddressInfo, BlockMetadata, DecryptedTransaction,
     NullifierQuery, ORCHARD_SHARD_HEIGHT, OutputLockStore, PutBlocksError,
     ReceivedTransactionOutput, SAPLING_SHARD_HEIGHT, ScannedBlock, SeedRelevance, SentTransaction,
-    TransactionDataRequest, TransactionStatus, TransactionsInvolvingAddress, TransparentBalances,
-    WalletCommitmentTrees, WalletRead, WalletSummary, WalletWrite, Zip32Derivation,
+    TransactionDataRequest, TransactionExpiry, TransactionStatus, TransactionsInvolvingAddress,
+    TransparentBalances, WalletCommitmentTrees, WalletRead, WalletSummary, WalletWrite,
+    Zip32Derivation,
     chain::ChainState,
     error::{FindAccountForAddressError, LockError},
     ll::{LowLevelWalletWrite, wallet::PutBlocksError as LlPutBlocksError},
@@ -3361,9 +3362,11 @@ impl WalletWrite for SparseFacade<'_> {
         &mut self,
         account_id: <Self as WalletRead>::AccountId,
         n: usize,
+        expiry: TransactionExpiry,
     ) -> Result<Vec<(TransparentAddress, TransparentAddressMetadata)>, <Self as WalletRead>::Error>
     {
-        self.inner.reserve_next_n_ephemeral_addresses(account_id, n)
+        self.inner
+            .reserve_next_n_ephemeral_addresses(account_id, n, expiry)
     }
     fn set_transaction_status(
         &mut self,
@@ -4203,6 +4206,7 @@ impl WalletWrite for WriteBehindFacade {
         &mut self,
         _account_id: <Self as WalletRead>::AccountId,
         _n: usize,
+        _expiry: TransactionExpiry,
     ) -> Result<Vec<(TransparentAddress, TransparentAddressMetadata)>, <Self as WalletRead>::Error>
     {
         Err(unvirtualized("reserve_next_n_ephemeral_addresses"))
@@ -5086,6 +5090,22 @@ mod write_behind_tests {
         assert!(err.to_string().contains("set_account_name"), "got: {err}");
     }
 
+    /// The write-behind facade holds no connection, so reserving ephemeral addresses through
+    /// it is refused whatever expiry is passed; reservations reach the wallet db outside a scan.
+    #[test]
+    fn write_behind_facade_refuses_ephemeral_reservations() {
+        let mut f = WriteBehindFacade::test_new(BlockHeight::from(1u32), None);
+        let account = zcash_client_sqlite::AccountUuid::from_uuid(uuid::Uuid::nil());
+        let err = f
+            .reserve_next_n_ephemeral_addresses(account, 1, TransactionExpiry::NEVER)
+            .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("reserve_next_n_ephemeral_addresses"),
+            "got: {err}"
+        );
+    }
+
     // ── PersistLane: serial order, depth-1 backpressure, errors, drain ─────────
 
     fn lane(dir: &std::path::Path) -> PersistLane {
@@ -5644,6 +5664,94 @@ mod flush_retained_tests {
             matches!(err, SqliteClientError::AccountUnknown),
             "got: {err}"
         );
+    }
+
+    /// Reserves one ephemeral address through the sparse facade and returns it.
+    fn reserve_one(
+        db: &mut WalletDb<
+            rusqlite::Connection,
+            crate::network::SlipstreamNetwork,
+            SystemClock,
+            rand::rand_core::UnwrapErr<rand::rngs::SysRng>,
+        >,
+        account: zcash_client_sqlite::AccountUuid,
+        expiry: TransactionExpiry,
+    ) -> TransparentAddress {
+        let mut sparse = SparseTreeState::default();
+        let mut facade = SparseFacade {
+            inner: db,
+            sparse: &mut sparse,
+        };
+        let reserved = facade
+            .reserve_next_n_ephemeral_addresses(account, 1, expiry)
+            .expect("reserves");
+        assert_eq!(reserved.len(), 1, "one address per reservation");
+        reserved[0].0
+    }
+
+    /// An ephemeral reservation carrying expiry height `E` reaches the wallet db through the
+    /// sparse facade and is released exactly when the chain tip satisfies
+    /// `tip + 1 - E >= SETTLEMENT_DEPTH` (ZIP 333): at `E + 98` the address stays reserved,
+    /// at `E + 99` the lowest free index, that same address, is handed out again.
+    #[test]
+    fn sparse_facade_reserved_ephemeral_address_is_released_once_its_expiry_settles() {
+        const T: u32 = 3_000_100;
+        const E: u32 = 3_000_200;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut db = fresh_db(dir.path());
+        let birthday = AccountBirthday::from_parts(
+            ChainState::empty(BlockHeight::from(3_000_000u32), BlockHash([0; 32])),
+            None,
+        );
+        let (account, _) = db
+            .create_account("a", &SecretVec::new(vec![7u8; 32]), &birthday, None)
+            .expect("creates the account");
+        db.update_chain_tip(BlockHeight::from(T)).expect("sets tip");
+
+        let expiry = TransactionExpiry::from_expiry_height(BlockHeight::from(E));
+        let reserved = reserve_one(&mut db, account, expiry);
+
+        db.update_chain_tip(BlockHeight::from(E + 98))
+            .expect("moves tip");
+        let still_reserved = reserve_one(&mut db, account, expiry);
+        assert_ne!(
+            still_reserved, reserved,
+            "tip + 1 - E = 99 is below SETTLEMENT_DEPTH, so the address is still reserved"
+        );
+
+        db.update_chain_tip(BlockHeight::from(E + 99))
+            .expect("moves tip");
+        let released = reserve_one(&mut db, account, expiry);
+        assert_eq!(
+            released, reserved,
+            "tip + 1 - E = 100 = SETTLEMENT_DEPTH releases the address, lowest index first"
+        );
+    }
+
+    /// A reservation made with `TransactionExpiry::NEVER` has no expiry height to settle, so
+    /// it is never released however far the chain tip moves.
+    #[test]
+    fn sparse_facade_ephemeral_reservation_without_expiry_is_never_released() {
+        const T: u32 = 3_000_100;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut db = fresh_db(dir.path());
+        let birthday = AccountBirthday::from_parts(
+            ChainState::empty(BlockHeight::from(3_000_000u32), BlockHash([0; 32])),
+            None,
+        );
+        let (account, _) = db
+            .create_account("a", &SecretVec::new(vec![7u8; 32]), &birthday, None)
+            .expect("creates the account");
+        db.update_chain_tip(BlockHeight::from(T)).expect("sets tip");
+
+        let reserved = reserve_one(&mut db, account, TransactionExpiry::NEVER);
+
+        db.update_chain_tip(BlockHeight::from(T + 1_000))
+            .expect("moves tip");
+        let next = reserve_one(&mut db, account, TransactionExpiry::NEVER);
+        assert_ne!(next, reserved, "a NEVER reservation is never released");
     }
 }
 
