@@ -10,8 +10,86 @@ workspace.
 
 ## [Unreleased]
 
+### Added
+
+- Post-quantum OHTTP (the version 2 envelope and version 2 relay weights stay off until the host
+  turns them on; the hybrid suite and its pool apply whenever a key document offers it):
+  - The hybrid HPKE suite MLKEM1024-P384 (`0x0051`) is used whenever the gateway's key document
+    offers it (the strongest suite offered, never one below the network's
+    `OhttpConfig::pq_floor`); requests are padded for their suite, and every post of one request,
+    across its attempts (the freshness retry included), is sealed under the suite of its first
+    sealing or not at all.
+  - `ohttp::sender_pool`: a per-process pool of prepared HPKE sender contexts per gateway key
+    (hybrid suite only; 16 contexts, filled when a key is loaded and after requests use it, never
+    on a timer, on low-priority background threads, at most 2 on devices of up to 4 cores and 4
+    otherwise, never more than the contexts missing; taken oldest first; dropped unused once 5
+    minutes old by the monotonic or the wall clock, when the pool is next used; discarded with
+    its fill threads stopped on a key change, a classic key or a refused key; zeroized, never
+    persisted; inline sealing when empty), `clear()` for the host (on going to the background:
+    empties every pool and stops its fill threads until the next key load or request), and
+    `seal_stats()` / `reset_seal_stats()`: counts and durations of the sealings for the
+    measurement of a sync burst (no request, host or transaction data); `seal_stats_json()` with
+    the debug-only feature `client-trace`, for an SDK's debug FFI.
+  - `ohttp::envelope_v2`: the version 2 key-configuration envelope (Ed25519 + SLH-DSA-SHA2-256s)
+    with its anti-rollback state in a `RollbackStorage` the host provides
+    (`envelope_v2::install(network, EnvelopeV2Settings, storage)`, or
+    `envelope_v2::install_verifier` with the host's own verifier, one per process). Without an
+    installation a network reads the version 1 envelope exactly as before. With one, its clients
+    read the version 2 envelope only, through the relays and then the version 2 DNS manifest and
+    parts, verified on a blocking thread. `EnvelopeV2Settings::new` reads keys trimmed in either
+    case, names the field of a refused value and refuses a `min_signing_generation` above the
+    highest configured signing generation.
+  - `SlipstreamError::OhttpState`: the version 2 anti-rollback state could not be read or written
+    (an unreadable state, a failing storage); no envelope is used until the host repairs it.
+  - Version 2 relay weights (Ed25519 + ML-DSA-87, per-relay exclusion): with the network's
+    post-quantum relay weights key on its `OhttpConfig` (`envelope_v2::parse_relay_weights_pq_key`)
+    and its state loaded (`envelope_v2::relay_weights_storage_path`, `FileRelayWeightsStorage`),
+    the object every accepted version 2 envelope carries sets the relays' shares and exclusions;
+    an excluded relay gets no request, probe or key fetch while the object is valid. Without the
+    key nothing changes.
+  - CLI: the `--ohttp-config` values `pq_floor` (`pq1` only with the version 2 envelope),
+    `signing_pubkey_v2_ed25519`, `signing_pubkey_pq`, their `_next` successors,
+    `min_signing_generation`, `envelope_v2_state` and `relay_weights_pubkey_pq` (version 2 relay
+    weights, state next to `envelope_v2_state`; a key that cannot be used is reported and left
+    out); `--ohttp-seal-stats`.
+
+- `tls::install_default_crypto_provider()` installs Slipstream's rustls provider (aws-lc-rs,
+  X25519MLKEM768 offered first) as the process-wide default unless a default is installed
+  already, and returns `tls::ProcessDefault`: `Slipstream`, or `Other { post_quantum }` for a
+  provider installed earlier, which stays in place. Every call returns the same answer; the
+  outcome is logged once.
+
 ### Changed
 
+- **Breaking (host action):** Slipstream's TLS moves from the ring to the
+  aws-lc-rs provider of rustls, and `zcash_client_backend`'s Tor support keeps ring compiled
+  in. With both providers in the graph, rustls no longer picks a process-wide default by
+  itself, and every `rustls::ClientConfig::builder()` in the host process panics until one is
+  installed; Arti and `zcash_client_backend`'s Tor HTTP client take that path. Hosts call
+  `tls::install_default_crypto_provider()` once at start-up, before any other TLS use (the
+  Swift and Android SDKs in their library-load init), or install a provider of their own.
+  Slipstream also calls it when a session starts and first thing in `TorConn::bootstrap`; a
+  Tor client handed to `TorConn::from_client` must be created after a default is installed.
+  The build compiles aws-lc-sys from C: a C compiler for the target, no CMake or NASM; iOS
+  builds must set `IPHONEOS_DEPLOYMENT_TARGET`. aws-lc-rs 1.19.0 and aws-lc-sys 0.47.0 are
+  pinned exactly; this is the non-FIPS build.
+- The OHTTP client (relay requests, key configuration fetches, DNS-over-HTTPS) and lightwalletd
+  gRPC over TLS (direct and over Tor) offer the hybrid post-quantum key exchange X25519MLKEM768,
+  whatever the process-wide default provider is: they pass Slipstream's provider explicitly, and
+  gRPC TLS now runs in Slipstream's connector instead of tonic's `ClientTlsConfig`. TLS 1.3
+  handshakes offer X25519MLKEM768 first with an X25519 share alongside, so a server without it
+  completes in one round trip on X25519; TLS 1.2 is unchanged. Trust anchors, hostname checks
+  and the verification policy are unchanged; the cryptographic backend under them changes. The
+  post-quantum key exchange protects the TLS connection only: the OHTTP (HPKE) encapsulation
+  and certificate signatures stay classical. Arti's TLS to Tor relays uses the process-wide
+  default, so it offers X25519MLKEM768 only when Slipstream's provider is the default, which
+  also changes that ClientHello.
+- `zodl-ohttp-client` is updated to 2.7.0 (with the features `unstable-anti-rollback` and
+  `unstable-relay-weights-v2`): the hybrid suite, the version 2 envelope (policy versions 1 and 2)
+  and version 2 relay weights.
+- Direct TLS gRPC connects with hyper-util's `HttpConnector`, as tonic's own connector did: the
+  addresses of a host are tried with IPv6 and IPv4 raced (happy eyeballs), so a host whose IPv6
+  address does not answer is reached over IPv4.
 - Builds against unreleased librustzcash from git rev `d067be10`: librustzcash main with
   zcash/librustzcash#2333, #3273 and NU8, plus Arti 0.44 (#3507), the post-quantum P2SH receivers
   (ZIP 273) and the NU8 Sapling rules (ZIP 219). With it come `orchard 0.17.0-pre.0`,

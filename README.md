@@ -71,6 +71,15 @@ cargo build --workspace  # full workspace incl. the parked gpuhash
 Edition 2024, Rust 1.91+. The OHTTP core, `zodl-ohttp-client`, comes from crates.io;
 the build needs no access to private repositories.
 
+TLS runs on rustls with the aws-lc-rs provider (non-FIPS), so the build compiles
+aws-lc-sys from C: it needs a C compiler for the target and nothing else (no CMake; NASM
+only on Windows, which is not a shipped target). Cross builds set the target's C compiler
+as for any `cc` crate (`CC_<target>`, or cargo-ndk on Android). iOS builds must set
+`IPHONEOS_DEPLOYMENT_TARGET` (the SDKs use 16.0): without it the C code is compiled for
+the SDK's default iOS version while rustc links for its own minimum, and the link fails
+with an undefined `___chkstk_darwin`. CI cross-builds `aarch64-linux-android` and
+`aarch64-apple-ios`.
+
 OHTTP configuration is a runtime argument, not a build input: nothing is read from
 the environment at compile time and no endpoint or signing-key default is bundled.
 Library callers pass an `OhttpNetworks` (re-exported from `zodl_slipstream::ohttp`
