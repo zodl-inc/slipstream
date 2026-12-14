@@ -42,6 +42,7 @@ use tracing::info;
 use transparent::{address::TransparentAddress, bundle::OutPoint};
 use zip32::DiversifierIndex;
 
+use zcash_address::unified::PqP2shReceiver;
 use zcash_client_backend::data_api::anchor_retention::AnchorRetention;
 pub(crate) use zcash_client_backend::data_api::ll::wallet::build_subtrees;
 use zcash_client_backend::data_api::ll::wallet::{
@@ -50,7 +51,7 @@ use zcash_client_backend::data_api::ll::wallet::{
 };
 use zcash_client_backend::data_api::{
     AccountBirthday, AccountPurpose, AddressInfo, BlockMetadata, DecryptedTransaction,
-    NullifierQuery, ORCHARD_SHARD_HEIGHT, OutputLockStore, PutBlocksError,
+    NullifierQuery, ORCHARD_SHARD_HEIGHT, OutputLockStore, PqReceiverRequest, PutBlocksError,
     ReceivedTransactionOutput, SAPLING_SHARD_HEIGHT, ScannedBlock, SeedRelevance, SentTransaction,
     TransactionDataRequest, TransactionExpiry, TransactionStatus, TransactionsInvolvingAddress,
     TransparentBalances, WalletCommitmentTrees, WalletRead, WalletSummary, WalletWrite,
@@ -67,6 +68,7 @@ use zcash_client_backend::wallet::{
 };
 use zcash_client_sqlite::error::SqliteClientError;
 use zcash_keys::address::UnifiedAddress;
+use zcash_keys::keys::transparent::pq::PqKeyIndex;
 use zcash_keys::keys::transparent::{TransparentKeyScope, gap_limits::GapLimits};
 use zcash_keys::keys::{UnifiedAddressRequest, UnifiedFullViewingKey, UnifiedSpendingKey};
 use zcash_primitives::block::BlockHash;
@@ -3130,6 +3132,15 @@ impl WalletRead for SparseFacade<'_> {
         self.inner
             .get_ephemeral_transparent_receivers(account, exposure_depth, exclude_used)
     }
+    fn pq_p2sh_receiver_request(
+        &self,
+        account_id: <Self as WalletRead>::AccountId,
+    ) -> Result<
+        Option<PqReceiverRequest<<Self as WalletRead>::AccountId>>,
+        <Self as WalletRead>::Error,
+    > {
+        self.inner.pq_p2sh_receiver_request(account_id)
+    }
     fn get_transparent_balances(
         &self,
         account: Self::AccountId,
@@ -3251,6 +3262,15 @@ impl WalletWrite for SparseFacade<'_> {
         name: &str,
     ) -> Result<(), <Self as WalletRead>::Error> {
         self.inner.set_account_name(account, name)
+    }
+    fn store_pq_p2sh_receivers(
+        &mut self,
+        account_id: <Self as WalletRead>::AccountId,
+        start: PqKeyIndex,
+        receivers: &[PqP2shReceiver],
+    ) -> Result<(), <Self as WalletRead>::Error> {
+        self.inner
+            .store_pq_p2sh_receivers(account_id, start, receivers)
     }
     fn get_next_available_address(
         &mut self,
@@ -3836,6 +3856,15 @@ impl WalletRead for WriteBehindFacade {
     ) -> Result<HashMap<TransparentAddress, TransparentAddressMetadata>, Self::Error> {
         Err(unvirtualized("get_ephemeral_transparent_receivers"))
     }
+    fn pq_p2sh_receiver_request(
+        &self,
+        _account_id: <Self as WalletRead>::AccountId,
+    ) -> Result<
+        Option<PqReceiverRequest<<Self as WalletRead>::AccountId>>,
+        <Self as WalletRead>::Error,
+    > {
+        Err(unvirtualized("pq_p2sh_receiver_request"))
+    }
     fn get_transparent_balances(
         &self,
         _account: Self::AccountId,
@@ -4113,6 +4142,14 @@ impl WalletWrite for WriteBehindFacade {
         _name: &str,
     ) -> Result<(), <Self as WalletRead>::Error> {
         Err(unvirtualized("set_account_name"))
+    }
+    fn store_pq_p2sh_receivers(
+        &mut self,
+        _account_id: <Self as WalletRead>::AccountId,
+        _start: PqKeyIndex,
+        _receivers: &[PqP2shReceiver],
+    ) -> Result<(), <Self as WalletRead>::Error> {
+        Err(unvirtualized("store_pq_p2sh_receivers"))
     }
     fn get_next_available_address(
         &mut self,
@@ -5106,6 +5143,31 @@ mod write_behind_tests {
         );
     }
 
+    /// The write-behind facade holds no connection, so the post-quantum receiver request and
+    /// store are refused; both reach the wallet db outside a scan.
+    #[test]
+    fn write_behind_facade_refuses_pq_receiver_methods() {
+        use zcash_address::unified::{PqP2shReceiver, PqScheme};
+        use zcash_keys::keys::transparent::pq::PqKeyIndex;
+
+        let mut f = WriteBehindFacade::test_new(BlockHeight::from(1u32), None);
+        let account = zcash_client_sqlite::AccountUuid::from_uuid(uuid::Uuid::nil());
+        let err = f.pq_p2sh_receiver_request(account).unwrap_err();
+        assert!(
+            err.to_string().contains("pq_p2sh_receiver_request"),
+            "got: {err}"
+        );
+        let receiver = PqP2shReceiver::from_parts(PqScheme::BONSAI, [1u8; 32]);
+        let start = PqKeyIndex::from_u32(0).expect("in range");
+        let err = f
+            .store_pq_p2sh_receivers(account, start, &[receiver])
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("store_pq_p2sh_receivers"),
+            "got: {err}"
+        );
+    }
+
     // ── PersistLane: serial order, depth-1 backpressure, errors, drain ─────────
 
     fn lane(dir: &std::path::Path) -> PersistLane {
@@ -5616,6 +5678,52 @@ mod flush_retained_tests {
         assert_eq!(
             ranges[0].priority(),
             zcash_client_backend::data_api::scanning::ScanPriority::Historic
+        );
+    }
+
+    /// The post-quantum receiver request and store reach the wallet db: the sparse facade
+    /// forwards both straight to `Db`, so its request equals the wallet's own, and once a
+    /// receiver is stored at the request's first index the wallet no longer asks for it.
+    #[test]
+    fn sparse_facade_pq_receiver_request_and_store_reach_the_wallet_db() {
+        use zcash_address::unified::{PqP2shReceiver, PqScheme};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut db = fresh_db(dir.path());
+        let birthday = AccountBirthday::from_parts(
+            ChainState::empty(BlockHeight::from(1_000u32), BlockHash([0; 32])),
+            None,
+        );
+        let (account, _) = db
+            .create_account("pq", &SecretVec::new(vec![7u8; 32]), &birthday, None)
+            .expect("creates the account");
+        let expected = db.pq_p2sh_receiver_request(account).expect("requests");
+
+        let mut sparse = SparseTreeState::default();
+        let mut facade = SparseFacade {
+            inner: &mut db,
+            sparse: &mut sparse,
+        };
+        let request = facade.pq_p2sh_receiver_request(account).expect("requests");
+        assert_eq!(request, expected);
+        let first = *request
+            .expect("a fresh account asks for receivers")
+            .indices()
+            .start();
+
+        let receiver = PqP2shReceiver::from_parts(PqScheme::BONSAI, [3u8; 32]);
+        facade
+            .store_pq_p2sh_receivers(account, first, &[receiver])
+            .expect("stores");
+
+        let after = db
+            .pq_p2sh_receiver_request(account)
+            .expect("requests again");
+        assert!(
+            after
+                .as_ref()
+                .is_none_or(|request| !request.indices().contains(&first)),
+            "the stored index is no longer requested: {after:?}"
         );
     }
 
