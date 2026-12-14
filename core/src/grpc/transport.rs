@@ -33,7 +33,10 @@ use tower_service::Service;
 
 use crate::{
     error::SlipstreamError,
-    ohttp::{OHTTP_OUTCOME_HEADER, OUTCOME_POLICY_DENIED, OUTCOME_RATE_LIMITED, OUTCOME_TOO_LARGE},
+    ohttp::{
+        OHTTP_OUTCOME_HEADER, OUTCOME_ENVELOPE_STATE, OUTCOME_POLICY_DENIED, OUTCOME_RATE_LIMITED,
+        OUTCOME_TOO_LARGE,
+    },
 };
 
 const OBSOLETE_AUTH_HEADER: &str = "x-ohttp-outcome-auth";
@@ -71,6 +74,7 @@ enum LocalOhttpOutcome {
     PolicyDenied,
     RateLimited,
     TooLarge,
+    EnvelopeState,
 }
 
 impl fmt::Display for LocalOhttpOutcome {
@@ -79,6 +83,7 @@ impl fmt::Display for LocalOhttpOutcome {
             Self::PolicyDenied => OUTCOME_POLICY_DENIED,
             Self::RateLimited => OUTCOME_RATE_LIMITED,
             Self::TooLarge => OUTCOME_TOO_LARGE,
+            Self::EnvelopeState => OUTCOME_ENVELOPE_STATE,
         })
     }
 }
@@ -96,6 +101,7 @@ fn local_status(headers: &mut HeaderMap, local_bridge: bool) -> Option<Status> {
         OUTCOME_POLICY_DENIED => LocalOhttpOutcome::PolicyDenied,
         OUTCOME_RATE_LIMITED => LocalOhttpOutcome::RateLimited,
         OUTCOME_TOO_LARGE => LocalOhttpOutcome::TooLarge,
+        OUTCOME_ENVELOPE_STATE => LocalOhttpOutcome::EnvelopeState,
         _ => return None,
     };
     let code = headers.get("grpc-status")?.to_str().ok()?;
@@ -200,6 +206,9 @@ pub(super) fn status_err(context: &str, status: Status) -> SlipstreamError {
         }
         Some(LocalOhttpOutcome::TooLarge) => {
             SlipstreamError::RequestTooLarge(format!("{context}: {status}"))
+        }
+        Some(LocalOhttpOutcome::EnvelopeState) => {
+            SlipstreamError::OhttpState(format!("{context}: {status}"))
         }
         None => SlipstreamError::Transport(format!("{context}: {status}")),
     }

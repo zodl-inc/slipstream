@@ -51,6 +51,8 @@
 //! network without a configuration has OHTTP off: its gateway host is a plain server.
 
 mod direct_dial;
+pub mod envelope_v2;
+pub mod sender_pool;
 mod third_party_hosts;
 
 use std::{
@@ -84,12 +86,15 @@ use tower_service::Service;
 pub use zcash_protocol::consensus::NetworkType;
 #[cfg(test)]
 use zodl_ohttp_client::CONTENT_TYPE_CHUNKED_RES;
+#[cfg(test)]
+use zodl_ohttp_client::KeyConfig;
 use zodl_ohttp_client::{
     BhttpRequest, BhttpResponse, ChunkedResponseDecoder, ClientProfile, DOH_RESOLVERS,
-    GATEWAY_MAX_ENCAPSULATED_REQUEST_BYTES, GATEWAY_MAX_SEALED_RESPONSE_BYTES, KeyConfig, Network,
-    NetworkRule, RelayBackoff, RelayProbe, RelaySelector, ResponseEvent, SignedKeys, SizeGuard,
-    check_size, doh_query_url, encapsulate_chunked_request, envelope_from_doh_json,
-    relay_status_answered, relay_status_fails_over, signed_config_url, verify_signed_config,
+    EnvelopeV2Manifest, GATEWAY_MAX_ENCAPSULATED_REQUEST_BYTES, GATEWAY_MAX_SEALED_RESPONSE_BYTES,
+    MAX_ENVELOPE_V2_BYTES, Network, NetworkRule, PqFloor, RelayBackoff, RelayProbe, RelaySelector,
+    ResponseEvent, SignedKeys, SizeGuard, SuiteKeyConfig, SuitePin, check_size, doh_query_url,
+    envelope_from_doh_json, envelope_v2_manifest_name, envelope_v2_url, relay_status_answered,
+    relay_status_fails_over, signed_config_url, verify_signed_config,
 };
 /// The OHTTP configuration the application passes in: [`OhttpNetworks`] holds an
 /// [`OhttpConfig`] (gateway host, relay URL, keys DNS name, signing key) for each network that
@@ -138,6 +143,19 @@ const DIRECT_DIAL_TIMEOUT: Duration = Duration::from_secs(15);
 /// connection and over Tor. A relay that does not answer then leaves time for the others and
 /// the DNS fallback within the engine's own deadline. One relay: no bound, as before.
 const KEY_FETCH_RELAY_TIMEOUT: Duration = Duration::from_secs(10);
+/// A key fetch whose source gave no valid version 2 relay weights object, while the newest
+/// object is missing or in the last quarter of its validity, asks up to this many more sources
+/// for the object alone, each for at most [`WEIGHTS_ONLY_SOURCE_TIMEOUT`] (the crate's own rule,
+/// `docs/relay-weights.md`).
+const MAX_WEIGHTS_ONLY_SOURCES: usize = 2;
+const WEIGHTS_ONLY_SOURCE_TIMEOUT: Duration = Duration::from_secs(2);
+/// A source is asked for the object alone for half of what the key fetch has left of its time
+/// (one relay's bound, [`KEY_FETCH_RELAY_TIMEOUT`] or the Tor one, counted from the start of the
+/// fetch), at most [`WEIGHTS_ONLY_SOURCE_TIMEOUT`]; with less than this left it is not asked.
+const MIN_WEIGHTS_ONLY_SOURCE_TIMEOUT: Duration = Duration::from_millis(250);
+/// An object held but not valid yet counts as the newest one when it comes into force within
+/// this time (the crate's rule looks at the newest object held, which it does not expose).
+const HELD_WEIGHTS_LOOKAHEAD_SECS: u64 = 15 * 60;
 const TOR_KEY_FETCH_RELAY_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// The pause an outer 429 without a `Retry-After` starts (the ZIP's reference default). The
@@ -283,6 +301,9 @@ pub(crate) const OUTCOME_POLICY_DENIED: &str = "policy-denied";
 pub(crate) const OUTCOME_RATE_LIMITED: &str = "rate-limited";
 /// An outer 413, or a sealed request over 10 MiB that was not sent.
 pub(crate) const OUTCOME_TOO_LARGE: &str = "too-large";
+/// The version 2 anti-rollback state could not be read or written (an unreadable state, a
+/// failing storage): OHTTP of the network stays off until the host repairs it.
+pub(crate) const OUTCOME_ENVELOPE_STATE: &str = "envelope-state";
 
 /// Verified key configurations shared by every connection to the same gateway through the same
 /// relay under the same configuration, so that a new connection (a tip probe, a fetch worker, an
@@ -300,7 +321,7 @@ struct SharedKeyId {
 }
 
 /// Every value of the configuration a client works under: its gateway's network and that
-/// network's gateway host, relay URL, keys DNS name, signing key and relay weights key. The cache keys hold the
+/// network's gateway host, relay URL, keys DNS name, signing key and relay weights keys. The cache keys hold the
 /// values themselves (an [`OhttpConfig`] is not `Hash`), so that nothing cached under one
 /// configuration serves another, a key verified under another signer included. The Tor
 /// client's shared connections are kept with it too (`connector::TorConn`).
@@ -317,6 +338,17 @@ pub(crate) struct ConfigurationKey {
     /// The key that signs relay weights blocks, if one is configured: a client draws and checks
     /// blocks under it, so a client built without it or with another must not be reused.
     relay_weights_key: Option<[u8; 32]>,
+    /// The post-quantum relay weights key, if one is configured (its generation and key id):
+    /// only a client built with it takes version 2 relay weights objects and keeps to their
+    /// exclusions, so a client built without it or with another must not be reused.
+    relay_weights_pq_key: Option<(u64, String)>,
+    /// The network's post-quantum floor ([`OhttpConfig::pq_floor`]): a key selected under a lower
+    /// floor must not serve a client of a higher one.
+    pq_floor: PqFloor,
+    /// The generation of the network's version 2 installation ([`envelope_v2::install`]), if it
+    /// has one: a key from a version 1 envelope never serves a client that reads version 2, nor a
+    /// key verified under one installation a client of another.
+    envelope_v2: Option<u64>,
 }
 
 /// Shows the network only, so that no log line or panic message can carry a configured value.
@@ -342,6 +374,11 @@ impl ConfigurationKey {
             keys_dns_name: config.keys_dns_name().to_owned(),
             signing_pubkey: config.signing_pubkey().to_bytes(),
             relay_weights_key: config.relay_weights_key().map(|key| key.to_bytes()),
+            relay_weights_pq_key: config
+                .relay_weights_pq_key()
+                .map(|key| (key.generation(), key.key_id())),
+            pq_floor: config.pq_floor(),
+            envelope_v2: envelope_v2::installation(network).map(|i| i.generation),
         })
     }
 }
@@ -837,6 +874,12 @@ impl OhttpConnector {
         self.client.key_config_observed(false, Some(health)).await?;
         self.client.check_relay_pause()?;
         health.boundary(HealthStage::Connection);
+        // No connection to a relay that a version 2 relay weights object excludes: the requests
+        // go to the permitted ones, and each opens its own connection.
+        if !self.client.relay_permitted(0) {
+            tracing::debug!("ohttp: the first relay is excluded; no warm connection");
+            return Ok(());
+        }
         if self
             .client
             .h2_sender(&self.client.relay)
@@ -886,15 +929,49 @@ impl Service<Uri> for OhttpConnector {
     }
 }
 
-/// The gateway key in use and the end of the signed configuration it came from.
-#[derive(Clone, Copy, Debug)]
+/// The gateway key in use, the post-quantum floor it was selected under (every request to it is
+/// sealed under that floor too) and the end of the signed configuration it came from.
+#[derive(Clone, Debug)]
 struct CachedKey {
-    config: KeyConfig,
+    config: SuiteKeyConfig,
+    floor: PqFloor,
     /// Unix time (seconds) at which the signed envelope stops being valid.
     not_after: u64,
+    /// Whether the envelope it came from gave a version 2 relay weights object that was taken
+    /// (or is the one held). Read right after the fetch only: it says nothing on a kept key.
+    weights_supplied: bool,
+}
+
+impl CachedKey {
+    /// A classic key under no floor (the tests' fixtures).
+    #[cfg(test)]
+    fn classic(config: KeyConfig, not_after: u64) -> Self {
+        Self {
+            config: config.into(),
+            floor: PqFloor::None,
+            not_after,
+            weights_supplied: false,
+        }
+    }
+
+    fn key_id(&self) -> u8 {
+        self.config.key_id()
+    }
+}
+
+/// The post-quantum floor `networks` configures for `network` ([`OhttpConfig::pq_floor`]).
+fn configured_floor(networks: &OhttpNetworks, network: Network) -> PqFloor {
+    networks
+        .get(network)
+        .map_or(PqFloor::None, OhttpConfig::pq_floor)
 }
 
 fn unix_now() -> Result<u64, String> {
+    // The tests of envelopes signed once for a fixed time read that time on their own thread.
+    #[cfg(test)]
+    if let Some(now) = tests::FIXED_NOW.with(std::cell::Cell::get) {
+        return Ok(now);
+    }
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
@@ -951,18 +1028,196 @@ fn open_signed_keys(
     let network = gateway_network(networks, gateway_host)?;
     let keys = verify_signed_config(networks, json, network, now, &profile.signed_config)
         .map_err(|e| e.to_string())?;
-    select_signed_key(profile, &keys)
+    select_signed_key(profile, &keys, configured_floor(networks, network))
 }
 
-/// The key `profile` selects from the document of a checked envelope, kept until the envelope
-/// ends.
-fn select_signed_key(profile: &ClientProfile, keys: &SignedKeys) -> Result<CachedKey, String> {
-    let config = KeyConfig::select_with(&keys.document, &profile.key_selection)
+/// The key `profile` selects from the document of a checked envelope (the strongest suite it
+/// offers, never one below `floor`), kept until the envelope ends.
+fn select_signed_key(
+    profile: &ClientProfile,
+    keys: &SignedKeys,
+    floor: PqFloor,
+) -> Result<CachedKey, String> {
+    let config = SuiteKeyConfig::select_with(&keys.document, &profile.key_selection, floor)
         .map_err(|e| e.to_string())?;
     Ok(CachedKey {
         config,
+        floor,
         not_after: keys.not_after,
+        weights_supplied: false,
     })
+}
+
+/// The time one source is asked for the relay weights object alone, with `left` of the key
+/// fetch's time: half of it, at most [`WEIGHTS_ONLY_SOURCE_TIMEOUT`]; `None` (not asked) when
+/// that is less than [`MIN_WEIGHTS_ONLY_SOURCE_TIMEOUT`].
+fn weights_only_source_budget(left: Duration) -> Option<Duration> {
+    let budget = (left / 2).min(WEIGHTS_ONLY_SOURCE_TIMEOUT);
+    (budget >= MIN_WEIGHTS_ONLY_SOURCE_TIMEOUT).then_some(budget)
+}
+
+/// Why an envelope was not used.
+#[derive(Debug)]
+enum OpenFailure {
+    /// The envelope does not verify or offers no usable key (another source may give one).
+    Refused(String),
+    /// The network's version 2 anti-rollback state could not be read or written: no envelope
+    /// from any source is used until the host repairs it.
+    State(String),
+}
+
+impl std::fmt::Display for OpenFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            OpenFailure::Refused(e) => f.write_str(e),
+            OpenFailure::State(e) => write!(f, "version 2 state: {e}"),
+        }
+    }
+}
+
+impl From<String> for OpenFailure {
+    fn from(e: String) -> Self {
+        OpenFailure::Refused(e)
+    }
+}
+
+/// Whether `error` of a version 2 acceptance is the anti-rollback state's own failure (an
+/// unreadable state, a state of another network, a storage that fails or stays contended), not
+/// a verdict on the envelope. Only the host can repair any of them.
+fn is_state_failure(error: &zodl_ohttp_client::Error) -> bool {
+    use zodl_ohttp_client::{Error, RollbackError};
+    matches!(
+        error,
+        Error::Rollback(
+            RollbackError::UnreadableState
+                | RollbackError::OtherNetwork
+                | RollbackError::Storage(_)
+                | RollbackError::Contended
+        )
+    )
+}
+
+/// Whether `error` is the verifier's refusal for having no verification left in its window: a
+/// refusal that says nothing about the envelope.
+fn is_budget_refusal(error: &zodl_ohttp_client::Error) -> bool {
+    matches!(error, zodl_ohttp_client::Error::KeyConfig(detail) if detail.contains("verification budget"))
+}
+
+/// Verify a version 2 envelope `body` for `gateway_host` with the network's installation (both
+/// signatures, the anti-rollback state, persisted before this returns) and pick the key out of
+/// it, under the highest of the configured, compiled and signed post-quantum floors. When the
+/// network's configuration has the post-quantum relay weights key, the version 2 relay weights
+/// object the envelope carries (policy version 2) is handed to it, checked on its own; whatever
+/// becomes of the object, the envelope's key stands. Blocking (the state's storage I/O): the
+/// async callers run it on a blocking thread.
+fn open_envelope_v2(
+    installation: &envelope_v2::Installation,
+    networks: &OhttpNetworks,
+    profile: &ClientProfile,
+    body: &[u8],
+    gateway_host: &str,
+    now: u64,
+) -> Result<CachedKey, OpenFailure> {
+    let network = gateway_network(networks, gateway_host)?;
+    if installation.verifier.network() != network {
+        return Err(OpenFailure::Refused(
+            "version 2 settings of another network".to_owned(),
+        ));
+    }
+    let accepted = {
+        // Held across the acceptance, so that what is recorded is the outcome of the latest
+        // acceptance of the network (the verifier takes one at a time as well).
+        let mut state_failure = installation
+            .state_failure
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        match installation.verifier.accept(body, now) {
+            Ok(accepted) => {
+                *state_failure = None;
+                accepted
+            }
+            Err(e) if is_state_failure(&e) => {
+                let detail = e.to_string();
+                *state_failure = Some((detail.clone(), std::time::Instant::now()));
+                return Err(OpenFailure::State(detail));
+            }
+            // The failed writes used the verifier's budget up: still the state's failure,
+            // while the verifications of that failure are in the budget's window. Later the
+            // refusal is the budget's own (the state may have been repaired since).
+            Err(e) if is_budget_refusal(&e) => {
+                return Err(match state_failure.as_ref() {
+                    Some((detail, at))
+                        if at.elapsed() < zodl_ohttp_client::ENVELOPE_V2_VERIFICATION_WINDOW =>
+                    {
+                        OpenFailure::State(detail.clone())
+                    }
+                    _ => OpenFailure::Refused(e.to_string()),
+                });
+            }
+            Err(e) => return Err(OpenFailure::Refused(e.to_string())),
+        }
+    };
+    let weights_supplied = take_relay_weights_v2(networks, network, &accepted, now);
+    let floor = configured_floor(networks, network)
+        .max(installation.floors.pq_floor)
+        .max(accepted.floor());
+    let config = SuiteKeyConfig::select_with(accepted.configs(), &profile.key_selection, floor)
+        .map_err(|e| OpenFailure::Refused(e.to_string()))?;
+    Ok(CachedKey {
+        config,
+        floor,
+        not_after: accepted.not_after(),
+        weights_supplied,
+    })
+}
+
+/// The version 2 relay weights object of the accepted envelope `accepted`, taken by the
+/// network's configuration when it has the post-quantum relay weights key (version 2 relay
+/// weights on); nothing otherwise. Its shares and exclusions apply to every relay choice of the
+/// process for that configuration at once, and it is kept in the host's relay weights storage.
+/// A refused object changes nothing (logged by kind, never a value). Whether the envelope gave
+/// an object that was taken (or is the one held).
+fn take_relay_weights_v2(
+    networks: &OhttpNetworks,
+    network: Network,
+    accepted: &zodl_ohttp_client::AcceptedEnvelopeV2,
+    now: u64,
+) -> bool {
+    let Some(config) = networks
+        .get(network)
+        .filter(|config| config.relay_weights_pq_key().is_some())
+    else {
+        return false;
+    };
+    match config.take_relay_weights_v2_from_envelope_v2_for(network, accepted, now) {
+        Ok(_) => {
+            tracing::debug!(
+                network = network.as_str(),
+                "ohttp: version 2 relay weights taken"
+            );
+            true
+        }
+        Err(zodl_ohttp_client::RelayWeightsV2Refused::Absent) => false,
+        Err(refused) => {
+            tracing::debug!(
+                network = network.as_str(),
+                refused = ?refused,
+                "ohttp: version 2 relay weights object not taken"
+            );
+            false
+        }
+    }
+}
+
+/// The DoH query URL for `resolver` and the TXT record `name`, in the form of
+/// [`doh_query_url`] (which builds it for a network's keys DNS name only): the version 2
+/// manifest and its parts have names of their own.
+fn doh_txt_query_url(resolver: &str, name: &str) -> String {
+    if resolver.contains("dns.google") {
+        format!("{resolver}?name={name}&type=TXT&edns_client_subnet=0.0.0.0/0")
+    } else {
+        format!("{resolver}?name={name}&type=TXT")
+    }
 }
 
 struct HttpsTarget {
@@ -1287,7 +1542,11 @@ impl OuterAnswer for RelayStream {
 /// the relay's running pause, is the relay's back-off signal, not a relay that could not deliver:
 /// the client waits instead of asking the resolvers.
 fn relay_failure_has_dns_fallback(err: &RoundTripError) -> bool {
-    !matches!(err, RoundTripError::RateLimited { .. })
+    // A broken version 2 state refuses the envelope from DNS too.
+    !matches!(
+        err,
+        RoundTripError::RateLimited { .. } | RoundTripError::EnvelopeState(_)
+    )
 }
 
 /// The headers of a DoH query: the client's fixed key-fetch headers (`Accept-Encoding`,
@@ -1548,6 +1807,7 @@ impl RequestHealth {
             RoundTripError::Transport(_) => {
                 classified.unwrap_or(HealthOutcome::TransportUnavailable)
             }
+            RoundTripError::EnvelopeState(_) => HealthOutcome::ConfigurationFailure,
         };
         self.finish(outcome, stage);
     }
@@ -1714,6 +1974,10 @@ enum RoundTripError {
     /// at it, or its opened body is longer than the caller allowed (gRPC `RESOURCE_EXHAUSTED`,
     /// not retried). The request had been sent.
     ResponseTooLarge(String),
+    /// The network's version 2 anti-rollback state could not be read or written (an unreadable
+    /// state, a failing storage): no envelope is used until the host repairs it (gRPC
+    /// `UNAVAILABLE`, marked [`OUTCOME_ENVELOPE_STATE`]; `SlipstreamError::OhttpState`).
+    EnvelopeState(String),
 }
 
 impl From<RoundTripError> for crate::error::SlipstreamError {
@@ -1725,6 +1989,7 @@ impl From<RoundTripError> for crate::error::SlipstreamError {
             RoundTripError::TooLarge(detail) | RoundTripError::ResponseTooLarge(detail) => {
                 Self::RequestTooLarge(detail)
             }
+            RoundTripError::EnvelopeState(detail) => Self::OhttpState(detail),
         }
     }
 }
@@ -1767,6 +2032,7 @@ impl std::fmt::Display for RoundTripError {
             RoundTripError::Transport(e)
             | RoundTripError::TooLarge(e)
             | RoundTripError::ResponseTooLarge(e) => f.write_str(e),
+            RoundTripError::EnvelopeState(e) => write!(f, "OHTTP version 2 state: {e}"),
             RoundTripError::Decode(e) => write!(f, "bhttp decode: {e}"),
             RoundTripError::RateLimited { detail, .. } => f.write_str(detail),
         }
@@ -1938,7 +2204,10 @@ where
     R: FnOnce() -> RF,
     RF: Future<Output = ()>,
 {
-    run_exchange_chunked_observed(key, request, post, drop_key, None).await
+    let key = CachedKey::classic(key, u64::MAX);
+    let pin = std::sync::Mutex::new(SuitePin::new());
+    run_exchange_chunked_observed(&key, "gateway.invalid", request, &pin, post, drop_key, None)
+        .await
 }
 
 /// The relay POST loop for chunked OHTTP. Returns the decoder and the relay's answer (buffered
@@ -1959,8 +2228,10 @@ where
 /// request is handed to the relay connection: until then a post may still fail without having
 /// sent anything.
 async fn run_exchange_chunked_observed<A, P, PF, R, RF>(
-    key: KeyConfig,
+    key: &CachedKey,
+    gateway_host: &str,
     request: &BhttpRequest,
+    pin: &std::sync::Mutex<SuitePin>,
     mut post: P,
     drop_key: R,
     health: Option<&RequestHealth>,
@@ -1976,16 +2247,39 @@ where
         health.boundary(HealthStage::Connection);
     }
     let mut resent = false;
+    // `pin` holds the suite of the request's first sealing, across every post of it and across
+    // its attempts (the freshness retry included, which may run under a key fetched afresh): a
+    // later post is sealed under the same suite or not sent.
     let (opener, answer) = loop {
-        let encoded =
-            zodl_ohttp_client::encode_bhttp_request(request, &ClientProfile::SLIPSTREAM.encode)
-                .map_err(|e| {
-                    if let Some(health) = health {
-                        health.classify(HealthOutcome::ConfigurationFailure);
-                    }
-                    RoundTripError::Transport(e.to_string())
-                })?;
-        let (sealed, opener) = encapsulate_chunked_request(&key, &encoded).map_err(|e| {
+        // Padded for the key's suite (a hybrid request pads less, so that it is as long on the
+        // wire as a classic one of its size class).
+        let encoded = zodl_ohttp_client::encode_bhttp_request_for_suite(
+            request,
+            &ClientProfile::SLIPSTREAM.encode,
+            key.config.suite(),
+        )
+        .map_err(|e| match e {
+            // A message above what either suite seals: refused before it is encoded, as a
+            // sealed request over the cap is (nothing is sent).
+            zodl_ohttp_client::Error::TooLarge { max } => {
+                RoundTripError::TooLarge(format!("request not sent: over {max} bytes"))
+            }
+            e => {
+                if let Some(health) = health {
+                    health.classify(HealthOutcome::ConfigurationFailure);
+                }
+                RoundTripError::Transport(e.to_string())
+            }
+        })?;
+        // A prepared sender context of the gateway's pool when it has one (the hybrid suite),
+        // else inline; both under the key's floor and the request's pin.
+        let sealed = {
+            let mut pin = pin
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            sender_pool::seal(gateway_host, &key.config, key.floor, &mut pin, &encoded)
+        };
+        let (sealed, opener) = sealed.map_err(|e| {
             if let Some(health) = health {
                 health.classify(HealthOutcome::ConfigurationFailure);
             }
@@ -2605,6 +2899,10 @@ struct OhttpClient {
     #[cfg(test)]
     injected_pre_sends: std::sync::atomic::AtomicUsize,
     key_config: Mutex<Option<CachedKey>>,
+    /// The version 2 installation of the gateway's network when the host turned it on
+    /// ([`envelope_v2::install`]) before this client was created: the client then reads the
+    /// version 2 envelope only.
+    envelope_v2: Option<Arc<envelope_v2::Installation>>,
     tls: Arc<rustls::ClientConfig>,
     dialer: Dialer,
     /// One multiplexed HTTP/2 connection per `host:port`, shared by all concurrent RPCs. Opening a
@@ -2748,13 +3046,12 @@ impl OhttpClient {
         drop(client_trace_prefix);
         let roots =
             rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-        let mut tls = rustls::ClientConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
-        ))
-        .with_safe_default_protocol_versions()
-        .map_err(|e| format!("tls versions: {e}"))?
-        .with_root_certificates(roots)
-        .with_no_client_auth();
+        let mut tls =
+            rustls::ClientConfig::builder_with_provider(Arc::new(crate::tls::crypto_provider()))
+                .with_safe_default_protocol_versions()
+                .map_err(|e| format!("tls versions: {e}"))?
+                .with_root_certificates(roots)
+                .with_no_client_auth();
         tls.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
         // Fresh connections must not carry a TLS session identity across connection rotations
         // or isolated Tor circuits. Keep normal certificate and hostname verification.
@@ -2789,6 +3086,10 @@ impl OhttpClient {
             #[cfg(test)]
             injected_pre_sends: std::sync::atomic::AtomicUsize::new(0),
             key_config: Mutex::new(None),
+            envelope_v2: gateway_network(networks, gateway_host)
+                .ok()
+                .filter(|network| networks.get(*network).is_some())
+                .and_then(envelope_v2::installation),
             tls: Arc::new(tls),
             dialer,
             h2_pool: Arc::new(Mutex::new(HashMap::new())),
@@ -2816,6 +3117,10 @@ impl OhttpClient {
             .connect(server_name, io)
             .await
             .map_err(|e| HttpsError::classify_tls_error(e, &target.host, label))?;
+        tracing::debug!(
+            key_exchange = ?tls.get_ref().1.negotiated_key_exchange_group().map(|g| g.name()),
+            "OHTTP TLS established"
+        );
         let is_h2 = tls.get_ref().1.alpn_protocol() == Some(b"h2");
         Ok((tls, is_h2))
     }
@@ -3305,6 +3610,147 @@ impl OhttpClient {
         Some((index, probe))
     }
 
+    /// The configuration of this client's gateway when it has version 2 relay weights on (the
+    /// post-quantum relay weights key), else `None`.
+    fn weights_v2_config(&self) -> Option<&OhttpConfig> {
+        gateway_network(&self.ohttp, &self.gateway_host)
+            .ok()
+            .and_then(|network| self.ohttp.get(network))
+            .filter(|config| config.relay_weights_pq_key().is_some())
+    }
+
+    /// Whether relay `index` may be sent to now: always, unless version 2 relay weights are on
+    /// and a valid object excludes it (`OhttpConfig::relay_permitted`). Checked right before a
+    /// post or a key fetch uses a relay chosen earlier.
+    fn relay_permitted(&self, index: usize) -> bool {
+        self.weights_v2_config()
+            .is_none_or(|config| config.relay_permitted(self.relay_at(index).0))
+    }
+
+    /// The relays to fetch the signed key configuration through, as indexes of
+    /// [`Self::relay_at`], in the order to try them: list order; with version 2 relay weights
+    /// on, the configuration's envelope sources instead (`OhttpConfig::signed_config_sources`:
+    /// none through an excluded relay, the first drawn among the relays above weight 0, relays
+    /// of weight 0 last), each named by its first relay.
+    fn key_source_order(&self) -> Vec<usize> {
+        let all = || (0..self.relay_count()).collect::<Vec<_>>();
+        let Some(config) = self.weights_v2_config() else {
+            return all();
+        };
+        match config.signed_config_sources(self.profile.signed_config_url) {
+            Ok(sources) => sources
+                .iter()
+                .filter_map(|source| {
+                    let first = source.relay_urls.first()?;
+                    (0..self.relay_count()).find(|&i| self.relay_at(i).0 == first)
+                })
+                .collect(),
+            // A list whose relays all give one envelope URL: the relays not excluded, in order.
+            Err(_) => all()
+                .into_iter()
+                .filter(|&i| self.relay_permitted(i))
+                .collect(),
+        }
+    }
+
+    /// Whether version 2 relay weights are on (with the version 2 envelope, their only carrier)
+    /// and an object is due at `now`: none is held, or the newest one held is in the last
+    /// quarter of its validity. The newest one is the one that comes into force within
+    /// [`HELD_WEIGHTS_LOOKAHEAD_SECS`], else the one in force.
+    fn relay_weights_due(&self, now: u64) -> bool {
+        let Some(config) = self
+            .weights_v2_config()
+            .filter(|_| self.envelope_v2.is_some())
+        else {
+            return false;
+        };
+        let held_at = |at: u64| match config.relay_weights_at(at) {
+            RelayWeightsStatus::Block(held) => Some(held),
+            _ => None,
+        };
+        match held_at(now.saturating_add(HELD_WEIGHTS_LOOKAHEAD_SECS)).or_else(|| held_at(now)) {
+            Some(held) => {
+                let span = held.not_after().saturating_sub(held.not_before());
+                now >= held.not_after().saturating_sub(span / 4)
+            }
+            None => true,
+        }
+    }
+
+    /// Whether relay `index` has a share above 0 at `now` (always, while no object sets shares).
+    fn relay_has_share(&self, index: usize, now: u64) -> bool {
+        let Some(config) = self.weights_v2_config() else {
+            return true;
+        };
+        let RelayWeightsStatus::Block(held) = config.relay_weights_at(now) else {
+            return true;
+        };
+        let url = self.relay_at(index).0;
+        config
+            .relays()
+            .iter()
+            .position(|relay| relay.url() == url)
+            .and_then(|i| held.weights().get(i).copied())
+            .is_none_or(|weight| weight > 0)
+    }
+
+    /// Asks up to [`MAX_WEIGHTS_ONLY_SOURCES`] of `sources` (the key sources after the one that
+    /// gave the keys) for the version 2 relay weights object alone, when one is due
+    /// ([`Self::relay_weights_due`]): never through a relay that is excluded, paused or of
+    /// weight 0, each for half of what is left until `deadline`, at most
+    /// [`WEIGHTS_ONLY_SOURCE_TIMEOUT`] (none with less than
+    /// [`MIN_WEIGHTS_ONLY_SOURCE_TIMEOUT`]). The envelope of such a source is verified like any
+    /// other (its object is taken on the way), and no failure here fails the key fetch. Its key
+    /// is not used, with one exception: an envelope that signs a higher post-quantum floor than
+    /// `floor` (the floor of the key the fetch has) gives the key to use, which is returned,
+    /// so that the fetch does not go on under a floor the network has raised. When the sources
+    /// before the one that gave the key already used up that time, nothing is asked: the next
+    /// key fetch looks again.
+    async fn look_for_relay_weights(
+        &self,
+        sources: &[(usize, HttpsTarget)],
+        deadline: std::time::Instant,
+        floor: PqFloor,
+    ) -> Option<CachedKey> {
+        let Ok(now) = unix_now() else {
+            return None;
+        };
+        if !self.relay_weights_due(now) {
+            return None;
+        }
+        let mut stricter: Option<CachedKey> = None;
+        let mut asked = 0;
+        for (index, target) in sources {
+            if asked == MAX_WEIGHTS_ONLY_SOURCES {
+                break;
+            }
+            if !self.relay_permitted(*index)
+                || self.relay_paused(*index).is_some()
+                || !self.relay_has_share(*index, now)
+            {
+                continue;
+            }
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            let Some(budget) = weights_only_source_budget(left) else {
+                break;
+            };
+            asked += 1;
+            let pause_key = self.pause_key(self.relay_at(*index).0);
+            let fetch = self.fetch_signed_keys_via(target, &pause_key, None);
+            if let Ok(Ok(key)) = tokio::time::timeout(budget, fetch).await {
+                let supplied = key.weights_supplied;
+                if key.floor > stricter.as_ref().map_or(floor, |k| k.floor) {
+                    stricter = Some(key);
+                }
+                if supplied {
+                    tracing::debug!("ohttp: version 2 relay weights taken from another source");
+                    break;
+                }
+            }
+        }
+        stricter
+    }
+
     /// What is left of the `Retry-After` pause of relay `index`, if one runs.
     fn relay_paused(&self, index: usize) -> Option<Duration> {
         RelayBackoff::global().remaining(&self.pause_key(self.relay_at(index).0))
@@ -3331,8 +3777,10 @@ impl OhttpClient {
     /// stays out until its window ends (`RELAY_PROBE_WINDOW`, 30 s), which only moves load.
     fn relay_for_post(&self, pick: &RelayPick) -> Result<(usize, RelayProbe), HttpsError> {
         let (index, probe) = match pick.take_next() {
-            Some(next) => next,
-            None => {
+            // A relay set earlier (a move or the resend) is checked again against the version 2
+            // relay weights in force now: one excluded since then takes nothing.
+            Some(next) if self.relay_permitted(next.0) => next,
+            _ => {
                 if let Some((index, wait)) = self.shortest_pause() {
                     pick.note_last(index);
                     return Err(HttpsError::RelayPaused(relay_pause_message(wait)));
@@ -3550,7 +3998,7 @@ impl OhttpClient {
     /// its verification fails. A relay 429, or the relay's running pause, is
     /// [`RoundTripError::RateLimited`] as on a post, without the DNS fallback.
     #[cfg(test)]
-    async fn key_config(&self, refresh: bool) -> Result<KeyConfig, RoundTripError> {
+    async fn key_config(&self, refresh: bool) -> Result<CachedKey, RoundTripError> {
         self.key_config_observed(refresh, None).await
     }
 
@@ -3558,7 +4006,7 @@ impl OhttpClient {
         &self,
         refresh: bool,
         health: Option<&RequestHealth>,
-    ) -> Result<KeyConfig, RoundTripError> {
+    ) -> Result<CachedKey, RoundTripError> {
         if let Some(health) = health {
             health.boundary(HealthStage::KeyConfiguration);
         }
@@ -3569,7 +4017,7 @@ impl OhttpClient {
                 let now = unix_now().map_err(RoundTripError::Transport)?;
                 if let Some(k) = cached.as_ref() {
                     if self.profile.cache.is_fresh(Some(k.not_after), now) {
-                        return Ok(k.config);
+                        return Ok(k.clone());
                     }
                     tracing::info!(
                         network = ?gateway_network(&self.ohttp, &self.gateway_host).ok(),
@@ -3579,12 +4027,12 @@ impl OhttpClient {
                     );
                 }
                 // Another connection to this gateway through this relay may hold a valid one.
-                let shared = shared_keys().get(&shared_key).copied();
+                let shared = shared_keys().get(&shared_key).cloned();
                 if let Some(k) = shared
                     && self.profile.cache.is_fresh(Some(k.not_after), now)
                 {
-                    *cached = Some(k);
-                    return Ok(k.config);
+                    *cached = Some(k.clone());
+                    return Ok(k);
                 }
             }
             // The kept key is discarded before the fetch that replaces it, so a failed fetch
@@ -3608,13 +4056,22 @@ impl OhttpClient {
         // The relay's running pause (every relay's, with a list), and a relay or signed config
         // URL that is not https, fail closed before any request and without the DNS fallback.
         self.check_relay_pause()?;
-        let mut sources = Vec::with_capacity(self.relay_count());
-        for index in 0..self.relay_count() {
+        // With every source excluded (version 2 relay weights) the order is empty: the DNS
+        // fallback is then the one source left, as when the sources are excluded during the
+        // fetch.
+        let order = self.key_source_order();
+        let mut sources = Vec::with_capacity(order.len());
+        for index in order {
             let (relay_url, _) = self.relay_at(index);
             parse_https(relay_url).map_err(RoundTripError::Transport)?;
-            let signed_config_url_str =
+            let mut signed_config_url_str =
                 signed_config_url(relay_url, self.profile.signed_config_url)
                     .map_err(|e| RoundTripError::Transport(e.to_string()))?;
+            // Version 2: its own path next to the version 1 envelope, never version 1.
+            if self.envelope_v2.is_some() {
+                signed_config_url_str = envelope_v2_url(&signed_config_url_str)
+                    .map_err(|e| RoundTripError::Transport(e.to_string()))?;
+            }
             let signed_config_target =
                 parse_https(&signed_config_url_str).map_err(RoundTripError::Transport)?;
             sources.push((index, signed_config_target));
@@ -3624,10 +4081,16 @@ impl OhttpClient {
         // whose pause runs is passed over, as rate limited), then the DNS fallback. A fetch
         // failure holds no relay out of the choice of posts. With a list, each relay but the
         // last gets a bounded time, so that one that does not answer leaves time for the next.
-        let last = sources.len() - 1;
+        let last = sources.len().saturating_sub(1);
+        let fetch_started = std::time::Instant::now();
         let mut relay_errs = Vec::new();
         let mut fetched = None;
+        let mut rest = &sources[sources.len()..];
         for (n, (index, target)) in sources.iter().enumerate() {
+            // Excluded since the order was taken (a version 2 relay weights object): skipped.
+            if !self.relay_permitted(*index) {
+                continue;
+            }
             if let Some(wait) = self.relay_paused(*index) {
                 relay_errs.push(RoundTripError::RateLimited {
                     detail: relay_pause_message(wait),
@@ -3661,18 +4124,48 @@ impl OhttpClient {
             match result {
                 Ok(cfg) => {
                     fetched = Some(cfg);
+                    rest = &sources[n + 1..];
                     break;
                 }
+                // The anti-rollback state refuses every source alike: no source is tried
+                // further, and the host is told it is the state.
+                Err(state @ RoundTripError::EnvelopeState(_)) => return Err(state),
                 Err(relay_err) => relay_errs.push(relay_err.rate_limited_by(Some(*index))),
             }
         }
 
         let cfg = match fetched {
-            Some(cfg) => cfg,
+            Some(cfg) => {
+                // The keys stand; the relay weights object alone is looked for further when
+                // this source gave none and one is due.
+                if !cfg.weights_supplied {
+                    let bound = if self.dialer.is_tor() {
+                        TOR_KEY_FETCH_RELAY_TIMEOUT
+                    } else {
+                        KEY_FETCH_RELAY_TIMEOUT
+                    };
+                    match self
+                        .look_for_relay_weights(rest, fetch_started + bound, cfg.floor)
+                        .await
+                    {
+                        // Another source's envelope signs a higher floor: its key is used.
+                        Some(stricter) => stricter,
+                        None => cfg,
+                    }
+                } else {
+                    cfg
+                }
+            }
             None => {
                 // The error of the first relay, or with a list the first that has the DNS
                 // fallback: a relay that paused the client does not keep it from the resolvers
                 // when another relay could not deliver.
+                if relay_errs.is_empty() {
+                    // Every source was excluded while the fetch ran.
+                    relay_errs.push(RoundTripError::Transport(
+                        "no relay left to fetch the key configuration through".to_owned(),
+                    ));
+                }
                 let position = relay_errs
                     .iter()
                     .position(relay_failure_has_dns_fallback)
@@ -3684,14 +4177,48 @@ impl OhttpClient {
 
         tracing::info!(
             network = ?gateway_network(&self.ohttp, &self.gateway_host).ok(),
-            key_id = cfg.config.key_id(),
+            key_id = cfg.key_id(),
+            suite = cfg.config.suite().name(),
+            envelope = if self.envelope_v2.is_some() { 2 } else { 1 },
             not_after = cfg.not_after,
             via_tor = self.dialer.is_tor(),
             "ohttp: signed key config loaded and verified"
         );
-        *self.key_config.lock().await = Some(cfg);
-        shared_keys().insert(shared_key, cfg);
-        Ok(cfg.config)
+        *self.key_config.lock().await = Some(cfg.clone());
+        shared_keys().insert(shared_key, cfg.clone());
+        // Prepared sender contexts for this key (hybrid only), off the request path, before the
+        // requests that follow need them; a new key discards those of the old one.
+        sender_pool::prepare(&self.gateway_host, &cfg.config);
+        Ok(cfg)
+    }
+
+    /// The signed envelope `body` verified the way this client reads envelopes (version 2 when
+    /// its network has an installation, else version 1), and its key. A version 2 envelope is
+    /// verified on a blocking thread: its anti-rollback state does file I/O (a lock, a write and
+    /// syncs) that must not stall the runtime's workers.
+    async fn open_envelope(&self, body: Vec<u8>, now: u64) -> Result<CachedKey, OpenFailure> {
+        match &self.envelope_v2 {
+            Some(installation) => {
+                let installation = Arc::clone(installation);
+                let networks = self.ohttp.clone();
+                let profile = self.profile;
+                let gateway_host = self.gateway_host.clone();
+                tokio::task::spawn_blocking(move || {
+                    open_envelope_v2(
+                        &installation,
+                        &networks,
+                        &profile,
+                        &body,
+                        &gateway_host,
+                        now,
+                    )
+                })
+                .await
+                .map_err(|e| OpenFailure::Refused(format!("verification task: {e}")))?
+            }
+            None => open_signed_keys(&self.ohttp, &self.profile, &body, &self.gateway_host, now)
+                .map_err(OpenFailure::Refused),
+        }
     }
 
     /// The signed key configuration fetched through one relay (`target` is its signed config
@@ -3703,7 +4230,17 @@ impl OhttpClient {
         pause_key: &str,
         health: Option<&RequestHealth>,
     ) -> Result<CachedKey, RoundTripError> {
-        let headers = self.profile.headers.key_fetch_signed(None);
+        let (headers, guard) = if self.envelope_v2.is_some() {
+            (
+                self.profile.headers.key_fetch_envelope_v2(None),
+                SizeGuard::new(Some(MAX_ENVELOPE_V2_BYTES)),
+            )
+        } else {
+            (
+                self.profile.headers.key_fetch_signed(None),
+                self.profile.limits.key_config_guard(),
+            )
+        };
 
         // A key config GET is idempotent: a failure before anything was sent is tried once more.
         let mut resent = false;
@@ -3714,7 +4251,7 @@ impl OhttpClient {
                     Method::GET,
                     &headers,
                     Vec::new(),
-                    self.profile.limits.key_config_guard(),
+                    guard,
                     &|| {},
                     health,
                     HttpsHealthRole::KeyConfiguration,
@@ -3753,18 +4290,16 @@ impl OhttpClient {
         }
 
         let now = unix_now().map_err(RoundTripError::Transport)?;
-        let cfg = open_signed_keys(
-            &self.ohttp,
-            &self.profile,
-            &answer.body,
-            &self.gateway_host,
-            now,
-        )
-        .map_err(|e| {
+        let cfg = self.open_envelope(answer.body, now).await.map_err(|e| {
             if let Some(health) = health {
                 health.classify(HealthOutcome::ConfigurationFailure);
             }
-            RoundTripError::Transport(format!("relay envelope verification failed: {e}"))
+            match e {
+                OpenFailure::State(e) => RoundTripError::EnvelopeState(e),
+                OpenFailure::Refused(e) => {
+                    RoundTripError::Transport(format!("relay envelope verification failed: {e}"))
+                }
+            }
         })?;
         tracing::debug!("ohttp: key config fetched and verified from relay");
         Ok(cfg)
@@ -3793,6 +4328,10 @@ impl OhttpClient {
             && gateway_network(&self.ohttp, &self.gateway_host).is_ok()
         {
             tracing::info!(err = %relay_err, "ohttp: relay key config failed, trying DNS");
+        }
+        if self.envelope_v2.is_some() {
+            // Version 2: the manifest and its parts, never the version 1 record.
+            return self.key_config_from_dns_v2(relay_err, health).await;
         }
         self.key_config_from_dns_with(relay_err, health, |envelope| {
             open_signed_keys(
@@ -3850,6 +4389,82 @@ impl OhttpClient {
             }
         }
         Err(relay_err)
+    }
+
+    /// The DNS fallback of a client that reads version 2: for each resolver of [`DOH_RESOLVERS`]
+    /// in order, the manifest `pq.<keys DNS name>`, then exactly the parts it names, assembled
+    /// (every part once, the digest of the whole checked) and verified like the relay's envelope;
+    /// the first that verifies wins. Otherwise `relay_err`, as for version 1.
+    async fn key_config_from_dns_v2(
+        &self,
+        relay_err: RoundTripError,
+        health: Option<&RequestHealth>,
+    ) -> Result<CachedKey, RoundTripError> {
+        if !relay_failure_has_dns_fallback(&relay_err) {
+            return Err(relay_err);
+        }
+        let Ok(network) = gateway_network(&self.ohttp, &self.gateway_host) else {
+            return Err(relay_err);
+        };
+        let Some(dns_name) = self
+            .ohttp
+            .get(network)
+            .map(|config| config.keys_dns_name().to_owned())
+        else {
+            return Err(relay_err);
+        };
+        let manifest_name = envelope_v2_manifest_name(&dns_name);
+        for resolver in DOH_RESOLVERS {
+            self.check_relay_pause()?;
+            let dns_result: Result<CachedKey, OpenFailure> = async {
+                let envelope = self
+                    .envelope_v2_from_dns(resolver, &dns_name, &manifest_name, health)
+                    .await?;
+                self.open_envelope(envelope, unix_now()?).await
+            }
+            .await;
+            match dns_result {
+                Ok(cfg) => {
+                    tracing::info!(resolver = %resolver, "ohttp: v2 key config fetched and verified from DNS");
+                    return Ok(cfg);
+                }
+                // The state refuses every source alike.
+                Err(OpenFailure::State(e)) => return Err(RoundTripError::EnvelopeState(e)),
+                Err(e) => {
+                    tracing::debug!(resolver = %resolver, err = %e, "ohttp: v2 DNS resolver failed");
+                }
+            }
+        }
+        Err(relay_err)
+    }
+
+    /// The version 2 envelope from `resolver`: the manifest `manifest_name` of the keys DNS name
+    /// `dns_name`, then exactly the parts it names, assembled (every part once, the length and
+    /// the digest of the whole checked). Not verified yet.
+    async fn envelope_v2_from_dns(
+        &self,
+        resolver: &str,
+        dns_name: &str,
+        manifest_name: &str,
+        health: Option<&RequestHealth>,
+    ) -> Result<Vec<u8>, String> {
+        let body = self
+            .fetch_dns_key_config(&doh_txt_query_url(resolver, manifest_name), health)
+            .await?;
+        let manifest = EnvelopeV2Manifest::from_doh_json(&body, dns_name)
+            .map_err(|e| format!("manifest: {e}"))?;
+        let mut parts = Vec::with_capacity(manifest.parts());
+        for name in manifest.part_names() {
+            self.check_relay_pause().map_err(|e| e.to_string())?;
+            parts.push(
+                self.fetch_dns_key_config(&doh_txt_query_url(resolver, &name), health)
+                    .await?,
+            );
+        }
+        let parts: Vec<&[u8]> = parts.iter().map(Vec::as_slice).collect();
+        manifest
+            .assemble_from_doh_json(&parts)
+            .map_err(|e| format!("parts: {e}"))
     }
 
     /// Fetch a DoH JSON response for the signed key configuration TXT record. The DoH query goes
@@ -3922,10 +4537,16 @@ impl OhttpClient {
     /// Key of this client's verified key configuration in [`SHARED_KEYS`]: its gateway, its
     /// relay ([`Self::backoff_key`]) and the configuration the key is checked under.
     fn shared_key(&self) -> SharedKeyId {
+        // The version 2 installation this client was created under, not the one in force now.
+        let configuration =
+            ConfigurationKey::of(&self.ohttp, &self.gateway_host).map(|mut configuration| {
+                configuration.envelope_v2 = self.envelope_v2.as_ref().map(|i| i.generation);
+                configuration
+            });
         SharedKeyId {
             gateway_host: self.gateway_host.clone(),
             relay: self.backoff_key(),
-            configuration: ConfigurationKey::of(&self.ohttp, &self.gateway_host),
+            configuration,
         }
     }
 
@@ -4024,8 +4645,18 @@ impl OhttpClient {
         D: Fn(),
     {
         let dispatch = once_dispatch(on_dispatch);
+        // One suite pin for the request, across both attempts.
+        let pin = std::sync::Mutex::new(SuitePin::new());
         let result = with_freshness_retry(
-            || self.round_trip_once_observed(request, max_response_bytes, &dispatch, Some(&health)),
+            || {
+                self.round_trip_once_observed(
+                    request,
+                    max_response_bytes,
+                    &dispatch,
+                    &pin,
+                    Some(&health),
+                )
+            },
             |r: &BhttpResponse| zodl_ohttp_client::freshness::is_rejection(r.status, &r.headers),
         )
         .await;
@@ -4065,6 +4696,7 @@ impl OhttpClient {
         request: &BhttpRequest,
         max_response_bytes: Option<usize>,
         on_dispatch: &D,
+        pin: &std::sync::Mutex<SuitePin>,
         health: Option<&RequestHealth>,
     ) -> Result<BhttpResponse, RoundTripError>
     where
@@ -4078,11 +4710,14 @@ impl OhttpClient {
         };
         let this = self;
         let pick = &RelayPick::default();
+        let refused = key.config.clone();
         let (mut decoder, mut answer) = run_exchange_chunked_observed(
-            key,
+            &key,
+            &self.gateway_host,
             request,
+            pin,
             move |body| this.post_sealed_observed(body, guard, on_dispatch, health, pick),
-            move || this.drop_refused_key(key),
+            move || this.drop_refused_key(refused),
             health,
         )
         .await
@@ -4109,9 +4744,9 @@ impl OhttpClient {
     /// Drops the kept key configuration after the gateway refused a request sealed to `refused`
     /// (an outer 400 or 422), so that the next request fetches it afresh. Only while it is still
     /// that one: another request may have fetched a newer one meanwhile.
-    async fn drop_refused_key(&self, refused: KeyConfig) {
+    async fn drop_refused_key(&self, refused: SuiteKeyConfig) {
         let mut cached = self.key_config.lock().await;
-        if cached.is_some_and(|k| k.config == refused) {
+        if cached.as_ref().is_some_and(|k| k.config == refused) {
             *cached = None;
         }
         let shared_key = self.shared_key();
@@ -4119,6 +4754,10 @@ impl OhttpClient {
         if shared.get(&shared_key).is_some_and(|k| k.config == refused) {
             shared.remove(&shared_key);
         }
+        drop(shared);
+        // Its prepared sender contexts are of no use any more; a pool of another key (a newer
+        // one loaded meanwhile) stays.
+        sender_pool::discard_if(&self.gateway_host, &refused);
     }
 
     /// [`Self::round_trip_stream_once_observed`] with the same single retry as [`Self::round_trip_observed`] when
@@ -4148,9 +4787,18 @@ impl OhttpClient {
         D: Fn(),
     {
         let dispatch = once_dispatch(on_dispatch);
+        // One suite pin for the request, across both attempts.
+        let pin = std::sync::Mutex::new(SuitePin::new());
         // A refused first attempt is dropped (its decoding task ends with the receiver).
         let result = with_freshness_retry(
-            || self.round_trip_stream_once_observed(request.clone(), &dispatch, Some(&health)),
+            || {
+                self.round_trip_stream_once_observed(
+                    request.clone(),
+                    &dispatch,
+                    &pin,
+                    Some(&health),
+                )
+            },
             |(status, headers, _): &(u16, HeaderMap, EventStream)| {
                 let fields: Vec<(&[u8], &[u8])> = headers
                     .iter()
@@ -4232,6 +4880,7 @@ impl OhttpClient {
         &self,
         request: BhttpRequest,
         on_dispatch: &D,
+        pin: &std::sync::Mutex<SuitePin>,
         health: Option<&RequestHealth>,
     ) -> Result<(u16, HeaderMap, EventStream), RoundTripError>
     where
@@ -4245,11 +4894,14 @@ impl OhttpClient {
         let this = self;
         let head_wait = HeadWait::for_path(&request.path);
         let pick = &RelayPick::default();
+        let refused = key.config.clone();
         let (decoder, answer) = run_exchange_chunked_observed(
-            key,
+            &key,
+            &self.gateway_host,
             &request,
+            pin,
             move |body| this.post_sealed_stream(body, on_dispatch, head_wait, pick),
-            move || this.drop_refused_key(key),
+            move || this.drop_refused_key(refused),
             health,
         )
         .await
@@ -4353,6 +5005,14 @@ impl OhttpClient {
             Ok(Err(RoundTripError::Transport(e))) => {
                 tracing::warn!(path = %path, err = %e, "ohttp: round trip failed");
                 return grpc_error(GRPC_UNAVAILABLE, &format!("ohttp: {e}"));
+            }
+            Ok(Err(RoundTripError::EnvelopeState(e))) => {
+                tracing::warn!(path = %path, err = %e, "ohttp: version 2 state unusable");
+                return grpc_error_with(
+                    GRPC_UNAVAILABLE,
+                    &format!("ohttp: version 2 state: {e}"),
+                    Some(OUTCOME_ENVELOPE_STATE),
+                );
             }
             Ok(Err(RoundTripError::RateLimited {
                 detail,
@@ -4860,6 +5520,11 @@ fn grpc_error_with(
 
 #[cfg(test)]
 pub(crate) mod tests {
+    thread_local! {
+        /// The time `unix_now` gives on this thread (a test of envelopes signed for a fixed time).
+        pub(super) static FIXED_NOW: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+    }
+
     /// The mainnet gateway host of [`example_networks`].
     pub(crate) fn mainnet_gateway() -> &'static str {
         MAINNET_GATEWAY
@@ -5342,10 +6007,10 @@ pub(crate) mod tests {
         let public: [u8; 32] = hpke::kem::X25519HkdfSha256::sk_to_pk(&fixture_private_key())
             .to_bytes()
             .into();
-        *client.key_config.lock().await = Some(CachedKey {
-            config: KeyConfig::select(&key_document(1, public)).unwrap(),
-            not_after: unix_now().unwrap() + 3600,
-        });
+        *client.key_config.lock().await = Some(CachedKey::classic(
+            KeyConfig::select(&key_document(1, public)).unwrap(),
+            unix_now().unwrap() + 3600,
+        ));
     }
 
     fn fixture_varint(bytes: &mut Vec<u8>, value: usize) {
@@ -7501,9 +8166,7 @@ pub(crate) mod tests {
         HealthRoute,
         Arc<AtomicUsize>,
     ) {
-        let tor = arti_client::TorClient::builder()
-            .create_unbootstrapped()
-            .unwrap();
+        let tor = unbootstrapped_tor_client();
         let client = Arc::new(
             OhttpClient::new(
                 &example_networks(),
@@ -7685,11 +8348,28 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn a_refused_key_is_dropped_only_while_it_is_still_kept() {
         let client = client_with_a_key("https://refused-key-drop.invalid/relay").await;
-        let kept = client.key_config.lock().await.unwrap().config;
-        let other = KeyConfig::select(&key_document(2, [0xAB; 32])).unwrap();
+        let kept = client
+            .key_config
+            .lock()
+            .await
+            .as_ref()
+            .unwrap()
+            .config
+            .clone();
+        let other: SuiteKeyConfig = KeyConfig::select(&key_document(2, [0xAB; 32]))
+            .unwrap()
+            .into();
         assert_ne!(kept, other);
         client.drop_refused_key(other).await;
-        assert_eq!(client.key_config.lock().await.map(|k| k.config), Some(kept));
+        assert_eq!(
+            client
+                .key_config
+                .lock()
+                .await
+                .as_ref()
+                .map(|k| k.config.clone()),
+            Some(kept.clone())
+        );
         client.drop_refused_key(kept).await;
         assert!(client.key_config.lock().await.is_none());
     }
@@ -7760,11 +8440,7 @@ pub(crate) mod tests {
             let mut client =
                 health_fixture_client(&format!("health-tracked-cancel-{via_tor}"), true).await;
             if via_tor {
-                client.dialer = Dialer::Tor(
-                    arti_client::TorClient::builder()
-                        .create_unbootstrapped()
-                        .unwrap(),
-                );
+                client.dialer = Dialer::Tor(unbootstrapped_tor_client());
             }
             let client = Arc::new(client);
             let subscription = health_subscription(&client);
@@ -9038,6 +9714,67 @@ pub(crate) mod tests {
         assert_eq!(answer.status, StatusCode::OK);
     }
 
+    /// The suite pin is the request's, not the attempt's: an attempt sealed hybrid pins the
+    /// request, and a later attempt of it under a classic key fetched afresh (the freshness
+    /// retry) is not sealed, so nothing goes out classic.
+    #[tokio::test]
+    async fn one_pin_holds_across_the_attempts_of_a_request() {
+        fn ok() -> RelayStream {
+            RelayStream {
+                status: StatusCode::OK,
+                content_type: Some(CONTENT_TYPE_CHUNKED_RES.to_string()),
+                retry_after: None,
+                body: Full::new(Bytes::from_static(b"x"))
+                    .map_err(|never: Infallible| match never {})
+                    .boxed(),
+                activity: None,
+                relay: None,
+            }
+        }
+        let host = "pin-across-attempts.test";
+        let pin = std::sync::Mutex::new(SuitePin::new());
+        let hybrid = CachedKey {
+            config: sender_pool::tests::hybrid_config(21),
+            floor: PqFloor::None,
+            not_after: u64::MAX,
+            weights_supplied: false,
+        };
+        run_exchange_chunked_observed(
+            &hybrid,
+            host,
+            &test_request(),
+            &pin,
+            |_sealed| async { Ok::<_, HttpsError>(ok()) },
+            || async {},
+            None,
+        )
+        .await
+        .expect("the first attempt is sealed hybrid");
+        let classic = CachedKey::classic(test_key(), u64::MAX);
+        let posted = std::sync::atomic::AtomicBool::new(false);
+        let err = run_exchange_chunked_observed(
+            &classic,
+            host,
+            &test_request(),
+            &pin,
+            |_sealed| {
+                posted.store(true, std::sync::atomic::Ordering::SeqCst);
+                async { Ok::<_, HttpsError>(ok()) }
+            },
+            || async {},
+            None,
+        )
+        .await
+        .err()
+        .expect("the second attempt is refused");
+        assert!(matches!(err, RoundTripError::Transport(_)), "{err:?}");
+        assert!(
+            !posted.load(std::sync::atomic::Ordering::SeqCst),
+            "nothing was posted"
+        );
+        sender_pool::discard(host);
+    }
+
     /// Chunked OHTTP streaming test: verify that the first gRPC message frame is received
     /// before the gateway sends the last chunk. Uses an in-process fake gateway that streams
     /// a GetBlockRange response slowly (3 chunks with delays).
@@ -9546,10 +10283,7 @@ pub(crate) mod tests {
 
         // Artificially populate the key cache to avoid a real fetch
         let now = unix_now().expect("time");
-        *client1.key_config.lock().await = Some(CachedKey {
-            config: test_key(),
-            not_after: now + 3600,
-        });
+        *client1.key_config.lock().await = Some(CachedKey::classic(test_key(), now + 3600));
         let original_key_id = test_key().key_id();
 
         // Second call should return the same client instance (Arc equality)
@@ -9582,6 +10316,14 @@ pub(crate) mod tests {
     fn loopback_tls_acceptor(
         version: &'static rustls::SupportedProtocolVersion,
     ) -> tokio_rustls::TlsAcceptor {
+        loopback_tls_acceptor_with(version, crate::tls::crypto_provider())
+    }
+
+    /// [`loopback_tls_acceptor`] whose server uses `provider` (its key exchange groups included).
+    pub(crate) fn loopback_tls_acceptor_with(
+        version: &'static rustls::SupportedProtocolVersion,
+        provider: rustls::crypto::CryptoProvider,
+    ) -> tokio_rustls::TlsAcceptor {
         use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 
         let certificate =
@@ -9590,29 +10332,32 @@ pub(crate) mod tests {
         let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
             include_bytes!("../tests/fixtures/ohttp-tls/server-key.der").to_vec(),
         ));
-        let mut server = rustls::ServerConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
-        ))
-        .with_protocol_versions(&[version])
-        .expect("fixture TLS version")
-        .with_no_client_auth()
-        .with_single_cert(vec![certificate], key)
-        .expect("fixture certificate and key");
+        let mut server = rustls::ServerConfig::builder_with_provider(Arc::new(provider))
+            .with_protocol_versions(&[version])
+            .expect("fixture TLS version")
+            .with_no_client_auth()
+            .with_single_cert(vec![certificate], key)
+            .expect("fixture certificate and key");
         server.alpn_protocols = vec![b"h2".to_vec()];
         // The default server session cache and TLS 1.3 tickets offer resumption.
         tokio_rustls::TlsAcceptor::from(Arc::new(server))
     }
 
-    fn trust_loopback_tls_ca(config: &rustls::ClientConfig) -> rustls::ClientConfig {
+    /// The fixture CA as the only trust anchor.
+    pub(crate) fn fixture_ca_roots() -> Arc<rustls::RootCertStore> {
         let mut roots = rustls::RootCertStore::empty();
         roots
             .add(rustls::pki_types::CertificateDer::from(
                 include_bytes!("../tests/fixtures/ohttp-tls/ca.der").to_vec(),
             ))
             .expect("fixture CA");
+        Arc::new(roots)
+    }
+
+    fn trust_loopback_tls_ca(config: &rustls::ClientConfig) -> rustls::ClientConfig {
         let verifier = rustls::client::WebPkiServerVerifier::builder_with_provider(
-            Arc::new(roots),
-            Arc::new(rustls::crypto::ring::default_provider()),
+            fixture_ca_roots(),
+            Arc::new(crate::tls::crypto_provider()),
         )
         .build()
         .expect("fixture certificate verifier");
@@ -9631,9 +10376,7 @@ pub(crate) mod tests {
         use tokio::net::{TcpListener, TcpStream};
 
         tokio::time::timeout(Duration::from_secs(10), async {
-            let tor = arti_client::TorClient::builder()
-                .create_unbootstrapped()
-                .expect("unbootstrapped Tor client");
+            let tor = unbootstrapped_tor_client();
             let mut observed = Vec::new();
             for version in [&rustls::version::TLS13, &rustls::version::TLS12] {
                 for via_tor in [false, true] {
@@ -9780,6 +10523,170 @@ pub(crate) mod tests {
         .expect("loopback certificate rejection deadline");
     }
 
+    /// The OHTTP client's TLS offers the hybrid post-quantum group first, with X25519 kept for
+    /// servers without it.
+    #[test]
+    fn ohttp_tls_prefers_post_quantum_key_exchange() {
+        use rustls::NamedGroup;
+
+        let client = OhttpClient::new(
+            &example_networks(),
+            "tls-kx.example",
+            "https://localhost/relay",
+            Dialer::Direct,
+            None,
+            SLIPSTREAM_HTTP,
+        )
+        .expect("OHTTP client");
+        let groups: Vec<NamedGroup> = client
+            .tls
+            .crypto_provider()
+            .kx_groups
+            .iter()
+            .map(|group| group.name())
+            .collect();
+        assert_eq!(
+            groups.first(),
+            Some(&NamedGroup::X25519MLKEM768),
+            "{groups:?}"
+        );
+        assert!(groups.contains(&NamedGroup::X25519), "{groups:?}");
+    }
+
+    /// One handshake of the OHTTP client's TLS (`OhttpClient::tls_connect`, the relay POST's
+    /// path) against a loopback server on `version` with `provider`. Returns the key exchange
+    /// group each side negotiated, and the client's protocol version and handshake kind.
+    async fn ohttp_tls_handshake(
+        version: &'static rustls::SupportedProtocolVersion,
+        provider: rustls::crypto::CryptoProvider,
+    ) -> (
+        Option<rustls::NamedGroup>,
+        Option<rustls::NamedGroup>,
+        Option<rustls::ProtocolVersion>,
+        Option<rustls::HandshakeKind>,
+    ) {
+        use tokio::io::AsyncReadExt;
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind TLS");
+        let port = listener.local_addr().expect("TLS address").port();
+        let acceptor = loopback_tls_acceptor_with(version, provider);
+        let server = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.expect("accept TLS TCP");
+            let mut tls = acceptor.accept(tcp).await.expect("server handshake");
+            let group = tls
+                .get_ref()
+                .1
+                .negotiated_key_exchange_group()
+                .map(|group| group.name());
+            // Wait for the client to close, so its side of the handshake completes.
+            let _ = tls.read_to_end(&mut Vec::new()).await;
+            group
+        });
+        let mut client = OhttpClient::new(
+            &example_networks(),
+            "tls-kx.example",
+            &format!("https://localhost:{port}/relay"),
+            Dialer::Direct,
+            None,
+            SLIPSTREAM_HTTP,
+        )
+        .expect("OHTTP client");
+        client.tls = Arc::new(trust_loopback_tls_ca(&client.tls));
+        let target = parse_https(&format!("https://localhost:{port}/relay")).expect("target");
+        let (tls, _) = client
+            .tls_connect(&target)
+            .await
+            .unwrap_or_else(|e| panic!("client handshake: {}", e.into_message()));
+        let connection = tls.get_ref().1;
+        let client_group = connection
+            .negotiated_key_exchange_group()
+            .map(|group| group.name());
+        let protocol = connection.protocol_version();
+        let kind = connection.handshake_kind();
+        drop(tls);
+        (
+            client_group,
+            server.await.expect("TLS server"),
+            protocol,
+            kind,
+        )
+    }
+
+    /// The OHTTP client's TLS negotiates `expected` against a loopback server that offers
+    /// X25519MLKEM768, whatever the process-wide default provider is.
+    pub(crate) async fn assert_ohttp_tls_negotiates(expected: rustls::NamedGroup) {
+        let (client, server, _, kind) =
+            ohttp_tls_handshake(&rustls::version::TLS13, crate::tls::crypto_provider()).await;
+        assert_eq!((client, server), (Some(expected), Some(expected)));
+        assert_eq!(kind, Some(rustls::HandshakeKind::Full));
+    }
+
+    /// A handshake of the OHTTP client's TLS against a local server negotiates X25519MLKEM768
+    /// when the server offers it. Against an X25519-only server, a ring server (no post-quantum
+    /// groups) and a TLS 1.2 server it negotiates X25519 in one round trip: the client sends an
+    /// X25519 share alongside. A server with neither (P-256 only) costs a HelloRetryRequest.
+    #[tokio::test]
+    #[allow(clippy::disallowed_methods)] // the ring server case
+    async fn ohttp_tls_negotiates_post_quantum_and_falls_back() {
+        use rustls::{HandshakeKind, NamedGroup};
+
+        let only =
+            |group: &'static dyn rustls::crypto::SupportedKxGroup| rustls::crypto::CryptoProvider {
+                kx_groups: vec![group],
+                ..crate::tls::crypto_provider()
+            };
+        let cases = [
+            (
+                "hybrid",
+                &rustls::version::TLS13,
+                crate::tls::crypto_provider(),
+                NamedGroup::X25519MLKEM768,
+                HandshakeKind::Full,
+            ),
+            (
+                "x25519-only",
+                &rustls::version::TLS13,
+                only(rustls::crypto::aws_lc_rs::kx_group::X25519),
+                NamedGroup::X25519,
+                HandshakeKind::Full,
+            ),
+            // ring is in the graph through zcash_client_backend's Tor support.
+            (
+                "ring",
+                &rustls::version::TLS13,
+                rustls::crypto::ring::default_provider(),
+                NamedGroup::X25519,
+                HandshakeKind::Full,
+            ),
+            (
+                "p256-only",
+                &rustls::version::TLS13,
+                only(rustls::crypto::aws_lc_rs::kx_group::SECP256R1),
+                NamedGroup::secp256r1,
+                HandshakeKind::FullWithHelloRetryRequest,
+            ),
+            (
+                "tls12",
+                &rustls::version::TLS12,
+                crate::tls::crypto_provider(),
+                NamedGroup::X25519,
+                HandshakeKind::Full,
+            ),
+        ];
+        tokio::time::timeout(Duration::from_secs(10), async {
+            for (label, version, provider, expected, expected_kind) in cases {
+                let (client, server, protocol, kind) = ohttp_tls_handshake(version, provider).await;
+                assert_eq!(client, Some(expected), "{label}: client");
+                assert_eq!(server, Some(expected), "{label}: server");
+                assert_eq!(protocol, Some(version.version), "{label}: protocol version");
+                assert_eq!(kind, Some(expected_kind), "{label}: handshake kind");
+            }
+        })
+        .await
+        .expect("loopback key exchange deadline");
+    }
+
     /// Privacy: Tor-dialer clients are NEVER cached. A cached Direct client must not be returned
     /// to a Tor call (would leak device IP when caller asked for Tor), and Tor clients must not
     /// be cached (would link requests across isolated circuits).
@@ -9799,21 +10706,14 @@ pub(crate) mod tests {
 
         // Mark it with a fake Tor client to detect if it's reused
         let now = unix_now().expect("time");
-        *direct_client.key_config.lock().await = Some(CachedKey {
-            config: test_key(),
-            not_after: now + 3600,
-        });
+        *direct_client.key_config.lock().await = Some(CachedKey::classic(test_key(), now + 3600));
 
         // A Tor call must get a fresh client, not the cached Direct one
         let tor_client = get_or_create_client(
             &example_networks(),
             "test-gateway-tor-privacy.example",
             "https://relay.example/relay",
-            Dialer::Tor(
-                arti_client::TorClient::builder()
-                    .create_unbootstrapped()
-                    .expect("unbootstrapped tor client"),
-            ),
+            Dialer::Tor(unbootstrapped_tor_client()),
             None,
             SLIPSTREAM_HTTP,
         )
@@ -9841,11 +10741,7 @@ pub(crate) mod tests {
             &example_networks(),
             "test-gateway-tor-privacy.example",
             "https://relay.example/relay",
-            Dialer::Tor(
-                arti_client::TorClient::builder()
-                    .create_unbootstrapped()
-                    .expect("unbootstrapped tor client"),
-            ),
+            Dialer::Tor(unbootstrapped_tor_client()),
             None,
             SLIPSTREAM_HTTP,
         )
@@ -9959,10 +10855,7 @@ pub(crate) mod tests {
         .expect("create client");
 
         // Populate with an expired key
-        *client.key_config.lock().await = Some(CachedKey {
-            config: test_key(),
-            not_after: now - 3600,
-        });
+        *client.key_config.lock().await = Some(CachedKey::classic(test_key(), now - 3600));
 
         // The next key_config call should detect expiry and attempt a refetch.
         // We can't test the actual refetch without a real server, but we can verify
@@ -10049,10 +10942,10 @@ pub(crate) mod tests {
     /// Gives `client` a key that is good for another hour, so that a round trip goes straight to
     /// the relay post.
     async fn cache_a_key(client: &OhttpClient) {
-        *client.key_config.lock().await = Some(CachedKey {
-            config: test_key(),
-            not_after: unix_now().expect("time") + 3600,
-        });
+        *client.key_config.lock().await = Some(CachedKey::classic(
+            test_key(),
+            unix_now().expect("time") + 3600,
+        ));
     }
 
     /// A client of the `SLIPSTREAM_HTTP` profile for the relay at `relay_url`, with a key (see
@@ -11778,11 +12671,7 @@ pub(crate) mod tests {
             &example_networks(),
             testnet_gateway(),
             relay,
-            Dialer::Tor(
-                arti_client::TorClient::builder()
-                    .create_unbootstrapped()
-                    .expect("unbootstrapped tor client"),
-            ),
+            Dialer::Tor(unbootstrapped_tor_client()),
             None,
             SLIPSTREAM,
         )
@@ -11890,10 +12779,7 @@ pub(crate) mod tests {
             SLIPSTREAM,
         )
         .expect("client");
-        *client.key_config.lock().await = Some(CachedKey {
-            config: test_key(),
-            not_after: 0,
-        });
+        *client.key_config.lock().await = Some(CachedKey::classic(test_key(), 0));
         let refuse = |_req: Request<Incoming>| async {
             let mut answer = Response::new(Full::new(Bytes::new()).boxed());
             *answer.status_mut() = StatusCode::SERVICE_UNAVAILABLE;
@@ -12889,6 +13775,8 @@ pub(crate) mod tests {
             dir.path().join("cache"),
         );
         config.storage().permissions().dangerously_trust_everyone();
+        // Arti builds its TLS from the process-wide default provider (see unbootstrapped_tor_client).
+        crate::tls::install_default_crypto_provider();
         let tor = arti_client::TorClient::builder()
             .config(config.build().expect("Tor test configuration"))
             .create_unbootstrapped()
@@ -13452,6 +14340,16 @@ pub(crate) mod tests {
     const FIXTURE_SIGNING_KEY: &str =
         "a09aa5f47a6759802ff955f8dc2d2a14a5c99d23be97f864127ff9383455a4f0";
 
+    /// An unbootstrapped Tor client. Arti builds its TLS configuration from the process-wide
+    /// default provider, so the test installs it first, as Slipstream does before a bootstrap.
+    pub(crate) fn unbootstrapped_tor_client()
+    -> Arc<arti_client::TorClient<tor_rtcompat::PreferredRuntime>> {
+        crate::tls::install_default_crypto_provider();
+        arti_client::TorClient::builder()
+            .create_unbootstrapped()
+            .expect("unbootstrapped Tor client")
+    }
+
     /// Both networks on, with the example configuration.
     pub(crate) fn example_networks() -> OhttpNetworks {
         example_networks_signed_by(TESTNET_SIGNING_KEY)
@@ -13598,13 +14496,7 @@ pub(crate) mod tests {
     /// error for any other host does not repeat it.
     #[tokio::test]
     async fn connector_refuses_unconfigured_gateway() {
-        let tor = || {
-            Dialer::Tor(
-                arti_client::TorClient::builder()
-                    .create_unbootstrapped()
-                    .expect("unbootstrapped tor client"),
-            )
-        };
+        let tor = || Dialer::Tor(unbootstrapped_tor_client());
         let configured = example_networks();
         let off = OhttpNetworks::default();
         for (networks, host) in [
@@ -13721,10 +14613,7 @@ pub(crate) mod tests {
         assert_ne!(a.shared_key(), b.shared_key());
         shared_keys().insert(
             a.shared_key(),
-            CachedKey {
-                config: test_key(),
-                not_after: unix_now().expect("time") + 3600,
-            },
+            CachedKey::classic(test_key(), unix_now().expect("time") + 3600),
         );
         let fetches = Arc::new(AtomicUsize::new(0));
         serve_in_process_relay(&b, {
@@ -13992,5 +14881,1159 @@ pub(crate) mod tests {
         assert_eq!(held.weights(), [70, 30]);
         // The configuration without a key still has the app's shares.
         assert_eq!(weights_at_seq(&without), RelayWeightsStatus::AppDefaults);
+    }
+
+    /// [`example_networks`] with `floor` as the testnet post-quantum floor.
+    fn networks_with_testnet_floor(floor: PqFloor) -> OhttpNetworks {
+        let networks = example_networks();
+        OhttpNetworks::new(
+            networks.get(Network::Mainnet).cloned(),
+            networks
+                .get(Network::Testnet)
+                .cloned()
+                .map(|config| config.with_pq_floor(floor)),
+        )
+        .expect("example networks with a floor")
+    }
+
+    /// A document that offers the hybrid suite gets it, wherever the gateway lists it; a
+    /// classic-only document still gets the classic suite, except under `pq1`, which refuses it
+    /// (OHTTP unavailable, never classic).
+    #[test]
+    fn the_hybrid_suite_is_used_when_offered_and_pq1_refuses_classic_only() {
+        use zodl_ohttp_client::Suite;
+        let mut base_point = [0u8; 32];
+        base_point[0] = 9;
+        let classic = key_document(1, base_point);
+        let hybrid =
+            sender_pool::tests::hybrid_document(2, &sender_pool::tests::hybrid_public_key());
+        let now = unix_now().unwrap();
+        let networks = example_networks();
+        for document in [
+            [classic.clone(), hybrid.clone()].concat(),
+            [hybrid.clone(), classic.clone()].concat(),
+        ] {
+            let json = testnet_envelope_signed_now(&document);
+            let key = open_signed_keys(&networks, &SLIPSTREAM, &json, testnet_gateway(), now)
+                .expect("verified");
+            assert_eq!(
+                key.config.suite(),
+                zodl_ohttp_client::Suite::MlKem1024P384HkdfSha384Aes256Gcm
+            );
+            assert_eq!(key.key_id(), 2);
+            assert_eq!(key.floor, PqFloor::None);
+        }
+        let classic_only = testnet_envelope_signed_now(&classic);
+        let key = open_signed_keys(
+            &networks,
+            &SLIPSTREAM,
+            &classic_only,
+            testnet_gateway(),
+            now,
+        )
+        .expect("classic");
+        assert_eq!(key.config.suite(), Suite::X25519HkdfSha256Aes128Gcm);
+
+        let pq1 = networks_with_testnet_floor(PqFloor::Pq1);
+        assert!(
+            open_signed_keys(&pq1, &SLIPSTREAM, &classic_only, testnet_gateway(), now).is_err(),
+            "a classic-only document under pq1"
+        );
+        let both = testnet_envelope_signed_now(&[classic, hybrid].concat());
+        let key = open_signed_keys(&pq1, &SLIPSTREAM, &both, testnet_gateway(), now)
+            .expect("hybrid under pq1");
+        assert_eq!(
+            key.config.suite(),
+            zodl_ohttp_client::Suite::MlKem1024P384HkdfSha384Aes256Gcm
+        );
+        assert_eq!(key.floor, PqFloor::Pq1);
+    }
+
+    /// Nothing cached under one way of reading envelopes serves another: the configuration keys
+    /// differ with the floor, with a version 2 installation and with each new installation.
+    #[test]
+    fn configuration_keys_tell_the_floor_and_the_envelope_version_apart() {
+        use envelope_v2::tests::{MemoryStorage, ed25519_key, slh_dsa_key};
+        let networks = example_networks();
+        let v1 = ConfigurationKey::of(&networks, testnet_gateway()).expect("configured");
+        let pq1 = ConfigurationKey::of(
+            &networks_with_testnet_floor(PqFloor::Pq1),
+            testnet_gateway(),
+        )
+        .expect("configured");
+        assert!(v1 != pq1);
+        let (ed, slh) = (ed25519_key(7, 1), slh_dsa_key(8, 1));
+        let settings =
+            envelope_v2::EnvelopeV2Settings::new((&ed, &slh), None, PqFloor::Pq1, 0).unwrap();
+        envelope_v2::install(
+            Network::Testnet,
+            settings.clone(),
+            Box::new(MemoryStorage::default()),
+        )
+        .unwrap();
+        let v2 = ConfigurationKey::of(&networks, testnet_gateway()).expect("configured");
+        assert!(v2 != v1);
+        // Mainnet has no installation: unchanged.
+        assert!(
+            ConfigurationKey::of(&networks, mainnet_gateway())
+                == ConfigurationKey::of(&networks, mainnet_gateway())
+        );
+        envelope_v2::install(
+            Network::Testnet,
+            settings,
+            Box::new(MemoryStorage::default()),
+        )
+        .unwrap();
+        let v2_again = ConfigurationKey::of(&networks, testnet_gateway()).expect("configured");
+        assert!(v2_again != v2);
+        envelope_v2::uninstall(Network::Testnet);
+        assert!(ConfigurationKey::of(&networks, testnet_gateway()).expect("configured") == v1);
+    }
+
+    /// The DoH queries `client` sends to the resolvers, each refused (503): their URLs, path and
+    /// query.
+    async fn capture_dns_queries(client: &OhttpClient) -> Arc<std::sync::Mutex<Vec<String>>> {
+        let queries = Arc::new(std::sync::Mutex::new(Vec::new()));
+        for resolver in DOH_RESOLVERS {
+            let target = parse_https(resolver).unwrap();
+            let peer = OhttpClient::new(
+                &example_networks(),
+                "unused.invalid",
+                resolver,
+                Dialer::Direct,
+                None,
+                SLIPSTREAM,
+            )
+            .unwrap();
+            let queries = queries.clone();
+            serve_in_process_relay(&peer, move |req: Request<Incoming>| {
+                queries.lock().unwrap().push(
+                    req.uri()
+                        .path_and_query()
+                        .map(|p| p.as_str().to_owned())
+                        .unwrap_or_default(),
+                );
+                async {
+                    let mut answer = Response::new(Full::new(Bytes::new()).boxed());
+                    *answer.status_mut() = StatusCode::SERVICE_UNAVAILABLE;
+                    answer
+                }
+            })
+            .await;
+            let key = format!("{}:{}", target.host, target.port);
+            let sender = peer.h2_pool.lock().await.remove(&key).unwrap();
+            client.h2_pool.lock().await.insert(key, sender);
+        }
+        queries
+    }
+
+    // ── Version 2 envelopes signed once with synthetic test keys ───────────────────────────
+    //
+    // `testdata/envelope-v2-*.bin` were signed once with the gateway's signer at a fixed time
+    // (`V2_FIXTURE_T`), with test seeds only: testnet, signing generation 1, floor `pq1`, the
+    // classic key 1 and the hybrid key 9; key-set generations 2, 1 and 3, the last of policy
+    // version 2 carrying a version 2 relay weights object for `V2_FIXTURE_RELAYS` (weights
+    // `[100, 0]`, the second relay excluded), signed with the test weights keys. They are
+    // verified at `V2_FIXTURE_NOW`, inside their validity.
+
+    const V2_FIXTURE_T: u64 = 1_800_000_000;
+    const V2_FIXTURE_NOW: u64 = V2_FIXTURE_T + 60;
+    const V2_FIXTURE_NOT_AFTER: u64 = 1_800_021_300;
+    const V2_FIXTURE_ED25519: &str =
+        "ed25519:1:48075a597e721a156e2e0799de5cc0c5324dc6e7eaf1cdd46250868ec53215dd";
+    const V2_FIXTURE_SLH_DSA: &str = "slh-dsa-sha2-256s:1:3434343434343434343434343434343434343434343434343434343434343434533f57c78fa2b6b59f8b2aa4fe8a4c826a78281aeed1896942e5d001aaac89ea";
+    const V2_FIXTURE_KEYSET_2: &[u8] = include_bytes!("ohttp/testdata/envelope-v2-keyset2.bin");
+    const V2_FIXTURE_KEYSET_1: &[u8] = include_bytes!("ohttp/testdata/envelope-v2-keyset1.bin");
+    const V2_FIXTURE_WEIGHTS: &[u8] =
+        include_bytes!("ohttp/testdata/envelope-v2-keyset3-weights.bin");
+    const V2_FIXTURE_RELAYS: [&str; 2] = [
+        "https://relay-a-v2.example/relay",
+        "https://relay-b-v2.example/relay",
+    ];
+    const V2_FIXTURE_WEIGHTS_ED25519: &str =
+        "db995fe25169d141cab9bbba92baa01f9f2e1ece7df4cb2ac05190f37fcc1f9d";
+    const V2_FIXTURE_WEIGHTS_ML_DSA: &str =
+        include_str!("ohttp/testdata/relay-weights-v2-test-mldsa87.txt");
+
+    /// The testnet configuration of the fixtures' relays; with `weights_v2`, the test relay
+    /// weights keys (Ed25519 and the post-quantum key: version 2 relay weights on).
+    fn v2_fixture_networks(weights_v2: bool) -> OhttpNetworks {
+        let mut config = OhttpConfig::new(OhttpConfigParams {
+            gateway_host: TESTNET_GATEWAY,
+            relay_url: &V2_FIXTURE_RELAYS.join(","),
+            keys_dns_name: TESTNET_KEYS_DNS_NAME,
+            signing_pubkey: TESTNET_SIGNING_KEY,
+        })
+        .expect("a relay list");
+        if weights_v2 {
+            let (generation, key) =
+                envelope_v2::parse_relay_weights_pq_key(V2_FIXTURE_WEIGHTS_ML_DSA)
+                    .unwrap()
+                    .expect("a key");
+            config = config
+                .with_relay_weights_key(V2_FIXTURE_WEIGHTS_ED25519)
+                .unwrap()
+                .with_relay_weights_pq_key(generation, &key)
+                .unwrap();
+        }
+        OhttpNetworks::new(None, Some(config)).expect("one network")
+    }
+
+    /// A client built without the post-quantum relay weights key takes no version 2 object and
+    /// keeps to no exclusion, so the cache keys tell it from one built with the key, and one
+    /// key generation from another.
+    #[test]
+    fn configuration_keys_tell_the_post_quantum_relay_weights_key_apart() {
+        let (generation, key_hex) =
+            envelope_v2::parse_relay_weights_pq_key(V2_FIXTURE_WEIGHTS_ML_DSA)
+                .unwrap()
+                .expect("a key");
+        let base = || {
+            OhttpConfig::new(OhttpConfigParams {
+                gateway_host: TESTNET_GATEWAY,
+                relay_url: &V2_FIXTURE_RELAYS.join(","),
+                keys_dns_name: TESTNET_KEYS_DNS_NAME,
+                signing_pubkey: TESTNET_SIGNING_KEY,
+            })
+            .unwrap()
+            .with_relay_weights_key(V2_FIXTURE_WEIGHTS_ED25519)
+            .unwrap()
+        };
+        let key_of = |config: OhttpConfig| {
+            let networks = OhttpNetworks::new(None, Some(config)).expect("one network");
+            ConfigurationKey::of(&networks, TESTNET_GATEWAY).expect("configured")
+        };
+        let without = key_of(base());
+        let with = key_of(
+            base()
+                .with_relay_weights_pq_key(generation, &key_hex)
+                .unwrap(),
+        );
+        let next = key_of(
+            base()
+                .with_relay_weights_pq_key(generation + 1, &key_hex)
+                .unwrap(),
+        );
+        assert!(without == key_of(base()));
+        assert!(without != with);
+        assert!(with != next);
+        assert!(
+            with == key_of(
+                base()
+                    .with_relay_weights_pq_key(generation, &key_hex)
+                    .unwrap()
+            )
+        );
+    }
+
+    /// An installation of the fixtures' signing pair over `storage`, floor `none` (the
+    /// envelopes sign `pq1`).
+    fn v2_fixture_installation(
+        storage: Box<dyn envelope_v2::RollbackStorage>,
+    ) -> envelope_v2::Installation {
+        let settings = envelope_v2::EnvelopeV2Settings::new(
+            (V2_FIXTURE_ED25519, V2_FIXTURE_SLH_DSA),
+            None,
+            PqFloor::None,
+            0,
+        )
+        .unwrap();
+        let rollback = Arc::new(zodl_ohttp_client::AntiRollback::new(
+            Network::Testnet,
+            settings.floors(),
+            storage,
+        ));
+        let keys =
+            zodl_ohttp_client::EnvelopeV2Keys::new(&[(V2_FIXTURE_ED25519, V2_FIXTURE_SLH_DSA)])
+                .unwrap();
+        envelope_v2::Installation {
+            verifier: Arc::new(
+                zodl_ohttp_client::EnvelopeV2Verifier::new(Network::Testnet, keys, rollback)
+                    .unwrap(),
+            ),
+            generation: 1,
+            floors: settings.floors(),
+            state_failure: std::sync::Mutex::new(None),
+        }
+    }
+
+    fn open_v2_fixture(
+        installation: &envelope_v2::Installation,
+        networks: &OhttpNetworks,
+        body: &[u8],
+    ) -> Result<CachedKey, OpenFailure> {
+        open_envelope_v2(
+            installation,
+            networks,
+            &SLIPSTREAM,
+            body,
+            TESTNET_GATEWAY,
+            V2_FIXTURE_NOW,
+        )
+    }
+
+    /// A valid version 2 envelope: its hybrid key under the highest floor (the signed `pq1`),
+    /// valid until the envelope ends, and the anti-rollback state stored before the key is
+    /// handed out.
+    #[test]
+    fn a_version_2_envelope_gives_its_hybrid_key_and_stores_the_state_first() {
+        let storage = envelope_v2::tests::MemoryStorage::default();
+        let installation = v2_fixture_installation(Box::new(storage.clone()));
+        let key = open_v2_fixture(
+            &installation,
+            &v2_fixture_networks(false),
+            V2_FIXTURE_KEYSET_2,
+        )
+        .expect("accepted");
+        assert_eq!(
+            key.config.suite(),
+            zodl_ohttp_client::Suite::MlKem1024P384HkdfSha384Aes256Gcm
+        );
+        assert_eq!(key.key_id(), 9);
+        assert_eq!(key.floor, PqFloor::Pq1);
+        assert_eq!(key.not_after, V2_FIXTURE_NOT_AFTER);
+        assert!(storage.0.lock().unwrap().is_some(), "state stored");
+        // Outside its validity the same envelope is refused.
+        assert!(matches!(
+            open_envelope_v2(
+                &installation,
+                &v2_fixture_networks(false),
+                &SLIPSTREAM,
+                V2_FIXTURE_KEYSET_2,
+                TESTNET_GATEWAY,
+                V2_FIXTURE_NOT_AFTER + 3_600,
+            ),
+            Err(OpenFailure::Refused(_))
+        ));
+    }
+
+    /// After a newer key set, an older one is refused (a rollback), also by a new verifier
+    /// over the same stored state (a restart); neither is a failure of the state itself.
+    #[test]
+    fn an_older_key_set_is_refused_across_a_restart() {
+        let storage = envelope_v2::tests::MemoryStorage::default();
+        let networks = v2_fixture_networks(false);
+        let first = v2_fixture_installation(Box::new(storage.clone()));
+        open_v2_fixture(&first, &networks, V2_FIXTURE_KEYSET_2).expect("newer");
+        assert!(matches!(
+            open_v2_fixture(&first, &networks, V2_FIXTURE_KEYSET_1),
+            Err(OpenFailure::Refused(e)) if e.contains("older")
+        ));
+        let restarted = v2_fixture_installation(Box::new(storage));
+        assert!(matches!(
+            open_v2_fixture(&restarted, &networks, V2_FIXTURE_KEYSET_1),
+            Err(OpenFailure::Refused(_))
+        ));
+        open_v2_fixture(&restarted, &networks, V2_FIXTURE_KEYSET_2).expect("the same again");
+    }
+
+    /// A storage that fails, or that holds no readable state, is the state's failure: typed
+    /// apart from a refused envelope (`RoundTripError::EnvelopeState`, `OhttpState`).
+    #[test]
+    fn a_failing_or_unreadable_state_is_a_state_failure() {
+        #[derive(Clone)]
+        struct Failing;
+        impl envelope_v2::RollbackStorage for Failing {
+            fn load(&self) -> Result<Option<Vec<u8>>, envelope_v2::StorageError> {
+                Err(envelope_v2::StorageError("unavailable".into()))
+            }
+            fn compare_and_swap(
+                &self,
+                _: u64,
+                _: &[u8],
+            ) -> Result<envelope_v2::CasOutcome, envelope_v2::StorageError> {
+                Err(envelope_v2::StorageError("unavailable".into()))
+            }
+            fn confirm(
+                &self,
+                _: u64,
+            ) -> Result<envelope_v2::CasOutcome, envelope_v2::StorageError> {
+                Err(envelope_v2::StorageError("unavailable".into()))
+            }
+        }
+        let networks = v2_fixture_networks(false);
+        assert!(matches!(
+            open_v2_fixture(
+                &v2_fixture_installation(Box::new(Failing)),
+                &networks,
+                V2_FIXTURE_KEYSET_2
+            ),
+            Err(OpenFailure::State(_))
+        ));
+        // A storage that reads (nothing stored yet) and then cannot be written: the state is
+        // persisted before a key is used, so the envelope gives no key.
+        #[derive(Clone)]
+        struct WriteFails;
+        impl envelope_v2::RollbackStorage for WriteFails {
+            fn load(&self) -> Result<Option<Vec<u8>>, envelope_v2::StorageError> {
+                Ok(None)
+            }
+            fn compare_and_swap(
+                &self,
+                _: u64,
+                _: &[u8],
+            ) -> Result<envelope_v2::CasOutcome, envelope_v2::StorageError> {
+                Err(envelope_v2::StorageError("read-only".into()))
+            }
+            fn confirm(
+                &self,
+                _: u64,
+            ) -> Result<envelope_v2::CasOutcome, envelope_v2::StorageError> {
+                Err(envelope_v2::StorageError("read-only".into()))
+            }
+        }
+        assert!(matches!(
+            open_v2_fixture(
+                &v2_fixture_installation(Box::new(WriteFails)),
+                &networks,
+                V2_FIXTURE_KEYSET_2
+            ),
+            Err(OpenFailure::State(_))
+        ));
+        let damaged = envelope_v2::tests::MemoryStorage(Arc::new(std::sync::Mutex::new(Some(
+            b"not a state".to_vec(),
+        ))));
+        assert!(matches!(
+            open_v2_fixture(
+                &v2_fixture_installation(Box::new(damaged)),
+                &networks,
+                V2_FIXTURE_KEYSET_2
+            ),
+            Err(OpenFailure::State(_))
+        ));
+        assert!(!relay_failure_has_dns_fallback(
+            &RoundTripError::EnvelopeState("x".into())
+        ));
+    }
+
+    /// A policy version 2 envelope hands its relay weights object to a configuration with the
+    /// post-quantum relay weights key: its exclusion applies at once. Without the key the object
+    /// is not read and every relay stays in; the envelope's key stands either way.
+    #[test]
+    fn a_policy_2_envelope_sets_the_relay_weights_of_a_configuration_with_the_key() {
+        let storage = envelope_v2::tests::MemoryStorage::default();
+        let installation = v2_fixture_installation(Box::new(storage));
+        let without = v2_fixture_networks(false);
+        open_v2_fixture(&installation, &without, V2_FIXTURE_WEIGHTS).expect("accepted");
+        let config = without.get(Network::Testnet).unwrap();
+        assert_eq!(
+            config.excluded_relays_at(V2_FIXTURE_NOW),
+            vec![false, false]
+        );
+
+        let storage = envelope_v2::tests::MemoryStorage::default();
+        let installation = v2_fixture_installation(Box::new(storage));
+        let with = v2_fixture_networks(true);
+        let key = open_v2_fixture(&installation, &with, V2_FIXTURE_WEIGHTS).expect("accepted");
+        assert_eq!(key.key_id(), 9);
+        let config = with.get(Network::Testnet).unwrap();
+        assert_eq!(config.excluded_relays_at(V2_FIXTURE_NOW), vec![false, true]);
+        // A configuration with another post-quantum key generation refuses the object: nothing
+        // is excluded, and the envelope still gives its key.
+        let (_, key_hex) = envelope_v2::parse_relay_weights_pq_key(V2_FIXTURE_WEIGHTS_ML_DSA)
+            .unwrap()
+            .unwrap();
+        let other = OhttpNetworks::new(
+            None,
+            Some(
+                OhttpConfig::new(OhttpConfigParams {
+                    gateway_host: TESTNET_GATEWAY,
+                    relay_url: &V2_FIXTURE_RELAYS.join(","),
+                    keys_dns_name: TESTNET_KEYS_DNS_NAME,
+                    signing_pubkey: TESTNET_SIGNING_KEY,
+                })
+                .unwrap()
+                .with_relay_weights_key(V2_FIXTURE_WEIGHTS_ED25519)
+                .unwrap()
+                .with_relay_weights_pq_key(2, &key_hex)
+                .unwrap(),
+            ),
+        )
+        .unwrap();
+        let installation =
+            v2_fixture_installation(Box::new(envelope_v2::tests::MemoryStorage::default()));
+        open_v2_fixture(&installation, &other, V2_FIXTURE_WEIGHTS).expect("accepted");
+        assert_eq!(
+            other
+                .get(Network::Testnet)
+                .unwrap()
+                .excluded_relays_at(V2_FIXTURE_NOW),
+            vec![false, false]
+        );
+    }
+
+    /// The DNS parts of a version 2 envelope (a manifest and immutable parts) assemble to the
+    /// same bytes, which verify as the relay's do.
+    #[test]
+    fn a_version_2_envelope_from_its_dns_parts_verifies_as_from_the_relay() {
+        use base64::Engine as _;
+        use sha2::Digest as _;
+        let text = base64::engine::general_purpose::STANDARD.encode(V2_FIXTURE_KEYSET_2);
+        let chunks: Vec<&str> = text
+            .as_bytes()
+            .chunks(3_900)
+            .map(|c| std::str::from_utf8(c).unwrap())
+            .collect();
+        let digest = hex::encode(sha2::Sha256::digest(text.as_bytes()));
+        let manifest = EnvelopeV2Manifest::parse(
+            &format!("v=2;g={digest};n={};l={}", chunks.len(), text.len()),
+            TESTNET_KEYS_DNS_NAME,
+        )
+        .expect("manifest");
+        let values: Vec<String> = chunks
+            .iter()
+            .enumerate()
+            .map(|(i, c)| format!("{i}/{}:{c}", chunks.len()))
+            .collect();
+        let parts: Vec<&str> = values.iter().map(String::as_str).collect();
+        let envelope = manifest.assemble(&parts).expect("assembled");
+        assert_eq!(envelope, V2_FIXTURE_KEYSET_2);
+        let installation =
+            v2_fixture_installation(Box::new(envelope_v2::tests::MemoryStorage::default()));
+        open_v2_fixture(&installation, &v2_fixture_networks(false), &envelope).expect("accepted");
+        // A part missing or out of place is refused before any verification.
+        let mut swapped = parts.clone();
+        swapped.swap(0, 1);
+        assert!(manifest.assemble(&swapped).is_err());
+        assert!(manifest.assemble(&parts[1..]).is_err());
+    }
+
+    /// With version 2 installed for its network, a client fetches only the version 2 envelope
+    /// (its own path, a binary media type), refuses a valid version 1 envelope served there
+    /// (never a fall back to version 1), and its DNS fallback asks only for the version 2
+    /// manifest. Without an installation the same client reads version 1 as before.
+    #[tokio::test]
+    async fn a_network_with_version_2_reads_only_the_version_2_envelope() {
+        use envelope_v2::tests::{MemoryStorage, ed25519_key, slh_dsa_key};
+        let (ed, slh) = (ed25519_key(7, 1), slh_dsa_key(8, 1));
+        let storage = MemoryStorage::default();
+        envelope_v2::install(
+            Network::Testnet,
+            envelope_v2::EnvelopeV2Settings::new((&ed, &slh), None, PqFloor::Pq1, 0).unwrap(),
+            Box::new(storage.clone()),
+        )
+        .unwrap();
+
+        let mut base_point = [0u8; 32];
+        base_point[0] = 9;
+        let v1_envelope = Bytes::from(testnet_envelope_signed_now(&key_document(1, base_point)));
+        let fetches = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let client = OhttpClient::new(
+            &example_networks(),
+            testnet_gateway(),
+            "https://v2-envelope-path.invalid/relay",
+            Dialer::Direct,
+            None,
+            SLIPSTREAM,
+        )
+        .unwrap();
+        assert!(client.envelope_v2.is_some());
+        {
+            let fetches = fetches.clone();
+            let body = v1_envelope.clone();
+            serve_in_process_relay(&client, move |req: Request<Incoming>| {
+                fetches.lock().unwrap().push((
+                    req.uri().path().to_owned(),
+                    req.headers()
+                        .get(header::ACCEPT)
+                        .and_then(|v| v.to_str().ok())
+                        .map(str::to_owned),
+                ));
+                let body = body.clone();
+                async move { Response::new(Full::new(body).boxed()) }
+            })
+            .await;
+        }
+        let dns = capture_dns_queries(&client).await;
+        assert!(
+            client.key_config(false).await.is_err(),
+            "a version 1 envelope is refused"
+        );
+        let fetches = fetches.lock().unwrap().clone();
+        assert!(!fetches.is_empty());
+        for (path, accept) in &fetches {
+            assert_eq!(path, "/ohttp-configs/signed/v2");
+            if let Some(accept) = accept {
+                assert_eq!(accept, "application/octet-stream");
+            }
+        }
+        let queries = dns.lock().unwrap().clone();
+        assert_eq!(queries.len(), DOH_RESOLVERS.len(), "{queries:?}");
+        for query in &queries {
+            assert!(
+                query.contains(&format!("name=pq.{TESTNET_KEYS_DNS_NAME}&")),
+                "only the version 2 manifest: {query}"
+            );
+        }
+        // Nothing was accepted, so nothing was stored.
+        assert!(storage.0.lock().unwrap().is_none());
+
+        envelope_v2::uninstall(Network::Testnet);
+        let v1_client = OhttpClient::new(
+            &example_networks(),
+            testnet_gateway(),
+            "https://v1-envelope-path.invalid/relay",
+            Dialer::Direct,
+            None,
+            SLIPSTREAM,
+        )
+        .unwrap();
+        assert!(v1_client.envelope_v2.is_none());
+        let paths = Arc::new(std::sync::Mutex::new(Vec::new()));
+        {
+            let paths = paths.clone();
+            serve_in_process_relay(&v1_client, move |req: Request<Incoming>| {
+                paths.lock().unwrap().push(req.uri().path().to_owned());
+                let body = v1_envelope.clone();
+                async move { Response::new(Full::new(body).boxed()) }
+            })
+            .await;
+        }
+        let key = v1_client.key_config(false).await.expect("version 1");
+        assert_eq!(key.key_id(), 1);
+        assert_eq!(
+            *paths.lock().unwrap(),
+            vec!["/ohttp-configs/signed".to_owned()]
+        );
+    }
+
+    /// The fixtures' testnet configuration over `relays`, with the test relay weights keys
+    /// (version 2 relay weights on) when `weights_v2`.
+    fn v2_networks_over(relays: &[&str], weights_v2: bool) -> OhttpNetworks {
+        let mut config = OhttpConfig::new(OhttpConfigParams {
+            gateway_host: TESTNET_GATEWAY,
+            relay_url: &relays.join(","),
+            keys_dns_name: TESTNET_KEYS_DNS_NAME,
+            signing_pubkey: TESTNET_SIGNING_KEY,
+        })
+        .expect("a relay list");
+        if weights_v2 {
+            let (generation, key) =
+                envelope_v2::parse_relay_weights_pq_key(V2_FIXTURE_WEIGHTS_ML_DSA)
+                    .unwrap()
+                    .expect("a key");
+            config = config
+                .with_relay_weights_key(V2_FIXTURE_WEIGHTS_ED25519)
+                .unwrap()
+                .with_relay_weights_pq_key(generation, &key)
+                .unwrap();
+        }
+        OhttpNetworks::new(None, Some(config)).expect("one network")
+    }
+
+    /// Installs the fixtures' signing pair for testnet on this thread, at the fixtures' time.
+    fn install_v2_fixture_at_its_time() {
+        envelope_v2::install(
+            Network::Testnet,
+            envelope_v2::EnvelopeV2Settings::new(
+                (V2_FIXTURE_ED25519, V2_FIXTURE_SLH_DSA),
+                None,
+                PqFloor::None,
+                0,
+            )
+            .unwrap(),
+            Box::new(envelope_v2::tests::MemoryStorage::default()),
+        )
+        .unwrap();
+        FIXED_NOW.with(|now| now.set(Some(V2_FIXTURE_NOW)));
+    }
+
+    fn uninstall_v2_fixture() {
+        FIXED_NOW.with(|now| now.set(None));
+        envelope_v2::uninstall(Network::Testnet);
+    }
+
+    /// The version 2 envelope through DNS, end to end: the relay cannot deliver, the first
+    /// resolver answers the manifest and then each part it names, and the assembled envelope
+    /// is verified and gives the hybrid key. Only the manifest and its parts are asked for.
+    #[tokio::test]
+    async fn a_version_2_envelope_is_fetched_from_dns_and_accepted() {
+        use base64::Engine as _;
+        use sha2::Digest as _;
+        install_v2_fixture_at_its_time();
+        let relay = "https://v2-dns-happy-path.invalid/relay";
+        let client = OhttpClient::new(
+            &v2_networks_over(&[relay], false),
+            TESTNET_GATEWAY,
+            relay,
+            Dialer::Direct,
+            None,
+            SLIPSTREAM,
+        )
+        .unwrap();
+        serve_in_process_relay(&client, |_req: Request<Incoming>| async {
+            let mut answer = Response::new(Full::new(Bytes::new()).boxed());
+            *answer.status_mut() = StatusCode::SERVICE_UNAVAILABLE;
+            answer
+        })
+        .await;
+
+        // The records as they are published: the manifest and the parts it names.
+        let text = base64::engine::general_purpose::STANDARD.encode(V2_FIXTURE_KEYSET_2);
+        let chunks: Vec<String> = text
+            .as_bytes()
+            .chunks(3_900)
+            .map(|c| String::from_utf8(c.to_vec()).unwrap())
+            .collect();
+        let digest = hex::encode(sha2::Sha256::digest(text.as_bytes()));
+        let manifest_value = format!("v=2;g={digest};n={};l={}", chunks.len(), text.len());
+        let manifest_name = format!("pq.{TESTNET_KEYS_DNS_NAME}");
+        let mut records = HashMap::new();
+        records.insert(manifest_name.clone(), manifest_value.clone());
+        let manifest = EnvelopeV2Manifest::parse(&manifest_value, TESTNET_KEYS_DNS_NAME).unwrap();
+        for (i, name) in manifest.part_names().into_iter().enumerate() {
+            records.insert(name, format!("{i}/{}:{}", chunks.len(), chunks[i]));
+        }
+        let records = Arc::new(records);
+        let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let resolver = parse_https(DOH_RESOLVERS[0]).unwrap();
+        {
+            let (records, asked) = (records.clone(), asked.clone());
+            serve_in_process_peer(
+                &client,
+                format!("{}:{}", resolver.host, resolver.port),
+                move |req: Request<Incoming>| {
+                    let name = req
+                        .uri()
+                        .query()
+                        .and_then(|q| q.split('&').find_map(|kv| kv.strip_prefix("name=")))
+                        .unwrap_or_default()
+                        .to_owned();
+                    asked.lock().unwrap().push(name.clone());
+                    let body = match records.get(&name) {
+                        Some(value) => format!(
+                            r#"{{"Status":0,"Answer":[{{"name":"{name}","type":16,"data":"{value}"}}]}}"#
+                        ),
+                        None => r#"{"Status":3}"#.to_owned(),
+                    };
+                    async move {
+                        Response::new(
+                            Full::new(Bytes::from(body))
+                                .map_err(|never: Infallible| match never {})
+                                .boxed(),
+                        )
+                    }
+                },
+            )
+            .await;
+        }
+
+        let key = client.key_config(false).await.expect("accepted from DNS");
+        assert_eq!(key.key_id(), 9);
+        assert_eq!(key.not_after, V2_FIXTURE_NOT_AFTER);
+        let mut expected = vec![manifest_name];
+        expected.extend(manifest.part_names());
+        assert_eq!(*asked.lock().unwrap(), expected);
+        uninstall_v2_fixture();
+    }
+
+    /// A key fetch whose source gave no relay weights object, with version 2 relay weights on
+    /// and no object in force, asks the next source for the object alone; the key of the first
+    /// source stands. Without the post-quantum relay weights key no other source is asked.
+    #[tokio::test]
+    async fn a_key_fetch_without_a_relay_weights_object_asks_another_source_for_it() {
+        for (weights_v2, relays) in [
+            (
+                true,
+                [
+                    "https://weights-due-a.invalid/relay",
+                    "https://weights-due-b.invalid/relay",
+                ],
+            ),
+            (
+                false,
+                [
+                    "https://weights-off-a.invalid/relay",
+                    "https://weights-off-b.invalid/relay",
+                ],
+            ),
+        ] {
+            // A state of its own each time: the envelope of the other relay is the newer one.
+            install_v2_fixture_at_its_time();
+            let client = OhttpClient::new(
+                &v2_networks_over(&relays, weights_v2),
+                TESTNET_GATEWAY,
+                relays[0],
+                Dialer::Direct,
+                None,
+                SLIPSTREAM,
+            )
+            .unwrap();
+            let fetches = Arc::new(std::sync::Mutex::new(Vec::new()));
+            // One relay gives an envelope without an object; the other one carries one (for
+            // another relay list, so it is refused): neither gives a valid object.
+            for (relay, envelope) in [
+                (relays[0], V2_FIXTURE_KEYSET_2),
+                (relays[1], V2_FIXTURE_WEIGHTS),
+            ] {
+                let fetches = fetches.clone();
+                serve_in_process_relay_at(&client, relay, move |req: Request<Incoming>| {
+                    fetches
+                        .lock()
+                        .unwrap()
+                        .push((relay, req.uri().path().to_owned()));
+                    async move { Response::new(Full::new(Bytes::from_static(envelope)).boxed()) }
+                })
+                .await;
+            }
+            let key = client
+                .key_config(false)
+                .await
+                .expect("the first source's key");
+            assert_eq!(key.key_id(), 9);
+            let fetches = fetches.lock().unwrap().clone();
+            let first = (relays[0], "/ohttp-configs/signed/v2".to_owned());
+            let second = (relays[1], "/ohttp-configs/signed/v2".to_owned());
+            if weights_v2 {
+                // The first source is the crate's draw; whichever it is, the other one is asked
+                // once more, for the object alone.
+                assert_eq!(fetches.len(), 2, "{fetches:?}");
+                assert_eq!(fetches.iter().filter(|f| **f == first).count(), 1);
+                assert_eq!(fetches.iter().filter(|f| **f == second).count(), 1);
+            } else {
+                assert_eq!(fetches, vec![first]);
+            }
+        }
+        uninstall_v2_fixture();
+    }
+
+    /// The seeds of the keys that sign the relay weights objects made by the tests themselves
+    /// (Ed25519 and ML-DSA-87), for objects that are valid at the time the test runs.
+    const LIVE_WEIGHTS_ED_SEED: [u8; 32] = [0x61; 32];
+    const LIVE_WEIGHTS_ML_SEED: [u8; 32] = [0x62; 32];
+
+    fn live_weights_ml_key() -> ml_dsa::ExpandedSigningKey<ml_dsa::MlDsa87> {
+        ml_dsa::ExpandedSigningKey::<ml_dsa::MlDsa87>::from_seed(&ml_dsa::Seed::from(
+            LIVE_WEIGHTS_ML_SEED,
+        ))
+    }
+
+    /// The testnet configuration over `relays` with the keys of the tests' own relay weights
+    /// objects (version 2 relay weights on, key generation 1).
+    fn live_weights_networks(relays: &[&str]) -> OhttpNetworks {
+        let ed = ed25519_dalek::SigningKey::from_bytes(&LIVE_WEIGHTS_ED_SEED);
+        let config = OhttpConfig::new(OhttpConfigParams {
+            gateway_host: TESTNET_GATEWAY,
+            relay_url: &relays.join(","),
+            keys_dns_name: TESTNET_KEYS_DNS_NAME,
+            signing_pubkey: TESTNET_SIGNING_KEY,
+        })
+        .expect("a relay list")
+        .with_relay_weights_key(&hex::encode(ed.verifying_key().to_bytes()))
+        .unwrap()
+        .with_relay_weights_pq_key(
+            1,
+            &hex::encode(live_weights_ml_key().verifying_key().encode()),
+        )
+        .unwrap();
+        OhttpNetworks::new(None, Some(config)).expect("one network")
+    }
+
+    /// A version 2 relay weights object for `config`'s relays with `weights` and `exclude`,
+    /// signed now with the tests' keys and valid for a week (the layout of the crate's
+    /// `weights_v2` module documentation).
+    fn live_weights_object(config: &OhttpConfig, weights: &[u8], exclude: &[u8]) -> Vec<u8> {
+        use ed25519_dalek::Signer as _;
+        use sha2::Digest as _;
+        use zodl_ohttp_client::{
+            RELAY_WEIGHTS_V2_ALG_ED25519, RELAY_WEIGHTS_V2_ALG_ML_DSA_87, RELAY_WEIGHTS_V2_CONTEXT,
+            RELAY_WEIGHTS_V2_MAGIC, relay_set_v2,
+        };
+        let seq = unix_now().unwrap();
+        let urls: Vec<&str> = config.relays().iter().map(|r| r.url()).collect();
+        let mut t = RELAY_WEIGHTS_V2_MAGIC.to_vec();
+        t.push(2);
+        t.push(7);
+        t.extend_from_slice(b"testnet");
+        for x in [1u64, seq, seq - 300, seq - 300 + 7 * 86_400] {
+            t.extend_from_slice(&x.to_be_bytes());
+        }
+        t.extend_from_slice(&relay_set_v2(urls).unwrap());
+        t.push(u8::try_from(weights.len()).unwrap());
+        t.extend_from_slice(weights);
+        t.extend_from_slice(exclude);
+        let mut message = RELAY_WEIGHTS_V2_CONTEXT.to_vec();
+        message.push(0);
+        message.extend_from_slice(&t);
+        let ed = ed25519_dalek::SigningKey::from_bytes(&LIVE_WEIGHTS_ED_SEED);
+        let ml = live_weights_ml_key();
+        let mut out = t.clone();
+        out.push(RELAY_WEIGHTS_V2_ALG_ED25519);
+        out.extend_from_slice(&sha2::Sha256::digest(ed.verifying_key().as_bytes()));
+        out.extend_from_slice(&ed.sign(&message).to_bytes());
+        out.push(RELAY_WEIGHTS_V2_ALG_ML_DSA_87);
+        out.extend_from_slice(&sha2::Sha256::digest(ml.verifying_key().encode()));
+        out.extend_from_slice(
+            &ml.sign_deterministic(&t, RELAY_WEIGHTS_V2_CONTEXT)
+                .unwrap()
+                .encode(),
+        );
+        out
+    }
+
+    /// `networks`' testnet configuration takes an object that gives its relays `weights` and
+    /// `exclude`, in force from now.
+    fn take_live_weights(networks: &OhttpNetworks, weights: &[u8], exclude: &[u8]) {
+        let config = networks.get(Network::Testnet).unwrap();
+        let object = live_weights_object(config, weights, exclude);
+        config
+            .take_relay_weights_v2_for(Network::Testnet, &object, unix_now().unwrap())
+            .expect("a valid object");
+    }
+
+    /// A key fetch that finds no source in its order goes on to the DNS fallback: no relay is
+    /// asked, and the resolvers are. A client built for a relay that is not its network's first
+    /// one is a client of that relay alone, so an object that excludes that relay leaves it
+    /// without a source.
+    #[tokio::test]
+    async fn a_key_fetch_with_no_source_in_its_order_goes_on_to_dns() {
+        let relays = [
+            "https://no-source-a.invalid/relay",
+            "https://no-source-b.invalid/relay",
+        ];
+        let networks = live_weights_networks(&relays);
+        take_live_weights(&networks, &[100, 0], &[0, 1]);
+        let client = OhttpClient::new(
+            &networks,
+            TESTNET_GATEWAY,
+            relays[1],
+            Dialer::Direct,
+            None,
+            SLIPSTREAM,
+        )
+        .unwrap();
+        assert!(!client.relay_permitted(0), "its one relay is excluded");
+        assert!(client.key_source_order().is_empty());
+        let fetches = Arc::new(std::sync::Mutex::new(0));
+        let asked = fetches.clone();
+        serve_in_process_relay_at(&client, relays[1], move |_req: Request<Incoming>| {
+            *asked.lock().unwrap() += 1;
+            async move { Response::new(Full::new(Bytes::new()).boxed()) }
+        })
+        .await;
+        let dns = capture_dns_queries(&client).await;
+        let fetched = client.key_config(true).await;
+        assert!(fetched.is_err(), "the resolvers of this test give no key");
+        assert_eq!(
+            *fetches.lock().unwrap(),
+            0,
+            "the excluded relay is not asked"
+        );
+        assert!(!dns.lock().unwrap().is_empty(), "the resolvers are asked");
+    }
+
+    /// Warming up opens no connection to a first relay that a version 2 relay weights object
+    /// excludes. The relay is served by nothing here (its name does not resolve), so a
+    /// connection to it would fail the warm-up.
+    #[tokio::test]
+    async fn warm_up_opens_no_connection_to_an_excluded_first_relay() {
+        let relays = [
+            "https://warm-excluded-a.invalid/relay",
+            "https://warm-excluded-b.invalid/relay",
+        ];
+        let networks = live_weights_networks(&relays);
+        take_live_weights(&networks, &[0, 100], &[1, 0]);
+        let client = Arc::new(
+            OhttpClient::new(
+                &networks,
+                TESTNET_GATEWAY,
+                relays[0],
+                Dialer::Direct,
+                None,
+                SLIPSTREAM,
+            )
+            .unwrap(),
+        );
+        // A key in the cache: warming up has no key to fetch.
+        cache_fixture_key(&client).await;
+        assert!(
+            !client.relay_permitted(0),
+            "the object excludes the first relay"
+        );
+        assert!(client.relay_permitted(1));
+        OhttpConnector {
+            client: client.clone(),
+            health: None,
+        }
+        .warm_up_typed()
+        .await
+        .expect("warm without the excluded relay");
+        assert!(
+            client.h2_pool.lock().await.is_empty(),
+            "no connection was opened"
+        );
+    }
+
+    /// The time a source gets for the relay weights object alone: half of what the key fetch
+    /// has left, at most 2 s, and none at all below 250 ms. Two sources in a row share what is
+    /// left the same way.
+    #[test]
+    fn a_weights_only_source_gets_half_of_what_is_left_within_its_bounds() {
+        let ms = Duration::from_millis;
+        assert_eq!(weights_only_source_budget(ms(20_000)), Some(ms(2_000)));
+        assert_eq!(weights_only_source_budget(ms(4_000)), Some(ms(2_000)));
+        assert_eq!(
+            weights_only_source_budget(ms(3_999)),
+            Some(ms(1_999) + Duration::from_micros(500))
+        );
+        assert_eq!(weights_only_source_budget(ms(3_000)), Some(ms(1_500)));
+        assert_eq!(weights_only_source_budget(ms(500)), Some(ms(250)));
+        assert_eq!(weights_only_source_budget(ms(499)), None);
+        assert_eq!(weights_only_source_budget(Duration::ZERO), None);
+        // The first of two sources used its whole time: the second gets half of the rest.
+        let left = ms(3_000);
+        let first = weights_only_source_budget(left).unwrap();
+        assert_eq!(weights_only_source_budget(left - first), Some(ms(750)));
+    }
+
+    /// When an object is due: by the newest one held. The fixture object (in force around the
+    /// fixtures' time) is not due while it is young, is due in its last quarter, and counts
+    /// already when it comes into force within 15 minutes (the clock allowance is 300 s);
+    /// further ahead, past its end, without an object, it is due. Never without the version 2
+    /// envelope or without the post-quantum relay weights key.
+    #[tokio::test]
+    async fn a_relay_weights_object_is_due_by_the_newest_one_held() {
+        install_v2_fixture_at_its_time();
+        let networks = v2_fixture_networks(true);
+        let client = OhttpClient::new(
+            &networks,
+            TESTNET_GATEWAY,
+            V2_FIXTURE_RELAYS[0],
+            Dialer::Direct,
+            None,
+            SLIPSTREAM,
+        )
+        .unwrap();
+        // The fixture envelope's object is taken (the state is the configuration's, by its keys
+        // and relays).
+        let installation = envelope_v2::installation(Network::Testnet).expect("installed");
+        open_v2_fixture(&installation, &networks, V2_FIXTURE_WEIGHTS).expect("accepted");
+        let config = networks.get(Network::Testnet).unwrap();
+        let RelayWeightsStatus::Block(held) = config.relay_weights_at(V2_FIXTURE_NOW) else {
+            panic!("the fixture object is in force at the fixtures' time");
+        };
+        let (not_before, not_after) = (held.not_before(), held.not_after());
+        let quarter = (not_after - not_before) / 4;
+        assert!(!client.relay_weights_due(V2_FIXTURE_NOW));
+        assert!(!client.relay_weights_due(not_after - quarter - 1));
+        assert!(client.relay_weights_due(not_after - quarter));
+        assert!(client.relay_weights_due(not_after));
+        // Coming into force within 15 minutes: it is the newest held, not due.
+        assert!(!client.relay_weights_due(not_before - 300 - HELD_WEIGHTS_LOOKAHEAD_SECS));
+        // Further ahead, and past its end: nothing is held as far as the client tells.
+        assert!(client.relay_weights_due(not_before - 300 - HELD_WEIGHTS_LOOKAHEAD_SECS - 1));
+        assert!(client.relay_weights_due(not_after + 300 + 1));
+
+        // Another relay list holds no object: due. Without the post-quantum key: never.
+        let others = [
+            "https://weights-none-a.invalid/relay",
+            "https://weights-none-b.invalid/relay",
+        ];
+        for (weights_v2, due) in [(true, true), (false, false)] {
+            let client = OhttpClient::new(
+                &v2_networks_over(&others, weights_v2),
+                TESTNET_GATEWAY,
+                others[0],
+                Dialer::Direct,
+                None,
+                SLIPSTREAM,
+            )
+            .unwrap();
+            assert_eq!(client.relay_weights_due(V2_FIXTURE_NOW), due);
+        }
+        // Without the version 2 envelope, the object's one carrier: never.
+        uninstall_v2_fixture();
+        let v1 = OhttpClient::new(
+            &networks,
+            TESTNET_GATEWAY,
+            V2_FIXTURE_RELAYS[0],
+            Dialer::Direct,
+            None,
+            SLIPSTREAM,
+        )
+        .unwrap();
+        assert!(!v1.relay_weights_due(not_after));
+    }
+
+    /// A storage that cannot be written, with a relay list: the first relay's valid envelope
+    /// fails on the state, which ends the fetch there (no other relay, no resolver) as the
+    /// state's failure. It stays the state's failure once the failed writes have used the
+    /// verifier's budget up.
+    #[tokio::test]
+    async fn a_state_failure_ends_the_key_fetch_and_is_reported_as_the_state() {
+        #[derive(Clone)]
+        struct WriteFails;
+        impl envelope_v2::RollbackStorage for WriteFails {
+            fn load(&self) -> Result<Option<Vec<u8>>, envelope_v2::StorageError> {
+                Ok(None)
+            }
+            fn compare_and_swap(
+                &self,
+                _: u64,
+                _: &[u8],
+            ) -> Result<envelope_v2::CasOutcome, envelope_v2::StorageError> {
+                Err(envelope_v2::StorageError("read-only".into()))
+            }
+            fn confirm(
+                &self,
+                _: u64,
+            ) -> Result<envelope_v2::CasOutcome, envelope_v2::StorageError> {
+                Err(envelope_v2::StorageError("read-only".into()))
+            }
+        }
+        envelope_v2::install(
+            Network::Testnet,
+            envelope_v2::EnvelopeV2Settings::new(
+                (V2_FIXTURE_ED25519, V2_FIXTURE_SLH_DSA),
+                None,
+                PqFloor::None,
+                0,
+            )
+            .unwrap(),
+            Box::new(WriteFails),
+        )
+        .unwrap();
+        FIXED_NOW.with(|now| now.set(Some(V2_FIXTURE_NOW)));
+        let relays = [
+            "https://state-failure-a.invalid/relay",
+            "https://state-failure-b.invalid/relay",
+        ];
+        let client = OhttpClient::new(
+            &v2_networks_over(&relays, false),
+            TESTNET_GATEWAY,
+            relays[0],
+            Dialer::Direct,
+            None,
+            SLIPSTREAM,
+        )
+        .unwrap();
+        let fetches = Arc::new(std::sync::Mutex::new(Vec::new()));
+        for relay in relays {
+            let fetches = fetches.clone();
+            serve_in_process_relay_at(&client, relay, move |_req: Request<Incoming>| {
+                fetches.lock().unwrap().push(relay);
+                async move {
+                    Response::new(Full::new(Bytes::from_static(V2_FIXTURE_KEYSET_2)).boxed())
+                }
+            })
+            .await;
+        }
+        let dns = capture_dns_queries(&client).await;
+        // More fetches than the verifier's budget of a window.
+        for attempt in 0..9 {
+            match client.key_config(true).await {
+                Err(RoundTripError::EnvelopeState(_)) => {}
+                Err(other) => panic!("attempt {attempt}: not the state's failure: {other}"),
+                Ok(_) => panic!("attempt {attempt}: a key without its state stored"),
+            }
+        }
+        let fetches = fetches.lock().unwrap();
+        assert!(!fetches.is_empty(), "the first source is asked");
+        assert!(
+            fetches.iter().all(|relay| *relay == relays[0]),
+            "no source is tried further"
+        );
+        assert!(dns.lock().unwrap().is_empty(), "nor a resolver");
+        uninstall_v2_fixture();
     }
 }
