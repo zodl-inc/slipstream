@@ -12,7 +12,7 @@ workspace.
 
 ### Changed
 
-- Builds against unreleased librustzcash from git rev `e7a3eb01`: librustzcash main with
+- Builds against unreleased librustzcash from git rev `d067be10`: librustzcash main with
   zcash/librustzcash#2333, #3273 and NU8, plus Arti 0.44 (#3507), the post-quantum P2SH receivers
   (ZIP 273) and the NU8 Sapling rules (ZIP 219). With it come `orchard 0.17.0-pre.0`,
   `sapling-crypto 0.10.0-pre.0`, `zcash_transparent 0.13.0-pre.1`, `zcash_primitives 0.32.0-pre.1`,
@@ -24,6 +24,10 @@ workspace.
 - The sparse persistence facade forwards the transaction expiry that
   `reserve_next_n_ephemeral_addresses` now takes (ZIP 333 address windows; zcash/librustzcash#3578),
   so librustzcash releases an ephemeral address reservation whose transaction expired unmined.
+- The sparse persistence facade forwards `pq_p2sh_receiver_request` and `store_pq_p2sh_receivers`,
+  which librustzcash now requires of `WalletRead` and `WalletWrite` (ZIP 333 post-quantum receivers;
+  zcash/librustzcash#3586), to the wallet db. The write-behind facade refuses both, as it does the
+  other operations that reach the wallet db outside a scan.
 - UTXOs that `refresh_utxos` stores through `put_received_transparent_utxo` are now queued by
   librustzcash for enhancement and spend detection (zcash/librustzcash#3227). Upgrading an existing
   wallet database runs a one-time backfill of that queue.
