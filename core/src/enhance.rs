@@ -185,10 +185,10 @@ pub struct EnhanceStats {
     /// Status records set via `set_transaction_status`.
     pub statuses_set: u64,
     /// Count of **unique** `TransactionsInvolvingAddress` requests skipped due to unsupported
-    /// filters (open-ended range, `requestAt`, unspent-only).  Within a single
-    /// `run_enhancement` call, duplicate skip keys (address + range) are counted only once;
-    /// subsequent rounds that re-issue the same already-skipped request are silently dropped
-    /// and do not increment this counter.
+    /// filters (open-ended range, `requestAt`, unspent-only) or a post-quantum P2SH receiver.
+    /// Within a single `run_enhancement` call, duplicate skip keys (address + range) are
+    /// counted only once; subsequent rounds that re-issue the same already-skipped request
+    /// are silently dropped and do not increment this counter.
     pub skipped: u64,
     /// v0.5 pacer (plan §3): where enhancement wall goes — Σ awaiting the
     /// concurrent txid fetches (network-bound share)…
@@ -451,7 +451,7 @@ where
         for tia in address_reqs {
             // Skip guards first: a skipped request needs no connection, and over Tor each
             // isolated connection costs a fresh circuit (seconds) for nothing.
-            let Some(block_range_end) =
+            let Some((address, block_range_end)) =
                 address_request_range_end(session, &network, &tia, &mut stats, skipped_keys)?
             else {
                 continue;
@@ -485,6 +485,7 @@ where
                         client,
                         &network,
                         tia,
+                        address,
                         block_range_end,
                         &mut stats,
                         progress.as_deref(),
@@ -610,9 +611,9 @@ fn effective_range_end(
     block_range_end.unwrap_or(chain_height + 1)
 }
 
-/// Skip guards 1-3 of [`apply_address_request`] for one `TransactionsInvolvingAddress` request:
+/// Skip guards 0-3 of [`apply_address_request`] for one `TransactionsInvolvingAddress` request:
 /// `Ok(None)` when the request is skipped (recorded in `skipped_keys` / `stats`), otherwise the
-/// effective end-exclusive range end to serve it with.
+/// encoded address and the effective end-exclusive range end to serve it with.
 ///
 /// `skipped_keys` — the per-run dedupe set shared across all rounds.  When a skip guard
 /// fires, the skip key (`address:range_start-range_end` or `address:open-no-tip`) is inserted.
@@ -624,7 +625,22 @@ fn address_request_range_end(
     tia: &TransactionsInvolvingAddress,
     stats: &mut EnhanceStats,
     skipped_keys: &mut HashSet<String>,
-) -> Result<Option<BlockHeight>, SlipstreamError> {
+) -> Result<Option<(String, BlockHeight)>, SlipstreamError> {
+    // Guard 0: only a P2PKH/P2SH receiver has an address GetTaddressTxids can query. The
+    // wallet db asks only for those today; a post-quantum P2SH receiver is skipped.
+    let Some(address) = tia.address().legacy().map(|addr| addr.encode(network)) else {
+        let key = format!("{:?}:pq", tia.address());
+        if skipped_keys.insert(key) {
+            warn!(
+                "TransactionsInvolvingAddress for a post-quantum P2SH receiver — skipping (unsupported)"
+            );
+            stats.skipped += 1;
+        } else {
+            debug!("TransactionsInvolvingAddress post-quantum skip (duplicate, already counted)");
+        }
+        return Ok(None);
+    };
+
     // Guard 1 (T8.5): clamp an open-ended range to the wallet's current chain tip instead
     // of skipping it. An open range (None) means "unbounded above" (data_api.rs:1131-1135);
     // the completest answer lightwalletd can give now is through the tip — so we clamp via
@@ -642,16 +658,16 @@ fn address_request_range_end(
         {
             Some(tip) => effective_range_end(None, tip),
             None => {
-                let key = format!("{}:open-no-tip", tia.address().encode(network));
+                let key = format!("{address}:open-no-tip");
                 if skipped_keys.insert(key) {
                     warn!(
-                        address = %tia.address().encode(network),
+                        address = %address,
                         "TransactionsInvolvingAddress open range with no scanned chain tip — skipping"
                     );
                     stats.skipped += 1;
                 } else {
                     debug!(
-                        address = %tia.address().encode(network),
+                        address = %address,
                         "TransactionsInvolvingAddress open-no-tip skip (duplicate, already counted)"
                     );
                 }
@@ -664,19 +680,19 @@ fn address_request_range_end(
     if tia.request_at().is_some() {
         let key = format!(
             "{}:{}-{}:request_at",
-            tia.address().encode(network),
+            address,
             u64::from(tia.block_range_start()),
             u64::from(block_range_end)
         );
         if skipped_keys.insert(key) {
             warn!(
-                address = %tia.address().encode(network),
+                address = %address,
                 "TransactionsInvolvingAddress has requestAt set — skipping (unsupported)"
             );
             stats.skipped += 1;
         } else {
             debug!(
-                address = %tia.address().encode(network),
+                address = %address,
                 "TransactionsInvolvingAddress requestAt skip (duplicate, already counted)"
             );
         }
@@ -687,7 +703,7 @@ fn address_request_range_end(
     if tia.output_status_filter() == &OutputStatusFilter::Unspent {
         let key = format!(
             "{}:{}-{}:unspent",
-            tia.address().encode(network),
+            address,
             u64::from(tia.block_range_start()),
             u64::from(block_range_end)
         );
@@ -695,14 +711,14 @@ fn address_request_range_end(
             stats.skipped += 1;
         } else {
             debug!(
-                address = %tia.address().encode(network),
+                address = %address,
                 "TransactionsInvolvingAddress unspent-filter skip (duplicate, already counted)"
             );
         }
         return Ok(None);
     }
 
-    Ok(Some(block_range_end))
+    Ok(Some((address, block_range_end)))
 }
 
 /// Handle one `TransactionsInvolvingAddress` request.
@@ -718,13 +734,16 @@ fn address_request_range_end(
 /// 5. On success: call `notify_address_checked` with `block_range_end - 1` so the wallet
 ///    advances its check watermark.
 ///
-/// The skip guards (1-3) run in [`address_request_range_end`], before the caller opens a
-/// connection; this function serves a request that passed them (4-5).
+/// The skip guards (0-3) run in [`address_request_range_end`], before the caller opens a
+/// connection; this function serves a request that passed them (4-5) with the address
+/// they encoded.
+#[allow(clippy::too_many_arguments)] // the request, its encoded address and its range end
 async fn apply_address_request(
     session: &mut WalletSession,
     client: &mut LwdClient,
     network: &crate::network::SlipstreamNetwork,
     tia: TransactionsInvolvingAddress,
+    address: String,
     block_range_end: BlockHeight,
     stats: &mut EnhanceStats,
     progress: Option<&Progress>,
@@ -736,7 +755,7 @@ async fn apply_address_request(
     let end_height = u64::from(block_range_end).saturating_sub(1);
 
     let filter = TransparentAddressBlockFilter {
-        address: tia.address().encode(network),
+        address,
         range: Some(BlockRange {
             start: Some(BlockId {
                 height: start_height,

@@ -104,13 +104,14 @@ pub async fn refresh_utxos(
 
         // sync.rs:492-497: collect transparent receiver addresses.
         // get_transparent_receivers(account_id, include_change=true, include_standalone=true)
-        // exactly as upstream.
+        // exactly as upstream. Only P2PKH/P2SH receivers have an address lightwalletd can
+        // query; post-quantum P2SH receivers are left out, as upstream's sync.rs does.
         let addresses: Vec<String> = session
             .db_mut()
             .get_transparent_receivers(account_id, true, true)
             .map_err(|e| SlipstreamError::wallet("get_transparent_receivers", &e))?
             .into_keys()
-            .map(|addr| addr.encode(&session.network))
+            .filter_map(|receiver| receiver.legacy().map(|addr| addr.encode(&session.network)))
             .collect();
 
         // sync.rs:502: skip if no transparent receivers.

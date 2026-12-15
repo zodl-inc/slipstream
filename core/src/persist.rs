@@ -67,7 +67,7 @@ use zcash_client_backend::wallet::{
     LockOwner, NoteId, OutputRef, TransparentAddressMetadata, WalletTransparentOutput,
 };
 use zcash_client_sqlite::error::SqliteClientError;
-use zcash_keys::address::UnifiedAddress;
+use zcash_keys::address::{TransparentReceiver, UnifiedAddress};
 use zcash_keys::keys::transparent::pq::PqKeyIndex;
 use zcash_keys::keys::transparent::{TransparentKeyScope, gap_limits::GapLimits};
 use zcash_keys::keys::{UnifiedAddressRequest, UnifiedFullViewingKey, UnifiedSpendingKey};
@@ -3119,7 +3119,7 @@ impl WalletRead for SparseFacade<'_> {
         account: Self::AccountId,
         include_change: bool,
         include_standalone: bool,
-    ) -> Result<HashMap<TransparentAddress, TransparentAddressMetadata>, Self::Error> {
+    ) -> Result<HashMap<TransparentReceiver, TransparentAddressMetadata>, Self::Error> {
         self.inner
             .get_transparent_receivers(account, include_change, include_standalone)
     }
@@ -3153,7 +3153,7 @@ impl WalletRead for SparseFacade<'_> {
     fn get_transparent_address_metadata(
         &self,
         account: Self::AccountId,
-        address: &TransparentAddress,
+        address: &TransparentReceiver,
     ) -> Result<Option<TransparentAddressMetadata>, Self::Error> {
         self.inner
             .get_transparent_address_metadata(account, address)
@@ -3170,7 +3170,7 @@ impl WalletRead for SparseFacade<'_> {
     fn get_transparent_receiver_accounts(
         &self,
     ) -> Result<
-        HashMap<TransparentAddress, (Self::AccountId, Option<TransparentKeyScope>)>,
+        HashMap<TransparentReceiver, (Self::AccountId, Option<TransparentKeyScope>)>,
         Self::Error,
     > {
         self.inner.get_transparent_receiver_accounts()
@@ -3397,14 +3397,14 @@ impl WalletWrite for SparseFacade<'_> {
     }
     fn schedule_next_check(
         &mut self,
-        address: &TransparentAddress,
+        address: &TransparentReceiver,
         offset_seconds: u32,
     ) -> Result<Option<SystemTime>, <Self as WalletRead>::Error> {
         self.inner.schedule_next_check(address, offset_seconds)
     }
     fn mark_transparent_addresses_exposed(
         &mut self,
-        exposures: &[(TransparentAddress, BlockHeight)],
+        exposures: &[(TransparentReceiver, BlockHeight)],
     ) -> Result<(), <Self as WalletRead>::Error> {
         self.inner.mark_transparent_addresses_exposed(exposures)
     }
@@ -3551,7 +3551,7 @@ pub struct WriteBehindFacade {
     /// Running view of the wallet's unspent transparent outpoints.
     transparent_outpoints: HashMap<OutPoint, DbAccountId>,
     /// Snapshot of the wallet's transparent receivers (see read surface item 6).
-    transparent_receivers: HashMap<TransparentAddress, (DbAccountId, Option<TransparentKeyScope>)>,
+    transparent_receivers: HashMap<TransparentReceiver, (DbAccountId, Option<TransparentKeyScope>)>,
     stash: Option<PendingPersist>,
     timings: Option<std::sync::Arc<crate::scan_stages::ChunkStageTimings>>,
     /// `Some`: consecutive `put_blocks` calls extend the stash into one persist
@@ -3845,7 +3845,7 @@ impl WalletRead for WriteBehindFacade {
         _account: Self::AccountId,
         _include_change: bool,
         _include_standalone: bool,
-    ) -> Result<HashMap<TransparentAddress, TransparentAddressMetadata>, Self::Error> {
+    ) -> Result<HashMap<TransparentReceiver, TransparentAddressMetadata>, Self::Error> {
         Err(unvirtualized("get_transparent_receivers"))
     }
     fn get_ephemeral_transparent_receivers(
@@ -3876,7 +3876,7 @@ impl WalletRead for WriteBehindFacade {
     fn get_transparent_address_metadata(
         &self,
         _account: Self::AccountId,
-        _address: &TransparentAddress,
+        _address: &TransparentReceiver,
     ) -> Result<Option<TransparentAddressMetadata>, Self::Error> {
         Err(unvirtualized("get_transparent_address_metadata"))
     }
@@ -3892,7 +3892,7 @@ impl WalletRead for WriteBehindFacade {
     fn get_transparent_receiver_accounts(
         &self,
     ) -> Result<
-        HashMap<TransparentAddress, (Self::AccountId, Option<TransparentKeyScope>)>,
+        HashMap<TransparentReceiver, (Self::AccountId, Option<TransparentKeyScope>)>,
         Self::Error,
     > {
         Ok(self.transparent_receivers.clone())
@@ -4257,14 +4257,14 @@ impl WalletWrite for WriteBehindFacade {
     }
     fn schedule_next_check(
         &mut self,
-        _address: &TransparentAddress,
+        _address: &TransparentReceiver,
         _offset_seconds: u32,
     ) -> Result<Option<SystemTime>, <Self as WalletRead>::Error> {
         Err(unvirtualized("schedule_next_check"))
     }
     fn mark_transparent_addresses_exposed(
         &mut self,
-        _exposures: &[(TransparentAddress, BlockHeight)],
+        _exposures: &[(TransparentReceiver, BlockHeight)],
     ) -> Result<(), <Self as WalletRead>::Error> {
         Err(unvirtualized("mark_transparent_addresses_exposed"))
     }
