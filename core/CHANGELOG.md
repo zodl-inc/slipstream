@@ -10,6 +10,10 @@ workspace.
 
 ## [Unreleased]
 
+### Changed
+
+- The librustzcash pins in the workspace `[patch.crates-io]` block move to revision `39f34953b88c54302d71ee3a1aae5140a28f3bdd`, which adds the NU8 network upgrade and the ZIP 219 Sapling pool deposit check to the previous revision, so this crate builds against the same librustzcash as the SDK. No release.
+
 ## [0.7.0] - 2026-11-26
 
 ### Added
