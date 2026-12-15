@@ -62,6 +62,15 @@ pub enum SlipstreamError {
     #[error("policy denied: {0}")]
     PolicyDenied(String),
 
+    /// The network's version 2 OHTTP anti-rollback state could not be read or written: the
+    /// stored state is unreadable (damaged, truncated, of an unknown format) or its storage
+    /// fails. No key-configuration envelope of the network is used until the host repairs it:
+    /// for an unreadable state, by removing the network's state file on purpose (the release's
+    /// compiled floors then apply alone until the next envelope is accepted), for a failing
+    /// storage by fixing the storage. Not transient, never counted as unreachable.
+    #[error("OHTTP version 2 state: {0}")]
+    OhttpState(String),
+
     /// The OHTTP relay asked for a pause (an outer 429), or a request was held back while that
     /// pause runs. A back-off signal: retried with the normal back-off, but never counted
     /// towards `EndpointUnreachable` nor a reason to switch servers.

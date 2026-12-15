@@ -19,7 +19,7 @@
 use std::{sync::Arc, time::Duration};
 
 use futures_util::StreamExt;
-use tonic::transport::{ClientTlsConfig, Endpoint as TonicEndpoint};
+use tonic::transport::Endpoint as TonicEndpoint;
 use zcash_client_backend::{
     data_api::chain::CommitmentTreeRoot,
     proto::service::{
@@ -537,23 +537,24 @@ pub(crate) async fn connect_tracked(
         net_stats::record(net_stats::NetEvent::DirectChannel);
         return Ok(TrackedConnection::ohttp(channel, connector, pipe_uri));
     }
-    let mut ep = TonicEndpoint::from_shared(endpoint.uri())
-        .map_err(|e| transport_err("endpoint uri", e))?
-        .connect_timeout(std::time::Duration::from_secs(10));
-    if endpoint.tls {
-        ep = ep
-            .tls_config(ClientTlsConfig::new().with_webpki_roots())
-            .map_err(|e| transport_err("tls config", e))?;
-    }
-    let channel = ep.connect().await.map_err(|e| {
-        transport_err(
-            &format!(
-                "connect {}",
-                crate::ohttp::log_host(networks, &endpoint.host)
-            ),
-            e,
-        )
-    })?;
+    let connect_timeout = std::time::Duration::from_secs(10);
+    let label = format!(
+        "connect {}",
+        crate::ohttp::log_host(networks, &endpoint.host)
+    );
+    let channel = if endpoint.tls {
+        // TLS on Slipstream's provider (X25519MLKEM768 offered), not the process-wide default.
+        crate::tls::connect_tls_channel(endpoint, crate::tls::webpki_root_store(), connect_timeout)
+            .await
+            .map_err(|e| transport_err(&label, e))?
+    } else {
+        TonicEndpoint::from_shared(endpoint.uri())
+            .map_err(|e| transport_err("endpoint uri", e))?
+            .connect_timeout(connect_timeout)
+            .connect()
+            .await
+            .map_err(|e| transport_err(&label, e))?
+    };
     net_stats::record(net_stats::NetEvent::DirectChannel);
     Ok(TrackedConnection::plain(CompactTxStreamerClient::new(
         channel.into(),
@@ -1022,6 +1023,7 @@ mod tests {
                 crate::ohttp::OUTCOME_POLICY_DENIED,
                 crate::ohttp::OUTCOME_RATE_LIMITED,
                 crate::ohttp::OUTCOME_TOO_LARGE,
+                crate::ohttp::OUTCOME_ENVELOPE_STATE,
             ] {
                 let mut status = tonic::Status::unavailable("remote failure");
                 status
@@ -1047,6 +1049,7 @@ mod tests {
             (crate::ohttp::OUTCOME_POLICY_DENIED, "policy"),
             (crate::ohttp::OUTCOME_RATE_LIMITED, "rate"),
             (crate::ohttp::OUTCOME_TOO_LARGE, "size"),
+            (crate::ohttp::OUTCOME_ENVELOPE_STATE, "state"),
         ] {
             let status = crate::ohttp::tests::bridge_outcome_status(outcome);
             let result = super::status_err("local", status);
@@ -1055,6 +1058,7 @@ mod tests {
                 ("policy", SlipstreamError::PolicyDenied(_))
                     | ("rate", SlipstreamError::RateLimited(_))
                     | ("size", SlipstreamError::RequestTooLarge(_))
+                    | ("state", SlipstreamError::OhttpState(_))
             ));
         }
     }
