@@ -35,8 +35,10 @@ use zodl_slipstream::{
 struct Cli {
     /// JSON file with the OHTTP configuration of mainnet and/or testnet:
     /// `{"mainnet": {"gateway_host": "", "relay_url": "", "keys_dns_name": "",
-    /// "signing_pubkey": ""}, "testnet": {...}}`. Both objects are optional and a
-    /// network that is given needs all four values. A `--server` host that is the
+    /// "signing_pubkey": "", "relay_weights_pubkey": ""}, "testnet": {...}}`. Both objects
+    /// are optional and a network that is given needs the first four values;
+    /// `relay_weights_pubkey` (the key relay weights blocks are signed with, 64 hex digits) is
+    /// optional, and absent or empty means none (equal relay shares). A `--server` host that is the
     /// `gateway_host` of a configured network is then reached over OHTTP through that
     /// network's `relay_url` (wallet commands refuse the other network's gateway). Without this option OHTTP is off and every `--server` is dialled
     /// directly.
@@ -491,6 +493,10 @@ struct OhttpNetworkFile {
     relay_url: String,
     keys_dns_name: String,
     signing_pubkey: String,
+    /// The key relay weights blocks are signed with (64 hex digits); optional, absent or empty
+    /// means none: the relays then keep equal shares and no block is read.
+    #[serde(default)]
+    relay_weights_pubkey: String,
 }
 
 /// The `--ohttp-config` file: the configuration of each network that has OHTTP on.
@@ -540,6 +546,11 @@ fn load_ohttp_config(path: Option<&std::path::Path>) -> Result<OhttpNetworks, St
                     relay_url: &n.relay_url,
                     keys_dns_name: &n.keys_dns_name,
                     signing_pubkey: &n.signing_pubkey,
+                })
+                .map_err(|e| e.to_string())
+                .and_then(|c| {
+                    c.with_relay_weights_key(&n.relay_weights_pubkey)
+                        .map_err(|e| e.to_string())
                 })
                 .map_err(|e| format!("--ohttp-config {}: {name}: {e}", path.display()))
             })
@@ -2017,6 +2028,80 @@ mod tests {
         let error = load_ohttp_config(Some(&path)).expect_err("shared values");
         assert!(error.contains("gateway_host"), "{error}");
         assert!(!error.contains("ohttp-gateway.example"), "{error}");
+    }
+
+    /// Example relay weights keys (RFC 8032 test public keys), distinct from the signing keys
+    /// of `MAINNET_JSON` and `TESTNET_JSON`.
+    const MAINNET_WEIGHTS_KEY: &str =
+        "fc51cd8e6218a1a38da47ed00230f0580816ed13ba3303ac5deb911548908025";
+    const TESTNET_WEIGHTS_KEY: &str =
+        "278117fc144c72340f67d0f2316e8386ceffbf2b2428c9c51fef7c597f1d426e";
+
+    /// `json` (a network object) with `relay_weights_pubkey` set to `key`.
+    fn with_weights_key(json: &str, key: &str) -> String {
+        let end = json.rfind('}').expect("object");
+        format!(r#"{}, "relay_weights_pubkey": "{key}"}}"#, &json[..end])
+    }
+
+    #[test]
+    fn load_ohttp_config_relay_weights_key() {
+        // Absent or empty: no key, the configuration is as without the field.
+        let (_dir, path) = ohttp_config_file(&format!(
+            r#"{{"mainnet": {MAINNET_JSON}, "testnet": {TESTNET_JSON}}}"#
+        ));
+        let without = load_ohttp_config(Some(&path)).expect("no key");
+        assert!(!format!("{without:?}").contains("relay_weights_pubkey"));
+        let (_dir, path) = ohttp_config_file(&format!(
+            r#"{{"mainnet": {}, "testnet": {TESTNET_JSON}}}"#,
+            with_weights_key(MAINNET_JSON, "")
+        ));
+        assert_eq!(load_ohttp_config(Some(&path)).expect("empty key"), without);
+
+        // A valid key per network is set.
+        let (_dir, path) = ohttp_config_file(&format!(
+            r#"{{"mainnet": {}, "testnet": {}}}"#,
+            with_weights_key(MAINNET_JSON, MAINNET_WEIGHTS_KEY),
+            with_weights_key(TESTNET_JSON, TESTNET_WEIGHTS_KEY)
+        ));
+        let with = load_ohttp_config(Some(&path)).expect("valid keys");
+        assert_eq!(
+            format!("{with:?}").matches("relay_weights_pubkey").count(),
+            2,
+            "{with:?}"
+        );
+        assert_eq!(example_relays(&with), example_relays(&without));
+
+        // Malformed: the error names the network and the field, never the value.
+        let bad = "zz".repeat(32);
+        let (_dir, path) = ohttp_config_file(&format!(
+            r#"{{"testnet": {}}}"#,
+            with_weights_key(TESTNET_JSON, &bad)
+        ));
+        let error = load_ohttp_config(Some(&path)).expect_err("malformed key");
+        assert!(error.contains("testnet"), "{error}");
+        assert!(error.contains("relay_weights_pubkey"), "{error}");
+        assert!(!error.contains(&bad), "{error}");
+
+        // The network's own signing key is refused.
+        let signing = "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a";
+        let (_dir, path) = ohttp_config_file(&format!(
+            r#"{{"mainnet": {}}}"#,
+            with_weights_key(MAINNET_JSON, signing)
+        ));
+        let error = load_ohttp_config(Some(&path)).expect_err("signing key as weights key");
+        assert!(error.contains("relay_weights_pubkey"), "{error}");
+        assert!(!error.contains(signing), "{error}");
+
+        // So is the other network's signing key.
+        let testnet_signing = "3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c";
+        let (_dir, path) = ohttp_config_file(&format!(
+            r#"{{"mainnet": {}, "testnet": {TESTNET_JSON}}}"#,
+            with_weights_key(MAINNET_JSON, testnet_signing)
+        ));
+        let error = load_ohttp_config(Some(&path)).expect_err("shared key");
+        assert!(error.contains("mainnet"), "{error}");
+        assert!(error.contains("relay_weights_pubkey"), "{error}");
+        assert!(!error.contains(testnet_signing), "{error}");
     }
 
     /// A relay on the gateway host is refused whatever spelling of its address either side uses.

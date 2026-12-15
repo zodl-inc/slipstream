@@ -140,6 +140,31 @@ const TOR_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(
 /// ~58s-then-fail, and ~0 overhead in the healthy case (attempt 1 connects fast).
 const TOR_CONNECT_ATTEMPTS: u32 = 3;
 
+/// Deadline for one Tor bootstrap attempt. Connect timeouts only cover connections made AFTER
+/// bootstrap; arti's directory bootstrap itself retries (128 attempts, growing jittered
+/// backoff) for hours when the Tor network is blocked and the cache holds no usable directory, so
+/// an unbounded attempt left the session reporting Syncing forever behind a firewall. 60s covers a
+/// cold bootstrap on a slow mobile link (arti persists each downloaded document, so a retry
+/// resumes from the cache rather than from scratch) while surfacing a blocked network within a
+/// minute. An overrun is a transient `Transport` error: the session's bootstrap loop reports
+/// Disconnected and retries with backoff, and never falls back to direct.
+///
+/// Dropping the timed-out attempt is clean: arti releases the state-dir lock on cancellation (its
+/// unlock guard in `TorClient::bootstrap`), and its directory task holds the manager weakly, so it
+/// exits once the dropped client is gone. A retry that overlaps a still-finishing download opens
+/// the cache read-only and takes ownership when the old task lets go — a delay, not a failure.
+pub(crate) const TOR_BOOTSTRAP_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Runs `fut` within [`TOR_BOOTSTRAP_TIMEOUT`]; an overrun drops it and is a transient
+/// [`SlipstreamError::Transport`].
+pub(crate) async fn with_deadline<T>(
+    fut: impl std::future::Future<Output = T>,
+) -> Result<T, SlipstreamError> {
+    tokio::time::timeout(TOR_BOOTSTRAP_TIMEOUT, fut)
+        .await
+        .map_err(|_| SlipstreamError::Transport("tor bootstrap: deadline exceeded".into()))
+}
+
 /// Per-attempt timeout for an OHTTP-over-Tor connect. It has to build TWO circuits (gateway key
 /// fetch + relay) and complete two TLS handshakes over them before the first RPC can go out, so it
 /// gets more room than the single-stream direct-over-Tor case.
@@ -171,7 +196,8 @@ impl TorConn {
     /// Bootstrap a Tor client on the CURRENT (engine's) runtime, from `tor_dir` — the same
     /// `arti-data` / `arti-cache` layout (and permission policy) `zcash_client_backend::tor::Client`
     /// uses, so the directory is shared with / warm from the SDK's own Tor client.
-    /// Performs the one-time Tor bootstrap; call once at sync start when Tor is enabled.
+    /// Performs the one-time Tor bootstrap, bounded by `TOR_BOOTSTRAP_TIMEOUT`; call once at
+    /// sync start when Tor is enabled.
     pub async fn bootstrap(
         tor_dir: &Path,
         dangerously_trust_everyone: bool,
@@ -198,11 +224,13 @@ impl TorConn {
         }
         let config = config_builder.build().map_err(|e| boot(&e))?;
         tracing::debug!(dir = %tor_dir.display(), "bootstrapping arti Tor client (engine-owned)");
-        let client = TorClient::with_runtime(runtime)
-            .config(config)
-            .create_bootstrapped()
-            .await
-            .map_err(|e| boot(&e))?;
+        let client = with_deadline(
+            TorClient::with_runtime(runtime)
+                .config(config)
+                .create_bootstrapped(),
+        )
+        .await?
+        .map_err(|e| boot(&e))?;
         tracing::debug!("arti Tor client bootstrapped");
         Ok(Self {
             client,
@@ -229,13 +257,14 @@ impl TorConn {
     }
 
     /// Tor clients can become less bootstrapped over time (lost connectivity, expired directory);
-    /// re-bootstrap before opening streams, as `zcash_client_backend` does.
+    /// re-bootstrap before opening streams, as `zcash_client_backend` does. Bounded by
+    /// `TOR_BOOTSTRAP_TIMEOUT` like the first bootstrap, so a blocked network fails the connect
+    /// with a transient error instead of hanging it.
     async fn ensure_bootstrapped(&self) -> Result<(), SlipstreamError> {
         if !self.client.bootstrap_status().ready_for_traffic() {
             tracing::debug!("re-bootstrapping Tor");
-            self.client
-                .bootstrap()
-                .await
+            with_deadline(self.client.bootstrap())
+                .await?
                 .map_err(|e| SlipstreamError::Transport(format!("tor re-bootstrap: {e}")))?;
         }
         Ok(())
@@ -810,8 +839,8 @@ mod tests {
         assert!(matches!(result, Err(SlipstreamError::RateLimited(_))));
         assert_eq!(
             attempts.load(std::sync::atomic::Ordering::SeqCst),
-            2,
-            "original timeout then already-paused retry behavior"
+            1,
+            "the 429 is returned within the error-body bound, before the attempt's timeout"
         );
         assert_eq!(dispatches.load(std::sync::atomic::Ordering::SeqCst), 1);
         let snapshot = subscription.snapshot();
@@ -1199,6 +1228,31 @@ mod tests {
             (5..=30).contains(&secs),
             "per-attempt timeout must be 5..=30s (room for a healthy circuit, cut a stuck one), got {secs}s"
         );
+    }
+
+    /// The bootstrap deadline gives a cold bootstrap on a slow link room, surfaces a blocked
+    /// network within at most two minutes, and is longer than a single circuit connect.
+    #[test]
+    fn tor_bootstrap_timeout_is_sane() {
+        let secs = TOR_BOOTSTRAP_TIMEOUT.as_secs();
+        assert!(
+            (30..=120).contains(&secs),
+            "bootstrap deadline must be 30..=120s, got {secs}s"
+        );
+        assert!(TOR_BOOTSTRAP_TIMEOUT > TOR_CONNECT_TIMEOUT);
+    }
+
+    /// A bootstrap that never completes (arti retrying against a blocked Tor network) is cut at
+    /// the deadline with a TRANSIENT error, so the session's retry loop keeps going.
+    #[tokio::test(start_paused = true)]
+    async fn with_deadline_cuts_a_stuck_bootstrap_with_a_transient_error() {
+        let started = tokio::time::Instant::now();
+        let err = with_deadline(std::future::pending::<()>())
+            .await
+            .expect_err("a stuck bootstrap must time out");
+        assert_eq!(started.elapsed(), TOR_BOOTSTRAP_TIMEOUT);
+        assert!(matches!(err, SlipstreamError::Transport(_)), "got: {err}");
+        assert!(err.is_transient());
     }
 
     #[tokio::test]

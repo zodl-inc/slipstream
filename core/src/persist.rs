@@ -234,8 +234,8 @@ fn persist_pool() -> Option<&'static rayon::ThreadPool> {
 // is "not general enough" for the for<'a> callback lifetime these methods need.
 #[allow(clippy::redundant_closure)]
 pub fn heal_flooded_checkpoints(db: &mut Db) -> Result<u64, crate::error::SlipstreamError> {
-    let heal_err = |pool: &str, e: &dyn std::fmt::Display| {
-        crate::error::SlipstreamError::Wallet(format!("checkpoint heal ({pool}): {e}"))
+    let heal_err = |pool: &str, e: &(dyn std::error::Error + 'static)| {
+        crate::error::SlipstreamError::wallet(format_args!("checkpoint heal ({pool})"), e)
     };
     // [IW-2c]/[B6] third pool included (absent stores heal zero); durable
     // anchors are spared by consulting each store's RETAINED checkpoint set.
@@ -677,18 +677,17 @@ impl GraftCtx {
         verify_sample: u32,
     ) -> Result<Self, crate::error::SlipstreamError> {
         // Same wait-not-die posture as every other engine connection.
-        let conn = rusqlite::Connection::open(wallet_db_path).map_err(|e| {
-            crate::error::SlipstreamError::Wallet(format!("graft side conn open: {e}"))
-        })?;
+        let conn = rusqlite::Connection::open(wallet_db_path)
+            .map_err(|e| crate::error::SlipstreamError::wallet("graft side conn open", &e))?;
         conn.busy_timeout(std::time::Duration::from_secs(15))
             .map_err(|e| {
-                crate::error::SlipstreamError::Wallet(format!("graft side conn busy_timeout: {e}"))
+                crate::error::SlipstreamError::wallet("graft side conn busy_timeout", &e)
             })?;
         crate::wallet_session::tune_connection(
             &conn,
             Some(crate::wallet_session::SCAN_WRITER_CACHE_BYTES),
         )
-        .map_err(|e| crate::error::SlipstreamError::Wallet(format!("graft side conn tune: {e}")))?;
+        .map_err(|e| crate::error::SlipstreamError::wallet("graft side conn tune", &e))?;
         Ok(Self {
             conn,
             verify_sample,
@@ -2635,8 +2634,7 @@ pub(crate) fn sweep_stranded_graft_rows(
     graft_resumes: bool,
     anchor_retention: Option<&AnchorRetention>,
 ) -> Result<GraftSweep, crate::error::SlipstreamError> {
-    let werr =
-        |e: SqliteClientError| crate::error::SlipstreamError::Wallet(format!("graft sweep: {e}"));
+    let werr = |e: SqliteClientError| crate::error::SlipstreamError::wallet("graft sweep", &e);
     let ctx = GraftCtx::open(wallet_db_path, 0)?;
     let sapling_shards =
         crate::graft::buffered_shards(&ctx.conn, ShieldedPool::Sapling).map_err(werr)?;
@@ -4562,22 +4560,18 @@ impl PersistLane {
         // host write (importAccount landing mid-pass) holding the lock made the lane's
         // deferred commit die with an instant SQLITE_BUSY — a NON-transient pass error.
         // Mirror `for_path` (open + array vtab + wrap) with a 15 s busy_timeout.
-        let lane_conn = rusqlite::Connection::open(wallet_db_path).map_err(|e| {
-            crate::error::SlipstreamError::Wallet(format!("persist lane open: {e}"))
-        })?;
+        let lane_conn = rusqlite::Connection::open(wallet_db_path)
+            .map_err(|e| crate::error::SlipstreamError::wallet("persist lane open", &e))?;
         lane_conn
             .busy_timeout(std::time::Duration::from_secs(15))
-            .map_err(|e| {
-                crate::error::SlipstreamError::Wallet(format!("persist lane busy_timeout: {e}"))
-            })?;
+            .map_err(|e| crate::error::SlipstreamError::wallet("persist lane busy_timeout", &e))?;
         crate::wallet_session::tune_connection(
             &lane_conn,
             Some(crate::wallet_session::SCAN_WRITER_CACHE_BYTES),
         )
-        .map_err(|e| crate::error::SlipstreamError::Wallet(format!("persist lane tune: {e}")))?;
-        rusqlite::vtab::array::load_module(&lane_conn).map_err(|e| {
-            crate::error::SlipstreamError::Wallet(format!("persist lane array module: {e}"))
-        })?;
+        .map_err(|e| crate::error::SlipstreamError::wallet("persist lane tune", &e))?;
+        rusqlite::vtab::array::load_module(&lane_conn)
+            .map_err(|e| crate::error::SlipstreamError::wallet("persist lane array module", &e))?;
         let db = zcash_client_sqlite::WalletDb::from_connection(
             lane_conn,
             network,
@@ -4682,6 +4676,9 @@ impl PersistLane {
         let werr = |c: &str, e: String| {
             crate::error::SlipstreamError::Wallet(format!("finish_graft {c}: {e}"))
         };
+        let wallet_err = |c: &str, e: &(dyn std::error::Error + 'static)| {
+            crate::error::SlipstreamError::wallet(format_args!("finish_graft {c}"), e)
+        };
 
         let Some(sparse) = self.sparse.as_mut() else {
             return Ok(());
@@ -4730,16 +4727,16 @@ impl PersistLane {
             }
             Ok(())
         })
-        .map_err(|e: SqliteClientError| werr("txn", e.to_string()))?;
+        .map_err(|e: SqliteClientError| wallet_err("txn", &e))?;
 
         // Post-commit cleanup (ordering contract — crash before this self-heals).
         if let Some((shard, span)) = sap_span {
             crate::graft::delete_rows_in(&ctx.conn, ShieldedPool::Sapling, shard, span)
-                .map_err(|e| werr("cleanup sapling", e.to_string()))?;
+                .map_err(|e| wallet_err("cleanup sapling", &e))?;
         }
         if let Some((shard, span)) = orch_span {
             crate::graft::delete_rows_in(&ctx.conn, ShieldedPool::Orchard, shard, span)
-                .map_err(|e| werr("cleanup orchard", e.to_string()))?;
+                .map_err(|e| wallet_err("cleanup orchard", &e))?;
         }
         info!("graft finish: range-end shards built + buffer cleaned");
         Ok(())
@@ -4763,9 +4760,12 @@ impl PersistLane {
             self.db = Some(db);
             self.sparse = Some(sparse);
             let busy = result.map_err(|e| {
-                crate::error::SlipstreamError::Wallet(format!(
-                    "write-behind deferred put_blocks [{first_height}..={last_height}]: {e}"
-                ))
+                crate::error::SlipstreamError::wallet(
+                    format_args!(
+                        "write-behind deferred put_blocks [{first_height}..={last_height}]"
+                    ),
+                    &e,
+                )
             })?;
             self.total_busy += busy;
             info!(

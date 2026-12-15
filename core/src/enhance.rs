@@ -335,7 +335,7 @@ where
         let requests = session
             .db_mut()
             .transaction_data_requests()
-            .map_err(|e| SlipstreamError::Wallet(format!("transaction_data_requests: {e}")))?;
+            .map_err(|e| SlipstreamError::wallet("transaction_data_requests", &e))?;
 
         if requests.is_empty() {
             break;
@@ -542,9 +542,7 @@ fn apply_txid_fetch(
                 .db_mut()
                 .set_transaction_status(txid, TransactionStatus::TxidNotRecognized)
                 .map_err(|e| {
-                    SlipstreamError::Wallet(format!(
-                        "set_transaction_status TxidNotRecognized: {e}"
-                    ))
+                    SlipstreamError::wallet("set_transaction_status TxidNotRecognized", &e)
                 })?;
             stats.statuses_set += 1;
         }
@@ -571,7 +569,7 @@ fn apply_txid_fetch(
                     Transaction::read(&raw.data[..], zcash_protocol::consensus::BranchId::Sapling)
                         .map_err(|e| SlipstreamError::Wallet(format!("tx parse: {e}")))?;
                 decrypt_and_store_transaction(network, session.db_mut(), &tx, mined_height)
-                    .map_err(|e| SlipstreamError::Wallet(format!("decrypt_and_store: {e}")))?;
+                    .map_err(|e| SlipstreamError::wallet("decrypt_and_store", &e))?;
                 stats.txs_stored += 1;
                 if let Some(p) = progress {
                     p.add_enhanced(1);
@@ -586,7 +584,7 @@ fn apply_txid_fetch(
                 session
                     .db_mut()
                     .set_transaction_status(txid, status)
-                    .map_err(|e| SlipstreamError::Wallet(format!("set_transaction_status: {e}")))?;
+                    .map_err(|e| SlipstreamError::wallet("set_transaction_status", &e))?;
                 stats.statuses_set += 1;
                 if let Some(p) = progress {
                     // [E-4] a status write is a tx-set UPDATE (pending → mined/expired) —
@@ -637,9 +635,11 @@ fn address_request_range_end(
     // new transparent-address leakage surface (book ch.15).
     let block_range_end = match tia.block_range_end() {
         Some(h) => h,
-        None => match session.db_mut().chain_height().map_err(|e| {
-            SlipstreamError::Wallet(format!("chain_height for open-range clamp: {e}"))
-        })? {
+        None => match session
+            .db_mut()
+            .chain_height()
+            .map_err(|e| SlipstreamError::wallet("chain_height for open-range clamp", &e))?
+        {
             Some(tip) => effective_range_end(None, tip),
             None => {
                 let key = format!("{}:open-no-tip", tia.address().encode(network));
@@ -788,7 +788,7 @@ async fn apply_address_request(
         let tx = Transaction::read(&raw.data[..], zcash_protocol::consensus::BranchId::Sapling)
             .map_err(|e| SlipstreamError::Wallet(format!("tx parse (taddr): {e}")))?;
         decrypt_and_store_transaction(network, session.db_mut(), &tx, mined_height)
-            .map_err(|e| SlipstreamError::Wallet(format!("decrypt_and_store (taddr): {e}")))?;
+            .map_err(|e| SlipstreamError::wallet("decrypt_and_store (taddr)", &e))?;
         stats.txs_stored += 1;
         if let Some(p) = progress {
             p.add_enhanced(1);
@@ -804,7 +804,7 @@ async fn apply_address_request(
     session
         .db_mut()
         .notify_address_checked(tia, as_of)
-        .map_err(|e| SlipstreamError::Wallet(format!("notify_address_checked: {e}")))?;
+        .map_err(|e| SlipstreamError::wallet("notify_address_checked", &e))?;
 
     Ok(())
 }

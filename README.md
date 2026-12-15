@@ -77,7 +77,10 @@ Library callers pass an `OhttpNetworks` (re-exported from `zodl_slipstream::ohtt
 with `OhttpConfig`, `OhttpConfigParams`, `ConfigError` and `ConfigField`) to
 `EngineConfig::new`. The CLI takes `--ohttp-config <file>`, a JSON file with optional
 `mainnet` and `testnet` objects, each holding `gateway_host`, `relay_url`,
-`keys_dns_name` and `signing_pubkey`. A network has all four values or none, and
+`keys_dns_name` and `signing_pubkey`, and optionally `relay_weights_pubkey` (the key
+relay weights blocks in the signed key configuration are signed with, 64 hex digits;
+absent or empty means none, and the relays keep equal shares). A network has all four
+required values or none, and
 mainnet and testnet share no value (ignoring ASCII case). A relay URL must not be on
 either network's gateway host; the check reads a numeric IPv4 alias and an IPv6 literal
 embedding an IPv4 address (IPv4-mapped, IPv4-compatible, NAT64 `64:ff9b::/96`) as that

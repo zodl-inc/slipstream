@@ -90,7 +90,7 @@ pub async fn refresh_utxos(
     let account_ids = session
         .db_mut()
         .get_account_ids()
-        .map_err(|e| SlipstreamError::Wallet(format!("get_account_ids: {e}")))?;
+        .map_err(|e| SlipstreamError::wallet("get_account_ids", &e))?;
 
     // Per-account driver loop — mirrors sync.rs:112-121.
     for account_id in account_ids {
@@ -98,7 +98,7 @@ pub async fn refresh_utxos(
         let start_height = session
             .db_mut()
             .utxo_query_height(account_id)
-            .map_err(|e| SlipstreamError::Wallet(format!("utxo_query_height: {e}")))?;
+            .map_err(|e| SlipstreamError::wallet("utxo_query_height", &e))?;
 
         info!(?account_id, %start_height, "refreshing UTXOs");
 
@@ -108,7 +108,7 @@ pub async fn refresh_utxos(
         let addresses: Vec<String> = session
             .db_mut()
             .get_transparent_receivers(account_id, true, true)
-            .map_err(|e| SlipstreamError::Wallet(format!("get_transparent_receivers: {e}")))?
+            .map_err(|e| SlipstreamError::wallet("get_transparent_receivers", &e))?
             .into_keys()
             .map(|addr| addr.encode(&session.network))
             .collect();
@@ -180,9 +180,7 @@ pub async fn refresh_utxos(
                 .db_mut()
                 .put_received_transparent_utxo(&output)
                 .map(|_| ())
-                .map_err(|e| {
-                    SlipstreamError::Wallet(format!("put_received_transparent_utxo: {e}"))
-                })?;
+                .map_err(|e| SlipstreamError::wallet("put_received_transparent_utxo", &e))?;
 
             stats.utxos += 1;
         }
