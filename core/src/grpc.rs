@@ -38,6 +38,8 @@ pub(crate) use pq_support::PqTransparentSupport;
 pub use transport::LwdTransport;
 #[cfg(test)]
 pub(crate) use transport::tests::bridge_outcome_status;
+#[cfg(all(test, feature = "zcash_client_sqlite"))]
+pub(crate) use transport::tests::fixture_transport;
 
 /// Client returned by Slipstream connectors, preserving local OHTTP error provenance.
 /// Manual remote channels use `LwdClient::new(channel.into())`. Consumers annotating the
@@ -854,6 +856,39 @@ pub async fn get_taddress_txids(
     filter: TransparentAddressBlockFilter,
     progress: Option<&crate::events::Progress>,
 ) -> Result<Vec<RawTransaction>, SlipstreamError> {
+    taddress_txids(client, filter, progress, Ok).await
+}
+
+/// [`get_taddress_txids`] for a reply that may hold at most `at_most` transactions. The
+/// transaction past it fails the call with [`SlipstreamError::MisbehavingServer`] as it
+/// arrives, and no more of the stream is read.
+#[cfg(feature = "zcash_client_sqlite")]
+pub(crate) async fn get_taddress_txids_at_most(
+    client: &mut LwdClient,
+    filter: TransparentAddressBlockFilter,
+    progress: Option<&crate::events::Progress>,
+    at_most: usize,
+) -> Result<Vec<RawTransaction>, SlipstreamError> {
+    let mut received: usize = 0;
+    taddress_txids(client, filter, progress, move |raw| {
+        received = received.saturating_add(1);
+        if received > at_most {
+            Err(SlipstreamError::MisbehavingServer)
+        } else {
+            Ok(raw)
+        }
+    })
+    .await
+}
+
+/// `GetTaddressTxids` with each transaction received passed through `accept`, whose error ends
+/// the call.
+async fn taddress_txids(
+    client: &mut LwdClient,
+    filter: TransparentAddressBlockFilter,
+    progress: Option<&crate::events::Progress>,
+    accept: impl FnMut(RawTransaction) -> Result<RawTransaction, SlipstreamError>,
+) -> Result<Vec<RawTransaction>, SlipstreamError> {
     with_rpc_client(client, async |client| {
         net_stats::record(net_stats::NetEvent::GetTaddressTxids);
         let health = unary_health_request();
@@ -865,7 +900,7 @@ pub async fn get_taddress_txids(
                 "get_taddress_txids",
                 "taddress txid stream",
                 progress,
-                Ok,
+                accept,
             )
             .await
         })

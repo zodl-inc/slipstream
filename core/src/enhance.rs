@@ -35,7 +35,7 @@
 //!   NU8 is completed locally, later history is fetched from a server that advertises
 //!   post-quantum transparent support and skipped otherwise.
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::SystemTime;
 
@@ -50,7 +50,9 @@ use zcash_client_backend::util::{Clock, SystemClock};
 use zcash_keys::address::TransparentReceiver;
 use zcash_keys::encoding::AddressCodec;
 use zcash_primitives::transaction::{Transaction, TxId};
-use zcash_protocol::consensus::{BlockHeight, NetworkUpgrade, Parameters};
+use zcash_protocol::consensus::{
+    BlockHeight, NU7_DEFAULT_TX_EXPIRY_DELTA, NetworkUpgrade, Parameters,
+};
 
 use crate::{
     config::Endpoint,
@@ -802,6 +804,23 @@ fn effective_range_end(
 /// [`MAX_ROUNDS_WITHOUT_PQ_HISTORY`] rounds per pass.
 const PQ_HISTORY_MAX_ROUNDS_PER_PASS: usize = 64;
 
+/// Transactions per block of one receiver's history that [`PQ_HISTORY_MAX_TXS_PER_REQUEST`]
+/// allows for: far more than any wallet's receiver takes part in, block after block.
+const PQ_HISTORY_MAX_TXS_PER_BLOCK: usize = 100;
+
+/// Most transactions accepted in the reply to one post-quantum history request. A reply that
+/// goes past it fails the request when the transaction past the cap arrives: no more of the
+/// reply is read, nothing is stored and nothing is notified, so the wallet asks again later.
+///
+/// One request covers one window of at most `NU7_DEFAULT_TX_EXPIRY_DELTA + 1` = 121 blocks
+/// (every post-quantum fetch is at or after NU8), so the cap is
+/// [`PQ_HISTORY_MAX_TXS_PER_BLOCK`] transactions in every one of them: 12,100, far above what
+/// an honest server returns for one receiver. It bounds the work a server that is not honest
+/// can cause per request; [`in_storage_order`] is linear in it.
+// `u32` to `usize` is lossless on every target Slipstream builds for (32 and 64 bits).
+const PQ_HISTORY_MAX_TXS_PER_REQUEST: usize =
+    PQ_HISTORY_MAX_TXS_PER_BLOCK * (NU7_DEFAULT_TX_EXPIRY_DELTA as usize + 1);
+
 /// Rounds per pass that serve transaction fetches and legacy address checks: applying one
 /// round's answers can make the wallet ask follow-up requests (an `Enhancement` may reveal a
 /// transparent input whose spending transaction needs a `GetStatus`).
@@ -1042,27 +1061,80 @@ impl FetchedTx<Transaction> {
 /// `fetched` in the order librustzcash requires for storing post-quantum history: increasing
 /// mined height, unmined transactions last, and within one block each transaction after the
 /// transactions of `fetched` whose outputs it spends. Otherwise the order is kept.
-fn in_storage_order<T>(mut remaining: Vec<FetchedTx<T>>) -> Vec<FetchedTx<T>> {
-    remaining.sort_by_key(|fetched| fetched.placement);
-    let mut ordered = Vec::with_capacity(remaining.len());
-    while let Some(first) = remaining.first() {
+///
+/// A server chooses its reply, so this runs in O((n + s) log(n + s)) time for `n` transactions
+/// spending `s` outputs in all, whatever their order (see [`block_in_storage_order`]).
+fn in_storage_order<T>(mut fetched: Vec<FetchedTx<T>>) -> Vec<FetchedTx<T>> {
+    // Stable: within one placement the order received is kept.
+    fetched.sort_by_key(|fetched| fetched.placement);
+    let mut ordered = Vec::with_capacity(fetched.len());
+    let mut rest = fetched.into_iter().peekable();
+    while let Some(first) = rest.next() {
         let placement = first.placement;
-        let block: Vec<TxId> = remaining
-            .iter()
-            .take_while(|fetched| fetched.placement == placement)
-            .map(|fetched| fetched.txid)
-            .collect();
-        // The first transaction of the block that spends none of the block's remaining ones.
-        // Chain data always has one; for a cycle, which it cannot hold, keep the order.
-        let next = remaining
-            .iter()
-            .take_while(|fetched| fetched.placement == placement)
-            .position(|fetched| fetched.spends.iter().all(|spent| !block.contains(spent)))
-            .unwrap_or(0);
-        // `next` is a position in `remaining`, or 0 with `remaining` not empty, so `remove`
-        // does not panic.
-        ordered.push(remaining.remove(next));
+        let mut block = vec![first];
+        while let Some(next) = rest.next_if(|fetched| fetched.placement == placement) {
+            block.push(next);
+        }
+        ordered.extend(block_in_storage_order(block));
     }
+    ordered
+}
+
+/// The transactions of one block (one placement) with each after the transactions of `block`
+/// whose outputs it spends, by Kahn's algorithm. Of the transactions whose funding is already
+/// placed, the one received first goes next, so a block that needs no reordering keeps its
+/// order. Transactions in a spend cycle, which chain data cannot hold, follow in the order
+/// received.
+fn block_in_storage_order<T>(block: Vec<FetchedTx<T>>) -> Vec<FetchedTx<T>> {
+    // The first position of each txid in `block`.
+    let mut position: HashMap<TxId, usize> = HashMap::with_capacity(block.len());
+    for (index, fetched) in block.iter().enumerate() {
+        position.entry(fetched.txid).or_insert(index);
+    }
+    // For each transaction, the positions of the transactions of `block` it funds, and the
+    // number of transactions of `block` funding it that are not placed yet (each counted once).
+    let mut funded: Vec<Vec<usize>> = vec![Vec::new(); block.len()];
+    let mut unplaced_funding: Vec<usize> = Vec::with_capacity(block.len());
+    for (index, fetched) in block.iter().enumerate() {
+        let mut funding: Vec<usize> = fetched
+            .spends
+            .iter()
+            .filter_map(|spent| position.get(spent).copied())
+            .filter(|funder| *funder != index)
+            .collect();
+        funding.sort_unstable();
+        funding.dedup();
+        for funder in &funding {
+            if let Some(spenders) = funded.get_mut(*funder) {
+                spenders.push(index);
+            }
+        }
+        unplaced_funding.push(funding.len());
+    }
+
+    let mut ready: BTreeSet<usize> = unplaced_funding
+        .iter()
+        .enumerate()
+        .filter(|(_, unplaced)| **unplaced == 0)
+        .map(|(index, _)| index)
+        .collect();
+    let mut slots: Vec<Option<FetchedTx<T>>> = block.into_iter().map(Some).collect();
+    let mut ordered = Vec::with_capacity(slots.len());
+    while let Some(index) = ready.pop_first() {
+        if let Some(fetched) = slots.get_mut(index).and_then(Option::take) {
+            ordered.push(fetched);
+        }
+        for spender in funded.get(index).map(Vec::as_slice).unwrap_or_default() {
+            if let Some(unplaced) = unplaced_funding.get_mut(*spender) {
+                *unplaced = unplaced.saturating_sub(1);
+                if *unplaced == 0 {
+                    ready.insert(*spender);
+                }
+            }
+        }
+    }
+    // What is left is in a spend cycle: it follows in the order received.
+    ordered.extend(slots.into_iter().flatten());
     ordered
 }
 
@@ -1173,7 +1245,8 @@ fn address_request_range_end(
 /// 4. Otherwise: stream `GetTaddressTxids` over `[block_range_start, block_range_end - 1]`
 ///    and apply `decrypt_and_store_transaction` for each returned tx, honoring
 ///    `tx_status_filter` (Mined-only / Mempool-only skip per Swift lines 160-163). A
-///    post-quantum receiver's transactions are stored in [`in_storage_order`].
+///    post-quantum receiver's reply may hold at most [`PQ_HISTORY_MAX_TXS_PER_REQUEST`]
+///    transactions, which are stored in [`in_storage_order`].
 /// 5. On success: call `notify_address_checked` with `block_range_end - 1` so the wallet
 ///    advances its check watermark. A failed stream or store returns before it.
 ///
@@ -1214,15 +1287,25 @@ async fn apply_address_request(
         }),
     };
 
-    let raw_txs = grpc::get_taddress_txids(client, filter, progress)
-        .await
-        .map_err(|e| {
-            if e.counts_as_unreachable() {
-                SlipstreamError::Wallet(format!("get_taddress_txids: {e}"))
-            } else {
-                e
-            }
-        })?;
+    let raw_txs = match tia.address() {
+        TransparentReceiver::PqP2sh(_) => {
+            grpc::get_taddress_txids_at_most(
+                client,
+                filter,
+                progress,
+                PQ_HISTORY_MAX_TXS_PER_REQUEST,
+            )
+            .await
+        }
+        TransparentReceiver::Legacy(_) => grpc::get_taddress_txids(client, filter, progress).await,
+    }
+    .map_err(|e| {
+        if e.counts_as_unreachable() {
+            SlipstreamError::Wallet(format!("get_taddress_txids: {e}"))
+        } else {
+            e
+        }
+    })?;
     if let Some(p) = progress {
         p.touch(); // liveness: the address-history answer is forward progress
     }
@@ -1288,6 +1371,7 @@ async fn apply_address_request(
 mod tests {
     use std::time::Duration;
 
+    use prost::Message as _;
     use zcash_address::unified::{PqP2shReceiver, PqScheme};
     use zcash_keys::keys::transparent::pq::PqKeyIndex;
 
@@ -1739,6 +1823,141 @@ mod tests {
             .map(|fetched| fetched.tx)
             .collect();
         assert_eq!(order, [1, 2, 3, 4, 5]);
+    }
+
+    /// A server picks the order of its reply. A long spend chain at one height, listed
+    /// spender first, is ordered funding first in time linear in its length (a quadratic or
+    /// cubic search would take hours here).
+    #[test]
+    fn storage_order_handles_a_long_spender_first_chain() {
+        const CHAIN: u32 = 20_000;
+        let txid = |link: u32| {
+            let mut bytes = [0u8; 32];
+            bytes[..4].copy_from_slice(&link.to_le_bytes());
+            zcash_primitives::transaction::TxId::from_bytes(bytes)
+        };
+        let height = Placement::Mined(BlockHeight::from_u32(10));
+        // Link `n` spends link `n - 1`; link 0 is funded from outside the batch.
+        let batch: Vec<FetchedTx<u32>> = (0..CHAIN)
+            .rev()
+            .map(|link| FetchedTx {
+                placement: height,
+                txid: txid(link),
+                spends: vec![txid(link.wrapping_sub(1))],
+                tx: link,
+            })
+            .collect();
+        let order: Vec<u32> = in_storage_order(batch)
+            .into_iter()
+            .map(|fetched| fetched.tx)
+            .collect();
+        assert_eq!(order, (0..CHAIN).collect::<Vec<_>>());
+    }
+
+    /// Transactions in a spend cycle, which chain data cannot hold, follow the rest of their
+    /// block in the order received; nothing is dropped.
+    #[test]
+    fn storage_order_keeps_a_spend_cycle_in_order() {
+        let txid = |byte: u8| zcash_primitives::transaction::TxId::from_bytes([byte; 32]);
+        let height = Placement::Mined(BlockHeight::from_u32(10));
+        let fetched = |id: u8, spends: &[u8]| FetchedTx {
+            placement: height,
+            txid: txid(id),
+            spends: spends.iter().copied().map(txid).collect(),
+            tx: id,
+        };
+        let batch = vec![fetched(1, &[2]), fetched(2, &[1]), fetched(3, &[])];
+        let order: Vec<u8> = in_storage_order(batch)
+            .into_iter()
+            .map(|fetched| fetched.tx)
+            .collect();
+        assert_eq!(order, [3, 1, 2]);
+    }
+
+    /// A server-streaming gRPC reply carrying `messages`, then status OK.
+    fn stream_reply(messages: &[Vec<u8>]) -> http::Response<tonic::body::Body> {
+        let mut data = Vec::new();
+        for message in messages {
+            let length = u32::try_from(message.len()).expect("a small message");
+            data.push(0u8);
+            data.extend_from_slice(&length.to_be_bytes());
+            data.extend_from_slice(message);
+        }
+        let mut trailers = http::HeaderMap::new();
+        trailers.insert("grpc-status", http::HeaderValue::from_static("0"));
+        let frames = futures_util::stream::iter([
+            Ok::<_, std::convert::Infallible>(http_body::Frame::data(bytes::Bytes::from(data))),
+            Ok(http_body::Frame::trailers(trailers)),
+        ]);
+        let mut response = http::Response::new(tonic::body::Body::new(
+            http_body_util::StreamBody::new(frames),
+        ));
+        response.headers_mut().insert(
+            "content-type",
+            http::HeaderValue::from_static("application/grpc"),
+        );
+        response
+    }
+
+    /// Fetches `request` from a server that answers with `count` empty transactions.
+    async fn fetch_from_a_server_of(
+        session: &mut WalletSession,
+        request: &TransactionsInvolvingAddress,
+        count: usize,
+    ) -> SlipstreamError {
+        let network = crate::network::SlipstreamNetwork::MAIN;
+        let message = zcash_client_backend::proto::service::RawTransaction {
+            data: Vec::new(),
+            height: u64::from(request.block_range_start()),
+        }
+        .encode_to_vec();
+        let (transport, _) =
+            grpc::fixture_transport(stream_reply(&vec![message; count]), false).await;
+        apply_address_request(
+            session,
+            &mut LwdClient::new(transport),
+            &network,
+            request.clone(),
+            request.lookup_address(&network).encode(),
+            request
+                .block_range_end()
+                .expect("a post-quantum request is closed"),
+            &mut EnhanceStats::default(),
+            None,
+        )
+        .await
+        .expect_err("empty transactions do not parse")
+    }
+
+    /// A post-quantum history reply over the cap fails the request as soon as the transaction
+    /// past the cap arrives, and nothing is notified: the wallet issues the request again. A
+    /// reply at the cap is read in full (and here fails later, on its first empty transaction).
+    #[tokio::test]
+    async fn an_over_cap_post_quantum_reply_fails_without_notify() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let nu8 = mainnet_nu8();
+        let mut session = pq_wallet(&dir, nu8 + 10, nu8 + 100);
+        let request = pq_request(&mut session).expect("the receiver's history is due");
+
+        let over =
+            fetch_from_a_server_of(&mut session, &request, PQ_HISTORY_MAX_TXS_PER_REQUEST + 1)
+                .await;
+        assert!(
+            matches!(over, SlipstreamError::MisbehavingServer),
+            "over the cap: {over}"
+        );
+        assert_eq!(
+            pq_request(&mut session).as_ref(),
+            Some(&request),
+            "nothing was notified"
+        );
+
+        let at =
+            fetch_from_a_server_of(&mut session, &request, PQ_HISTORY_MAX_TXS_PER_REQUEST).await;
+        assert!(
+            matches!(at, SlipstreamError::Wallet(_)),
+            "at the cap the reply is read and parsed: {at}"
+        );
     }
 
     /// History before NU8 cannot hold a post-quantum output, so the whole of it is recorded
