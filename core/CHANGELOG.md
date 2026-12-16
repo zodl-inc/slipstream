@@ -68,8 +68,11 @@ workspace.
   support at most once. The public `enhance::run_enhancement` and
   `enhance::run_enhancement_isolated` take a bare client, which cannot read the support outside
   an OHTTP connection's scope: there they never fetch post-quantum history and count its requests
-  as skipped. A post-quantum history reply of more than 12,100 transactions fails the
-  enhancement run with `SlipstreamError::MisbehavingServer`.
+  as skipped. A post-quantum history reply fails the enhancement run with
+  `SlipstreamError::MisbehavingServer`, and nothing of it is stored, when it holds more than
+  12,100 transactions, a transaction larger than 2,000,000 bytes (the consensus maximum block
+  size) or more than 242,000,000 bytes of transactions in all (121 full blocks, the most one
+  request's window can hold). It fails as soon as the transaction past the limit arrives.
 - `scan::scan_chunks` and `scheduler::run_to_completion` take the sync pass's
   `enhance::PqSupportAnswer`, after `skipped_keys`.
 - The wallet facades answer the two new wallet-trait methods for post-quantum spending

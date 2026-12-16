@@ -859,26 +859,16 @@ pub async fn get_taddress_txids(
     taddress_txids(client, filter, progress, Ok).await
 }
 
-/// [`get_taddress_txids`] for a reply that may hold at most `at_most` transactions. The
-/// transaction past it fails the call with [`SlipstreamError::MisbehavingServer`] as it
-/// arrives, and no more of the stream is read.
+/// [`get_taddress_txids`] with each transaction passed through `accept` as it arrives. An error
+/// from `accept` fails the call at once, and no more of the stream is read.
 #[cfg(feature = "zcash_client_sqlite")]
-pub(crate) async fn get_taddress_txids_at_most(
+pub(crate) async fn get_taddress_txids_checked(
     client: &mut LwdClient,
     filter: TransparentAddressBlockFilter,
     progress: Option<&crate::events::Progress>,
-    at_most: usize,
+    accept: impl FnMut(RawTransaction) -> Result<RawTransaction, SlipstreamError>,
 ) -> Result<Vec<RawTransaction>, SlipstreamError> {
-    let mut received: usize = 0;
-    taddress_txids(client, filter, progress, move |raw| {
-        received = received.saturating_add(1);
-        if received > at_most {
-            Err(SlipstreamError::MisbehavingServer)
-        } else {
-            Ok(raw)
-        }
-    })
-    .await
+    taddress_txids(client, filter, progress, accept).await
 }
 
 /// `GetTaddressTxids` with each transaction received passed through `accept`, whose error ends
