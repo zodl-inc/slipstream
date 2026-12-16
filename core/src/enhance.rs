@@ -878,13 +878,21 @@ const PQ_HISTORY_MAX_TXS_PER_BLOCK: usize = 100;
 const PQ_HISTORY_MAX_TXS_PER_REQUEST: usize =
     PQ_HISTORY_MAX_TXS_PER_BLOCK * (NU7_DEFAULT_TX_EXPIRY_DELTA as usize + 1);
 
+/// Bytes charged to a reply's byte budget for every post-quantum history transaction at least,
+/// whatever its length and whether or not a filter later drops it. No transaction format mined
+/// since Sapling is shorter: a v4 transaction with no inputs or outputs is 29 bytes, a v5 one
+/// 25 bytes (ZIP 225). So no honest reply is affected, and a reply to a one-block window, which
+/// has no count limit, holds at most `MAX_BLOCK_BYTES / 20` = 100,000 transactions.
+const PQ_HISTORY_MIN_TRANSACTION_BYTES: usize = 20;
+
 /// The most one post-quantum history reply may deliver, for a window of `n` blocks:
 ///
 /// - `transactions` transactions when `n > 1`, and no count limit when `n == 1`. A reply that
 ///   goes past the count limit is not read further, nothing of it is stored and the window is
 ///   asked again in halves ([`PqReplyOverflow::Transactions`]).
 /// - `transaction_bytes` bytes in any one transaction.
-/// - `bytes_per_block × n` bytes of transactions in all.
+/// - `bytes_per_block × n` bytes of transactions in all, each transaction counting for at least
+///   [`PQ_HISTORY_MIN_TRANSACTION_BYTES`].
 ///
 /// A reply that goes past a byte limit fails the request with
 /// [`SlipstreamError::MisbehavingServer`] as the transaction arrives: no more of the reply is
@@ -988,7 +996,12 @@ impl PqReplyReceived {
     ) -> Result<RawTransaction, SlipstreamError> {
         let size = raw.data.len();
         self.transactions = self.transactions.saturating_add(1);
-        self.bytes = self.bytes.saturating_add(size);
+        // Charged for its length, but for no less than the shortest transaction there can be: a
+        // reply of empty transactions, which a one-block window would otherwise accept without
+        // end, must still run into the byte limit.
+        self.bytes = self
+            .bytes
+            .saturating_add(size.max(PQ_HISTORY_MIN_TRANSACTION_BYTES));
         let over_count = match budget.transactions {
             PqWindowTransactions::AtMost(most) => self.transactions > most,
             PqWindowTransactions::BoundedByBytes => false,
@@ -2686,6 +2699,78 @@ mod tests {
         // No window, however large, panics.
         let _ = PQ_HISTORY_REPLY_LIMITS.for_window(u32::MAX);
         let _ = PQ_HISTORY_REPLY_LIMITS.for_window(0);
+    }
+
+    /// Every transaction is charged at least `PQ_HISTORY_MIN_TRANSACTION_BYTES`, empty or not;
+    /// a longer one is charged its length.
+    #[test]
+    fn an_empty_transaction_is_charged_the_minimum() {
+        let raw = |size: usize| RawTransaction {
+            data: vec![0; size],
+            height: 1,
+        };
+        let budget = PqReplyLimits {
+            bytes_per_block: 40,
+            ..PQ_HISTORY_REPLY_LIMITS
+        }
+        .for_window(1);
+        let mut received = PqReplyReceived::default();
+        assert!(received.take(raw(0), budget).is_ok());
+        assert_eq!(received.bytes, 20);
+        assert!(received.take(raw(0), budget).is_ok());
+        assert_eq!(received.bytes, 40);
+        assert!(received.take(raw(0), budget).is_err());
+        assert_eq!(received.overflow, Some(PqReplyOverflow::Bytes));
+
+        let mut received = PqReplyReceived::default();
+        assert!(received.take(raw(30), budget).is_ok());
+        assert_eq!(
+            received.bytes, 30,
+            "a longer transaction is charged its length"
+        );
+    }
+
+    /// A one-block window has no count limit, but each transaction is charged at least 20
+    /// bytes, so a reply of empty transactions is cut off at one block of bytes divided by 20:
+    /// 100,000. At that count the reply is read in full (and here fails later, on parsing); one
+    /// more fails the request, and nothing is notified.
+    #[tokio::test]
+    async fn a_one_block_reply_of_empty_transactions_is_capped() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let block = mainnet_nu8() + 10;
+        let mut session = pq_wallet(&dir, block, block);
+        let request = pq_request(&mut session).expect("the receiver's history is due");
+        let most = MAX_BLOCK_BYTES / PQ_HISTORY_MIN_TRANSACTION_BYTES;
+        assert_eq!(most, 100_000);
+
+        let over = fetch_from_a_server_of(
+            &mut session,
+            &request,
+            &vec![0; most + 1],
+            PQ_HISTORY_REPLY_LIMITS,
+        )
+        .await;
+        assert!(
+            matches!(over, SlipstreamError::MisbehavingServer),
+            "over the cap: {over}"
+        );
+        assert_eq!(
+            pq_request(&mut session).as_ref(),
+            Some(&request),
+            "nothing was notified"
+        );
+
+        let at = fetch_from_a_server_of(
+            &mut session,
+            &request,
+            &vec![0; most],
+            PQ_HISTORY_REPLY_LIMITS,
+        )
+        .await;
+        assert!(
+            matches!(at, SlipstreamError::Wallet(_)),
+            "at the cap the reply is read and parsed: {at}"
+        );
     }
 
     /// A post-quantum history reply whose transactions together go past the byte budget fails

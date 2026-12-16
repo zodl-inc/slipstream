@@ -76,7 +76,9 @@ workspace.
   history reply fails the enhancement run with `SlipstreamError::MisbehavingServer`, and
   nothing of it is stored, when it holds a transaction larger than 2,000,000 bytes (the
   consensus maximum block size) or more bytes of transactions in all than its blocks can hold
-  (2,000,000 per block, so 242,000,000 for the 121 blocks of a full window). It fails as soon as
+  (2,000,000 per block, so 242,000,000 for the 121 blocks of a full window), where each
+  transaction counts for at least 20 bytes, so a reply to a one-block window is cut off at
+  100,000 transactions. It fails as soon as
   the transaction past the limit arrives.
   One sync pass serves up to 500 rounds of post-quantum history (about 60,500 blocks) and
   continues on the next pass.
