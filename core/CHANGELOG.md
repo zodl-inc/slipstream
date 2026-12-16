@@ -69,19 +69,17 @@ workspace.
   `enhance::run_enhancement_isolated` take a bare client, which cannot read the support outside
   an OHTTP connection's scope: there they never fetch post-quantum history and count its requests
   as skipped. A post-quantum history reply to a window of more than one block that holds more than
-  12,100 transactions is dropped as soon as the transaction past that count arrives, and the
-  first half of the window is asked for instead, again and again until a reply fits. That reply
-  is stored and the wallet records the half it covers, so a busy receiver's history advances
-  one piece at a time. A window of one block has no transaction count limit. A post-quantum
-  history reply fails the enhancement run with `SlipstreamError::MisbehavingServer`, and
-  nothing of it is stored, when it holds a transaction larger than 2,000,000 bytes (the
-  consensus maximum block size) or more bytes of transactions in all than its blocks can hold
-  (2,000,000 per block, so 242,000,000 for the 121 blocks of a full window), where each
-  transaction counts for at least 20 bytes, so a reply to a one-block window is cut off at
-  100,000 transactions. It fails as soon as
-  the transaction past the limit arrives.
-  One sync pass serves up to 500 rounds of post-quantum history (about 60,500 blocks) and
-  continues on the next pass.
+  12,100 transactions is dropped as soon as the transaction past that count arrives, and the first
+  half of the window is asked for instead, again and again until a reply fits. That reply is
+  stored and the wallet records the half it covers, so a busy receiver's history advances one
+  piece at a time. A window of one block has no transaction count limit. A post-quantum history
+  reply fails the enhancement run with `SlipstreamError::MisbehavingServer`, and nothing of it is
+  stored, when it holds a transaction larger than 2,000,000 bytes (the consensus maximum block
+  size) or more bytes of transactions in all than its blocks can hold (2,000,000 per block, so
+  242,000,000 for the 121 blocks of a full window), where each transaction counts for at least 20
+  bytes, so a reply to a one-block window is cut off at 100,000 transactions. It fails as soon as
+  the transaction past the limit arrives. One sync pass serves up to 500 rounds of post-quantum
+  history (about 60,500 blocks) and continues on the next pass.
 - `scan::scan_chunks` and `scheduler::run_to_completion` take the sync pass's
   `enhance::PqSupportAnswer`, after `skipped_keys`.
 - The wallet facades answer the two new wallet-trait methods for post-quantum spending

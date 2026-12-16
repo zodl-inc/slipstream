@@ -290,26 +290,44 @@ pub(crate) mod tests {
     /// The paths of the requests a fixture server answered, in order.
     pub(crate) type SeenPaths = Arc<Mutex<Vec<String>>>;
 
+    /// The bodies of the requests a fixture server answered, in order, each as the one gRPC
+    /// message it carries (without the 5-byte frame header).
+    pub(crate) type SeenBodies = Arc<Mutex<Vec<Vec<u8>>>>;
+
     /// A transport to an in-memory HTTP/2 server that answers each request with the next of
-    /// `responses`, in order. A request after the last one is a test failure.
-    pub(crate) async fn fixture_transport_replies(
+    /// `responses`, in order, and records each request's path and message. A request after the
+    /// last response is a test failure.
+    pub(crate) async fn fixture_transport_requests(
         responses: Vec<Response<Body>>,
         local: bool,
-    ) -> (LwdTransport, SeenPaths) {
+    ) -> (LwdTransport, SeenPaths, SeenBodies) {
         let (send, receive) = tokio::io::duplex(64 * 1024);
         let responses = Arc::new(Mutex::new(std::collections::VecDeque::from(responses)));
         let seen = SeenPaths::default();
         let record = Arc::clone(&seen);
+        let bodies = SeenBodies::default();
+        let record_bodies = Arc::clone(&bodies);
         tokio::spawn(async move {
-            let handler = hyper::service::service_fn(move |request: Request<_>| {
-                record.lock().unwrap().push(request.uri().path().to_owned());
-                let response = responses
-                    .lock()
-                    .unwrap()
-                    .pop_front()
-                    .expect("a request beyond the fixture's responses");
-                async move { Ok::<_, Infallible>(response) }
-            });
+            let handler =
+                hyper::service::service_fn(move |request: Request<hyper::body::Incoming>| {
+                    record.lock().unwrap().push(request.uri().path().to_owned());
+                    let responses = Arc::clone(&responses);
+                    let record_bodies = Arc::clone(&record_bodies);
+                    async move {
+                        use http_body_util::BodyExt as _;
+                        let body = request.into_body().collect().await.unwrap().to_bytes();
+                        record_bodies
+                            .lock()
+                            .unwrap()
+                            .push(body.get(5..).unwrap_or_default().to_vec());
+                        let response = responses
+                            .lock()
+                            .unwrap()
+                            .pop_front()
+                            .expect("a request beyond the fixture's responses");
+                        Ok::<_, Infallible>(response)
+                    }
+                });
             let _ = hyper::server::conn::http2::Builder::new(TokioExecutor::new())
                 .serve_connection(TokioIo::new(receive), handler)
                 .await;
@@ -323,7 +341,7 @@ pub(crate) mod tests {
         } else {
             channel.into()
         };
-        (transport, seen)
+        (transport, seen, bodies)
     }
 
     async fn client(response: Response<Body>, local: bool) -> LwdClient {

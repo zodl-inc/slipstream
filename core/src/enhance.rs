@@ -2316,9 +2316,13 @@ mod tests {
         request: &TransactionsInvolvingAddress,
         replies: Vec<http::Response<tonic::body::Body>>,
         limits: PqReplyLimits,
-    ) -> (Result<(), SlipstreamError>, grpc::SeenPaths) {
+    ) -> (
+        Result<(), SlipstreamError>,
+        grpc::SeenPaths,
+        Vec<(u64, u64)>,
+    ) {
         let network = crate::network::SlipstreamNetwork::MAIN;
-        let (transport, seen) = grpc::fixture_transport_replies(replies, false).await;
+        let (transport, seen, bodies) = grpc::fixture_transport_requests(replies, false).await;
         let outcome = apply_address_request(
             session,
             &mut LwdClient::new(transport),
@@ -2333,7 +2337,23 @@ mod tests {
             None,
         )
         .await;
-        (outcome, seen)
+        // The inclusive start and end heights each request asked for.
+        let asked = bodies
+            .lock()
+            .expect("the fixture's record")
+            .iter()
+            .map(|body| {
+                let range = TransparentAddressBlockFilter::decode(&body[..])
+                    .expect("a filter")
+                    .range
+                    .expect("a range");
+                (
+                    range.start.expect("a start").height,
+                    range.end.expect("an end").height,
+                )
+            })
+            .collect();
+        (outcome, seen, asked)
     }
 
     /// Fetches `request`, under `limits`, from a server that answers with one transaction of
@@ -2361,7 +2381,7 @@ mod tests {
         let mut session = pq_wallet(&dir, nu8 + 10, nu8 + 100);
         let request = pq_request(&mut session).expect("the receiver's history is due");
 
-        let (outcome, seen) = fetch_replies(
+        let (outcome, seen, asked) = fetch_replies(
             &mut session,
             &request,
             vec![
@@ -2377,6 +2397,12 @@ mod tests {
             [GET_TADDRESS_TXIDS, GET_TADDRESS_TXIDS]
         );
         // The window is 91 blocks, so the first half is 45.
+        let first = u64::from(nu8 + 10);
+        assert_eq!(
+            asked,
+            [(first, first + 90), (first, first + 44)],
+            "the window, then its first 45 blocks"
+        );
         assert_eq!(
             pq_request(&mut session).map(|next| next.block_range_start()),
             Some(request.block_range_start() + 45),
@@ -2396,7 +2422,7 @@ mod tests {
         let busy = || reply_of(&request, &vec![0; PQ_HISTORY_MAX_TXS_PER_REQUEST + 1]);
 
         // 4 blocks, then 2, then 1.
-        let (outcome, seen) = fetch_replies(
+        let (outcome, seen, asked) = fetch_replies(
             &mut session,
             &request,
             vec![busy(), busy(), busy()],
@@ -2409,6 +2435,12 @@ mod tests {
             "the one block was read in full: {error}"
         );
         assert_eq!(seen.lock().expect("the fixture's record").len(), 3);
+        let first = u64::from(nu8 + 10);
+        assert_eq!(
+            asked,
+            [(first, first + 3), (first, first + 1), (first, first)],
+            "the windows shrink from 4 blocks to 2 to 1"
+        );
         assert_eq!(
             pq_request(&mut session).as_ref(),
             Some(&request),

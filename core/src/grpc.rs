@@ -39,7 +39,7 @@ pub use transport::LwdTransport;
 #[cfg(test)]
 pub(crate) use transport::tests::bridge_outcome_status;
 #[cfg(all(test, feature = "zcash_client_sqlite"))]
-pub(crate) use transport::tests::{SeenPaths, fixture_transport, fixture_transport_replies};
+pub(crate) use transport::tests::{SeenPaths, fixture_transport, fixture_transport_requests};
 
 /// Client returned by Slipstream connectors, preserving local OHTTP error provenance.
 /// Manual remote channels use `LwdClient::new(channel.into())`. Consumers annotating the
