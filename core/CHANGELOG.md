@@ -61,6 +61,10 @@ workspace.
 
 ### Changed
 
+- Slipstream now builds on librustzcash 3479db43, and its wallet facades answer the two new
+  wallet-trait methods for post-quantum spending (`get_pq_receiver_for_index` and
+  `register_pq_spending_key`): the sparse facade forwards both to the wallet database, and the
+  write-behind facade refuses both, as it does the other calls a scan never makes.
 - **Breaking (host action):** Slipstream's TLS moves from the ring to the
   aws-lc-rs provider of rustls, and `zcash_client_backend`'s Tor support keeps ring compiled
   in. With both providers in the graph, rustls no longer picks a process-wide default by

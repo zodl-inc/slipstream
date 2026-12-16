@@ -39,7 +39,10 @@ use shardtree::{
     store::{Checkpoint, ShardStore},
 };
 use tracing::info;
-use transparent::{address::TransparentAddress, bundle::OutPoint};
+use transparent::{
+    address::TransparentAddress,
+    bundle::{OutPoint, pq::bonsai},
+};
 use zip32::DiversifierIndex;
 
 use zcash_address::unified::PqP2shReceiver;
@@ -3141,6 +3144,13 @@ impl WalletRead for SparseFacade<'_> {
     > {
         self.inner.pq_p2sh_receiver_request(account_id)
     }
+    fn get_pq_receiver_for_index(
+        &self,
+        account: Self::AccountId,
+        index: PqKeyIndex,
+    ) -> Result<Option<PqP2shReceiver>, Self::Error> {
+        self.inner.get_pq_receiver_for_index(account, index)
+    }
     fn get_transparent_balances(
         &self,
         account: Self::AccountId,
@@ -3271,6 +3281,16 @@ impl WalletWrite for SparseFacade<'_> {
     ) -> Result<(), <Self as WalletRead>::Error> {
         self.inner
             .store_pq_p2sh_receivers(account_id, start, receivers)
+    }
+    fn register_pq_spending_key(
+        &mut self,
+        account: <Self as WalletRead>::AccountId,
+        index: PqKeyIndex,
+        public_key: bonsai::PublicKey,
+        mode: bonsai::KeyMode,
+    ) -> Result<(), <Self as WalletRead>::Error> {
+        self.inner
+            .register_pq_spending_key(account, index, public_key, mode)
     }
     fn get_next_available_address(
         &mut self,
@@ -3865,6 +3885,13 @@ impl WalletRead for WriteBehindFacade {
     > {
         Err(unvirtualized("pq_p2sh_receiver_request"))
     }
+    fn get_pq_receiver_for_index(
+        &self,
+        _account: Self::AccountId,
+        _index: PqKeyIndex,
+    ) -> Result<Option<PqP2shReceiver>, Self::Error> {
+        Err(unvirtualized("get_pq_receiver_for_index"))
+    }
     fn get_transparent_balances(
         &self,
         _account: Self::AccountId,
@@ -4150,6 +4177,15 @@ impl WalletWrite for WriteBehindFacade {
         _receivers: &[PqP2shReceiver],
     ) -> Result<(), <Self as WalletRead>::Error> {
         Err(unvirtualized("store_pq_p2sh_receivers"))
+    }
+    fn register_pq_spending_key(
+        &mut self,
+        _account: <Self as WalletRead>::AccountId,
+        _index: PqKeyIndex,
+        _public_key: bonsai::PublicKey,
+        _mode: bonsai::KeyMode,
+    ) -> Result<(), <Self as WalletRead>::Error> {
+        Err(unvirtualized("register_pq_spending_key"))
     }
     fn get_next_available_address(
         &mut self,
@@ -5168,6 +5204,32 @@ mod write_behind_tests {
         );
     }
 
+    /// The write-behind facade holds no connection, so reading a stored post-quantum receiver
+    /// and registering a post-quantum spending key are refused; `scan_cached_blocks` calls
+    /// neither.
+    #[test]
+    fn write_behind_facade_refuses_pq_methods() {
+        use transparent::bundle::pq::bonsai::{KeyMode, PublicKey};
+        use zcash_keys::keys::transparent::pq::PqKeyIndex;
+
+        let mut f = WriteBehindFacade::test_new(BlockHeight::from(1u32), None);
+        let account = zcash_client_sqlite::AccountUuid::from_uuid(uuid::Uuid::nil());
+        let index = PqKeyIndex::from_u32(0).expect("in range");
+        let err = f.get_pq_receiver_for_index(account, index).unwrap_err();
+        assert!(
+            err.to_string().contains("get_pq_receiver_for_index"),
+            "got: {err}"
+        );
+        let public_key = PublicKey::from_array([1u8; 40]);
+        let err = f
+            .register_pq_spending_key(account, index, public_key, KeyMode::Regular)
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("register_pq_spending_key"),
+            "got: {err}"
+        );
+    }
+
     // ── PersistLane: serial order, depth-1 backpressure, errors, drain ─────────
 
     fn lane(dir: &std::path::Path) -> PersistLane {
@@ -5724,6 +5786,47 @@ mod flush_retained_tests {
                 .as_ref()
                 .is_none_or(|request| !request.indices().contains(&first)),
             "the stored index is no longer requested: {after:?}"
+        );
+    }
+
+    /// The sparse facade answers `get_pq_receiver_for_index` from the wallet db: the receiver
+    /// stored at index 0 reads back equal through the facade, and an index with no receiver
+    /// reads back as `None`.
+    #[test]
+    fn sparse_facade_reads_the_inner_wallets_pq_receiver() {
+        use zcash_address::unified::{PqP2shReceiver, PqScheme};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut db = fresh_db(dir.path());
+        let birthday = AccountBirthday::from_parts(
+            ChainState::empty(BlockHeight::from(1_000u32), BlockHash([0; 32])),
+            None,
+        );
+        let (account, _) = db
+            .create_account("pq", &SecretVec::new(vec![7u8; 32]), &birthday, None)
+            .expect("creates the account");
+        let index_zero = PqKeyIndex::from_u32(0).expect("in range");
+        let index_one = PqKeyIndex::from_u32(1).expect("in range");
+        let receiver = PqP2shReceiver::from_parts(PqScheme::BONSAI, [5u8; 32]);
+        db.store_pq_p2sh_receivers(account, index_zero, &[receiver])
+            .expect("stores");
+
+        let mut sparse = SparseTreeState::default();
+        let facade = SparseFacade {
+            inner: &mut db,
+            sparse: &mut sparse,
+        };
+        assert_eq!(
+            facade
+                .get_pq_receiver_for_index(account, index_zero)
+                .expect("reads"),
+            Some(receiver)
+        );
+        assert_eq!(
+            facade
+                .get_pq_receiver_for_index(account, index_one)
+                .expect("reads"),
+            None
         );
     }
 
