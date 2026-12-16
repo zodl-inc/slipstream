@@ -63,11 +63,19 @@ workspace.
 
 - Slipstream now fetches post-quantum transparent history from servers that advertise support
   (lightwallet-protocol `pqTransparentSupport`), completes history before NU8 locally, and skips
-  (counted) otherwise.
-- Slipstream now builds on librustzcash 3479db43, and its wallet facades answer the two new
-  wallet-trait methods for post-quantum spending (`get_pq_receiver_for_index` and
-  `register_pq_spending_key`): the sparse facade forwards both to the wallet database, and the
-  write-behind facade refuses both, as it does the other calls a scan never makes.
+  (counted) otherwise. On a custom network (`SlipstreamNetwork::Custom`), whose NU8 height
+  Slipstream does not know, it skips all of that history. A sync pass asks its server for the
+  support at most once. The public `enhance::run_enhancement` and
+  `enhance::run_enhancement_isolated` take a bare client, which cannot read the support outside
+  an OHTTP connection's scope: there they never fetch post-quantum history and count its requests
+  as skipped. A post-quantum history reply of more than 12,100 transactions fails the
+  enhancement run with `SlipstreamError::MisbehavingServer`.
+- `scan::scan_chunks` and `scheduler::run_to_completion` take the sync pass's
+  `enhance::PqSupportAnswer`, after `skipped_keys`.
+- The wallet facades answer the two new wallet-trait methods for post-quantum spending
+  (`get_pq_receiver_for_index` and `register_pq_spending_key`): the sparse facade forwards both to
+  the wallet database, and the write-behind facade refuses both, as it does the other calls a scan
+  never makes.
 - **Breaking (host action):** Slipstream's TLS moves from the ring to the
   aws-lc-rs provider of rustls, and `zcash_client_backend`'s Tor support keeps ring compiled
   in. With both providers in the graph, rustls no longer picks a process-wide default by
@@ -97,13 +105,12 @@ workspace.
 - Direct TLS gRPC connects with hyper-util's `HttpConnector`, as tonic's own connector did: the
   addresses of a host are tried with IPv6 and IPv4 raced (happy eyeballs), so a host whose IPv6
   address does not answer is reached over IPv4.
-- Builds against unreleased librustzcash from git rev `46dd0a78`: librustzcash main with
+- Builds against unreleased librustzcash from git rev `3479db43`: librustzcash main with
   zcash/librustzcash#2333, #3273 and NU8, plus Arti 0.44 (#3507), the post-quantum P2SH receivers
   (ZIP 273) and the NU8 Sapling rules (ZIP 219). With it come the released `orchard 0.17.0`,
-  `sapling-crypto 0.10.0` and `zcash_script 0.7.0` from crates.io, and `zcash_transparent 0.13.0`,
+  `sapling-crypto 0.10.0` and `zcash_script 0.7.1` from crates.io, and `zcash_transparent 0.13.0`,
   `zcash_primitives 0.32.0`, `zcash_keys 0.18.0`, `zcash_protocol 0.12.0` and
-  `zcash_address 0.15.0` from the git rev. Slipstream itself handles no unified-address receivers, so no
-  behaviour of its own changes. The sparse persistence lane follows
+  `zcash_address 0.15.0` from the git rev. The sparse persistence lane follows
   upstream's `put_blocks` checkpoint planning and anchor retention (#3273), so it writes the note
   commitment tree checkpoints that upstream's `put_blocks` writes.
 - The sparse persistence facade forwards the transaction expiry that

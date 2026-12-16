@@ -26,7 +26,7 @@ use zcash_protocol::consensus::BlockHeight;
 use crate::{
     config::{Endpoint, EngineConfig},
     connector::{ConnPurpose, LazyConnection, TorConn, connect_via_tracked as connect_via},
-    enhance::{EnhanceStats, run_enhancement_lazily_isolated},
+    enhance::{EnhanceStats, PqSupportAnswer, run_enhancement_lazily_isolated},
     error::SlipstreamError,
     events::Progress,
     grpc,
@@ -397,6 +397,9 @@ pub async fn sync_once(
     // T6.1: per-pass dedupe set for TransactionsInvolvingAddress skip keys.
     // Scope = one sync pass (all interleaved/per-range/final runs share it).
     let mut skipped_keys: std::collections::HashSet<String> = std::collections::HashSet::new();
+    // The server's post-quantum transparent support, asked once and held for the pass's later
+    // runs over the same server (same scope).
+    let mut pq_support = PqSupportAnswer::default();
 
     // [v0.7 P2] Failover loop: WireCollapse (raised by the fetch detector,
     // and ONLY when armed — alternates present + wire_failover on) cools the
@@ -418,6 +421,7 @@ pub async fn sync_once(
             &mut session,
             progress.clone(),
             &mut skipped_keys,
+            &mut pq_support,
             tor,
         )
         .await;
@@ -509,6 +513,7 @@ pub async fn sync_once(
             config.network,
             progress.clone(),
             &mut skipped_keys,
+            pq_support.for_server(&config.endpoint),
             tor.map(|t| (&config.ohttp, t, &config.endpoint)),
         ))),
     )
