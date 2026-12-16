@@ -71,7 +71,7 @@ use zcash_client_backend::wallet::{
 };
 use zcash_client_sqlite::error::SqliteClientError;
 use zcash_keys::address::{TransparentReceiver, UnifiedAddress};
-use zcash_keys::keys::transparent::pq::PqKeyIndex;
+use zcash_keys::keys::transparent::pq::{PqKeyIndex, PqKeyOrigin};
 use zcash_keys::keys::transparent::{TransparentKeyScope, gap_limits::GapLimits};
 use zcash_keys::keys::{UnifiedAddressRequest, UnifiedFullViewingKey, UnifiedSpendingKey};
 use zcash_primitives::block::BlockHash;
@@ -3151,6 +3151,12 @@ impl WalletRead for SparseFacade<'_> {
     ) -> Result<Option<PqP2shReceiver>, Self::Error> {
         self.inner.get_pq_receiver_for_index(account, index)
     }
+    fn get_pq_spending_key_origins(
+        &self,
+        account: Self::AccountId,
+    ) -> Result<Vec<(bonsai::PublicKey, PqKeyOrigin)>, Self::Error> {
+        self.inner.get_pq_spending_key_origins(account)
+    }
     fn get_transparent_balances(
         &self,
         account: Self::AccountId,
@@ -3891,6 +3897,12 @@ impl WalletRead for WriteBehindFacade {
         _index: PqKeyIndex,
     ) -> Result<Option<PqP2shReceiver>, Self::Error> {
         Err(unvirtualized("get_pq_receiver_for_index"))
+    }
+    fn get_pq_spending_key_origins(
+        &self,
+        _account: Self::AccountId,
+    ) -> Result<Vec<(bonsai::PublicKey, PqKeyOrigin)>, Self::Error> {
+        Err(unvirtualized("get_pq_spending_key_origins"))
     }
     fn get_transparent_balances(
         &self,
