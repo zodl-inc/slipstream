@@ -1506,7 +1506,9 @@ async fn apply_address_request(
     let block_range_end_for_notify = block_range_end;
 
     let mut fetched = Vec::with_capacity(raw_txs.len());
-    for raw in &raw_txs {
+    // By value: each raw transaction is dropped once parsed, so the raw and the parsed reply are
+    // not both held in full.
+    for raw in raw_txs {
         // Mined-height rule (same as txid fetches above).
         let mined_height: Option<BlockHeight> =
             if raw.height > 0 && raw.height <= u64::from(u32::MAX) {
