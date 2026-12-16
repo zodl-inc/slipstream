@@ -848,17 +848,16 @@ fn effective_range_end(
 
 /// Post-quantum history rounds that one enhancement pass serves at most.
 ///
-/// Each round serves at most one librustzcash request window per receiver: one default expiry
-/// delta, 120 blocks from NU7 on (every post-quantum fetch is at or after NU8), so 64 rounds
-/// cover roughly 7,700 blocks, about two days of chain, per pass. Requests left over are
-/// served on the next pass.
+/// Each round serves one 121-block slice of each account's post-quantum address (the ZIP 333
+/// window is 1), so 500 rounds cover about 60,500 blocks, about 52 days of chain, per pass, as
+/// Android's per-address cap does. Requests left over are served on the next pass.
 ///
 /// A round counts here when it fetched at least one post-quantum history request or completed
 /// one locally. Such a round lets the request loop run on past
 /// [`MAX_ROUNDS_WITHOUT_PQ_HISTORY`], but those extra rounds serve post-quantum history
 /// requests only: transaction fetches and legacy address checks keep their bound of
 /// [`MAX_ROUNDS_WITHOUT_PQ_HISTORY`] rounds per pass.
-const PQ_HISTORY_MAX_ROUNDS_PER_PASS: usize = 64;
+const PQ_HISTORY_MAX_ROUNDS_PER_PASS: usize = 500;
 
 /// Transactions per block of one receiver's history that [`PQ_HISTORY_MAX_TXS_PER_REQUEST`]
 /// allows for: far more than any wallet's receiver takes part in, block after block.
@@ -2031,6 +2030,21 @@ mod tests {
         );
         assert_eq!(
             next_round(70, PQ_HISTORY_MAX_ROUNDS_PER_PASS, RoundServed::PqHistory),
+            NextRound::Stop
+        );
+    }
+
+    /// One pass serves up to 500 rounds of post-quantum history (as Android does), not 64.
+    #[test]
+    fn a_pass_serves_up_to_500_post_quantum_history_rounds() {
+        assert_eq!(next_round(70, 64, RoundServed::PqHistory), NextRound::Run);
+        assert_eq!(next_round(600, 499, RoundServed::PqHistory), NextRound::Run);
+        assert_eq!(
+            next_round(600, 500, RoundServed::PqHistory),
+            NextRound::Stop
+        );
+        assert_eq!(
+            next_round(600, 499, RoundServed::OtherRequests),
             NextRound::Stop
         );
     }

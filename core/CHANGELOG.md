@@ -73,6 +73,8 @@ workspace.
   12,100 transactions, a transaction larger than 2,000,000 bytes (the consensus maximum block
   size) or more than 242,000,000 bytes of transactions in all (121 full blocks, the most one
   request's window can hold). It fails as soon as the transaction past the limit arrives.
+  One sync pass serves up to 500 rounds of post-quantum history (about 60,500 blocks) and
+  continues on the next pass.
 - `scan::scan_chunks` and `scheduler::run_to_completion` take the sync pass's
   `enhance::PqSupportAnswer`, after `skipped_keys`.
 - The wallet facades answer the two new wallet-trait methods for post-quantum spending
