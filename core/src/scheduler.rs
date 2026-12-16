@@ -30,7 +30,9 @@ use crate::{
     chunk::chunk_queue,
     config::EngineConfig,
     connector::TorConn,
-    enhance::{EnhanceStats, enhancement_connection, run_enhancement_lazily_isolated},
+    enhance::{
+        EnhanceStats, PqSupportAnswer, enhancement_connection, run_enhancement_lazily_isolated,
+    },
     error::SlipstreamError,
     events::{
         PASS_UNIT_BLOCKS, PASS_UNIT_WORK, Progress,
@@ -638,6 +640,7 @@ pub async fn run_to_completion(
     session: &mut WalletSession,
     progress: Option<Arc<Progress>>,
     skipped_keys: &mut HashSet<String>,
+    pq_support: &mut PqSupportAnswer,
     tor: Option<&TorConn>,
 ) -> Result<SyncReport, SlipstreamError> {
     let mut report = SyncReport::default();
@@ -909,6 +912,7 @@ pub async fn run_to_completion(
             progress.clone(),
             config,
             skipped_keys,
+            pq_support,
             tor,
             // v0.4 Plan A: only Historic ranges buffer (accumulator rule 2).
             range.priority() == ScanPriority::Historic,
@@ -1148,6 +1152,7 @@ pub async fn run_to_completion(
                     config.network,
                     progress.clone(),
                     skipped_keys,
+                    pq_support.for_server(&config.endpoint),
                     tor.map(|t| (&config.ohttp, t, &config.endpoint)),
                 ),
             )
@@ -1259,6 +1264,7 @@ mod tests {
             &mut session,
             Some(Arc::clone(&progress)),
             &mut skipped_keys,
+            &mut PqSupportAnswer::default(),
             None,
         )
         .await
@@ -1282,6 +1288,7 @@ mod tests {
             &mut session,
             Some(Arc::clone(&progress)),
             &mut skipped_keys,
+            &mut PqSupportAnswer::default(),
             None,
         )
         .await
@@ -1297,6 +1304,7 @@ mod tests {
             &mut session,
             Some(Arc::clone(&progress)),
             &mut skipped_keys,
+            &mut PqSupportAnswer::default(),
             None,
         )
         .await
@@ -5200,6 +5208,7 @@ mod catch_up_progress_tests {
             &mut session,
             Some(Arc::clone(&progress)),
             &mut skipped_keys,
+            &mut PqSupportAnswer::default(),
             None,
         )
         .await

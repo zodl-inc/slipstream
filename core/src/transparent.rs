@@ -104,8 +104,10 @@ pub async fn refresh_utxos(
 
         // sync.rs:492-497: collect transparent receiver addresses.
         // get_transparent_receivers(account_id, include_change=true, include_standalone=true)
-        // exactly as upstream. Only P2PKH/P2SH receivers have an address lightwalletd can
-        // query; post-quantum P2SH receivers are left out, as upstream's sync.rs does.
+        // exactly as upstream. Only the P2PKH/P2SH receivers are refreshed here; the
+        // post-quantum P2SH receivers it also returns are left out, and their coins arrive
+        // through the post-quantum history requests that enhancement serves (upstream's
+        // sync.rs now refreshes them too, by their lookup address).
         let addresses: Vec<String> = session
             .db_mut()
             .get_transparent_receivers(account_id, true, true)

@@ -253,11 +253,21 @@ pub(crate) mod tests {
         }
     }
 
-    async fn client(response: Response<Body>, local: bool) -> LwdClient {
+    /// The path of the one request a fixture server answered, once it has answered it.
+    pub(crate) type SeenPath = Arc<Mutex<Option<String>>>;
+
+    /// A transport to an in-memory HTTP/2 server that answers its one request with `response`.
+    pub(crate) async fn fixture_transport(
+        response: Response<Body>,
+        local: bool,
+    ) -> (LwdTransport, SeenPath) {
         let (send, receive) = tokio::io::duplex(64 * 1024);
         let response = Arc::new(Mutex::new(Some(response)));
+        let seen = SeenPath::default();
+        let record = Arc::clone(&seen);
         tokio::spawn(async move {
-            let handler = hyper::service::service_fn(move |_| {
+            let handler = hyper::service::service_fn(move |request: Request<_>| {
+                *record.lock().unwrap() = Some(request.uri().path().to_owned());
                 let response = response.lock().unwrap().take().unwrap();
                 async move { Ok::<_, Infallible>(response) }
             });
@@ -269,11 +279,73 @@ pub(crate) mod tests {
             .connect_with_connector(Pipe(Some(send)))
             .await
             .unwrap();
-        LwdClient::new(if local {
+        let transport = if local {
             LwdTransport::local_bridge(channel)
         } else {
             channel.into()
-        })
+        };
+        (transport, seen)
+    }
+
+    /// The paths of the requests a fixture server answered, in order.
+    pub(crate) type SeenPaths = Arc<Mutex<Vec<String>>>;
+
+    /// The bodies of the requests a fixture server answered, in order, each as the one gRPC
+    /// message it carries (without the 5-byte frame header).
+    pub(crate) type SeenBodies = Arc<Mutex<Vec<Vec<u8>>>>;
+
+    /// A transport to an in-memory HTTP/2 server that answers each request with the next of
+    /// `responses`, in order, and records each request's path and message. A request after the
+    /// last response is a test failure.
+    pub(crate) async fn fixture_transport_requests(
+        responses: Vec<Response<Body>>,
+        local: bool,
+    ) -> (LwdTransport, SeenPaths, SeenBodies) {
+        let (send, receive) = tokio::io::duplex(64 * 1024);
+        let responses = Arc::new(Mutex::new(std::collections::VecDeque::from(responses)));
+        let seen = SeenPaths::default();
+        let record = Arc::clone(&seen);
+        let bodies = SeenBodies::default();
+        let record_bodies = Arc::clone(&bodies);
+        tokio::spawn(async move {
+            let handler =
+                hyper::service::service_fn(move |request: Request<hyper::body::Incoming>| {
+                    record.lock().unwrap().push(request.uri().path().to_owned());
+                    let responses = Arc::clone(&responses);
+                    let record_bodies = Arc::clone(&record_bodies);
+                    async move {
+                        use http_body_util::BodyExt as _;
+                        let body = request.into_body().collect().await.unwrap().to_bytes();
+                        record_bodies
+                            .lock()
+                            .unwrap()
+                            .push(body.get(5..).unwrap_or_default().to_vec());
+                        let response = responses
+                            .lock()
+                            .unwrap()
+                            .pop_front()
+                            .expect("a request beyond the fixture's responses");
+                        Ok::<_, Infallible>(response)
+                    }
+                });
+            let _ = hyper::server::conn::http2::Builder::new(TokioExecutor::new())
+                .serve_connection(TokioIo::new(receive), handler)
+                .await;
+        });
+        let channel = tonic::transport::Endpoint::from_static("http://local-fixture.invalid")
+            .connect_with_connector(Pipe(Some(send)))
+            .await
+            .unwrap();
+        let transport = if local {
+            LwdTransport::local_bridge(channel)
+        } else {
+            channel.into()
+        };
+        (transport, seen, bodies)
+    }
+
+    async fn client(response: Response<Body>, local: bool) -> LwdClient {
+        LwdClient::new(fixture_transport(response, local).await.0)
     }
 
     fn fields(code: &str, outcome: &str) -> HeaderMap {
@@ -358,7 +430,8 @@ pub(crate) mod tests {
                 response
                     .headers_mut()
                     .insert("content-type", HeaderValue::from_static("application/grpc"));
-                let connection = TrackedConnection::plain(client(response, local).await);
+                let connection =
+                    TrackedConnection::plain(fixture_transport(response, local).await.0);
                 let mut stream = connection
                     .call(async |client| {
                         Ok(client
