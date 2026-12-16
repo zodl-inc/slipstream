@@ -108,9 +108,11 @@ workspace.
 - Direct TLS gRPC connects with hyper-util's `HttpConnector`, as tonic's own connector did: the
   addresses of a host are tried with IPv6 and IPv4 raced (happy eyeballs), so a host whose IPv6
   address does not answer is reached over IPv4.
-- Builds against unreleased librustzcash from git rev `3479db43`: librustzcash main with
-  zcash/librustzcash#2333, #3273 and NU8, plus Arti 0.44 (#3507), the post-quantum P2SH receivers
-  (ZIP 273) and the NU8 Sapling rules (ZIP 219). With it come the released `orchard 0.17.0`,
+- Builds against unreleased librustzcash from git rev `794d6269`, the `nu8-optimistic`
+  integration branch: librustzcash main at `3479db43` (zcash/librustzcash#2333, #3273 and NU8,
+  plus Arti 0.44 (#3507), the post-quantum P2SH receivers (ZIP 273) and the NU8 Sapling rules
+  (ZIP 219)) with the open NU8 wallet-support PRs #3703, #3705, #3706, #3707, #3710, #3712,
+  #3715 and #3717 merged on top. With it come the released `orchard 0.17.0`,
   `sapling-crypto 0.10.0` and `zcash_script 0.7.1` from crates.io, and `zcash_transparent 0.13.0`,
   `zcash_primitives 0.32.0`, `zcash_keys 0.18.0`, `zcash_protocol 0.12.0` and
   `zcash_address 0.15.0` from the git rev. The sparse persistence lane follows
@@ -123,13 +125,15 @@ workspace.
   which librustzcash now requires of `WalletRead` and `WalletWrite` (ZIP 333 post-quantum receivers;
   zcash/librustzcash#3586), to the wallet db. The write-behind facade refuses both, as it does the
   other operations that reach the wallet db outside a scan.
+- The sparse persistence facade forwards `get_pq_spending_key_origins`, which librustzcash now
+  requires of `WalletRead`, to the wallet db; the write-behind facade refuses it.
 - The persistence facades follow librustzcash's `TransparentReceiver`, which replaces the plain
   transparent address in the wallet APIs (`get_transparent_receivers`,
   `get_transparent_receiver_accounts`, `get_transparent_address_metadata`, `schedule_next_check`,
   `mark_transparent_addresses_exposed`) and carries post-quantum P2SH receivers as well.
-  `refresh_utxos` asks lightwalletd for the UTXOs of the P2PKH and P2SH receivers only, as
-  upstream's `sync` does. Enhancement serves a post-quantum receiver's history requests as
-  described above.
+  `refresh_utxos` asks lightwalletd for the UTXOs of the P2PKH and P2SH receivers only;
+  upstream's `sync` now also asks for those of the post-quantum receivers. Enhancement serves a
+  post-quantum receiver's history requests as described above.
 - UTXOs that `refresh_utxos` stores through `put_received_transparent_utxo` are now queued by
   librustzcash for enhancement and spend detection (zcash/librustzcash#3227). Upgrading an existing
   wallet database runs a one-time backfill of that queue.
