@@ -634,21 +634,6 @@ pub(crate) async fn connect_via_tracked(
     tor: Option<&TorConn>,
     purpose: ConnPurpose,
 ) -> Result<TrackedConnection, SlipstreamError> {
-    if crate::ohttp::relay_for(networks, &endpoint.host).is_none() {
-        // `connect_via`'s policy for a host that is not an OHTTP gateway, keeping the tracked
-        // connection, and with it the transport, that `connect_via` reduces to a bare client.
-        return match (tor, route(purpose, false)) {
-            (Some(t), Some(mode)) => t.connect(networks, mode, endpoint).await,
-            _ => {
-                retry_transient(
-                    || grpc::connect_tracked(networks, endpoint, purpose != ConnPurpose::BulkFetch),
-                    DIRECT_CONNECT_ATTEMPTS,
-                    direct_connect_backoff,
-                )
-                .await
-            }
-        };
-    }
     if let Some(tor) = tor {
         return tor
             .connect(
