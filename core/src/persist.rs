@@ -4952,6 +4952,8 @@ mod write_behind_tests {
 
     use super::*;
     use incrementalmerkletree::frontier::Frontier;
+    use transparent::bundle::pq::bonsai::{KeyMode, PublicKey};
+    use zcash_keys::keys::transparent::pq::PqKeyIndex;
 
     // ── apply_nullifier_delta: upstream update_with parity (scanning.rs:435-464) ──
 
@@ -5209,9 +5211,6 @@ mod write_behind_tests {
     /// neither.
     #[test]
     fn write_behind_facade_refuses_pq_methods() {
-        use transparent::bundle::pq::bonsai::{KeyMode, PublicKey};
-        use zcash_keys::keys::transparent::pq::PqKeyIndex;
-
         let mut f = WriteBehindFacade::test_new(BlockHeight::from(1u32), None);
         let account = zcash_client_sqlite::AccountUuid::from_uuid(uuid::Uuid::nil());
         let index = PqKeyIndex::from_u32(0).expect("in range");
@@ -5582,6 +5581,7 @@ mod write_behind_tests {
 #[cfg(test)]
 mod flush_retained_tests {
     use super::*;
+    use zcash_address::unified::{PqP2shReceiver, PqScheme};
     use zcash_client_sqlite::WalletDb;
     use zcash_client_sqlite::util::SystemClock;
     use zcash_client_sqlite::wallet::init::init_wallet_db;
@@ -5794,8 +5794,6 @@ mod flush_retained_tests {
     /// reads back as `None`.
     #[test]
     fn sparse_facade_reads_the_inner_wallets_pq_receiver() {
-        use zcash_address::unified::{PqP2shReceiver, PqScheme};
-
         let dir = tempfile::tempdir().expect("tempdir");
         let mut db = fresh_db(dir.path());
         let birthday = AccountBirthday::from_parts(

@@ -506,7 +506,7 @@ impl TorConn {
                 crate::ohttp::log_host(networks, &endpoint.host)
             ))
         })?;
-        Ok(TrackedConnection::plain(LwdClient::new(channel.into())))
+        Ok(TrackedConnection::plain(channel.into()))
     }
 }
 
@@ -635,9 +635,19 @@ pub(crate) async fn connect_via_tracked(
     purpose: ConnPurpose,
 ) -> Result<TrackedConnection, SlipstreamError> {
     if crate::ohttp::relay_for(networks, &endpoint.host).is_none() {
-        return connect_via(networks, endpoint, tor, purpose)
-            .await
-            .map(TrackedConnection::plain);
+        // `connect_via`'s policy for a host that is not an OHTTP gateway, keeping the tracked
+        // connection, and with it the transport, that `connect_via` reduces to a bare client.
+        return match (tor, route(purpose, false)) {
+            (Some(t), Some(mode)) => t.connect(networks, mode, endpoint).await,
+            _ => {
+                retry_transient(
+                    || grpc::connect_tracked(networks, endpoint, purpose != ConnPurpose::BulkFetch),
+                    DIRECT_CONNECT_ATTEMPTS,
+                    direct_connect_backoff,
+                )
+                .await
+            }
+        };
     }
     if let Some(tor) = tor {
         return tor
@@ -1006,11 +1016,11 @@ mod tests {
         // Opens a connection without any network: a lazy channel, counted.
         let open = || {
             opens.set(opens.get() + 1);
-            std::future::ready(Ok(TrackedConnection::plain(LwdClient::new(
+            std::future::ready(Ok(TrackedConnection::plain(
                 TonicEndpoint::from_static("http://shared-connection.invalid")
                     .connect_lazy()
                     .into(),
-            ))))
+            )))
         };
 
         // An earlier session opened the endpoint's shared connection under the example
