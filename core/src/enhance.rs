@@ -863,56 +863,107 @@ const PQ_HISTORY_MAX_ROUNDS_PER_PASS: usize = 500;
 /// allows for: far more than any wallet's receiver takes part in, block after block.
 const PQ_HISTORY_MAX_TXS_PER_BLOCK: usize = 100;
 
-/// Most transactions accepted in the reply to one post-quantum history request. A reply that
-/// goes past it fails the request when the transaction past the cap arrives: no more of the
-/// reply is read, nothing is stored and nothing is notified, so the wallet asks again later.
+/// Most transactions accepted in the reply to a post-quantum history request for a window of
+/// more than one block. A reply that goes past it is not stored and not recorded: the window
+/// is asked again in halves (see [`apply_address_request`]) until a reply fits. A window of one
+/// block has no transaction limit, only the byte limits of [`PqReplyLimits`], because it cannot
+/// be split further and a payer can put any number of transactions into one block.
 ///
 /// One request covers one window of at most `NU7_DEFAULT_TX_EXPIRY_DELTA + 1` = 121 blocks
-/// (every post-quantum fetch is at or after NU8), so the cap is
-/// [`PQ_HISTORY_MAX_TXS_PER_BLOCK`] transactions in every one of them: 12,100, far above what
-/// an honest server returns for one receiver. It bounds the work a server that is not honest
-/// can cause per request; [`in_storage_order`] is linear in it.
+/// (every post-quantum fetch is at or after NU8), so the limit is
+/// [`PQ_HISTORY_MAX_TXS_PER_BLOCK`] transactions in every one of them: 12,100, far above what a
+/// receiver takes part in over a window of ordinary use. It bounds the work a server that is not
+/// honest can cause per request; [`in_storage_order`] is linear in it.
 // `u32` to `usize` is lossless on every target Slipstream builds for (32 and 64 bits).
 const PQ_HISTORY_MAX_TXS_PER_REQUEST: usize =
     PQ_HISTORY_MAX_TXS_PER_BLOCK * (NU7_DEFAULT_TX_EXPIRY_DELTA as usize + 1);
 
-/// Most bytes of transactions accepted in the reply to one post-quantum history request, all
-/// of them together. A reply that goes past it fails the request when the transaction past the
-/// budget arrives, as [`PQ_HISTORY_MAX_TXS_PER_REQUEST`] does.
+/// The most one post-quantum history reply may deliver, for a window of `n` blocks:
 ///
-/// Every transaction of an honest reply was mined in one of the request's blocks: at most
-/// `NU7_DEFAULT_TX_EXPIRY_DELTA + 1` = 121 of them (every post-quantum fetch is at or after
-/// NU8), none larger than `MAX_BLOCK_BYTES` (2,000,000 bytes, the consensus `MAX_BLOCK_SIZE`).
-/// So an honest server sends at most 121 × 2,000,000 = 242,000,000 bytes, even for a receiver
-/// that takes part in every transaction of every block in the window. Without the budget, the
-/// transaction cap and the size of one transaction together would still let a server send
-/// 12,100 transactions of up to 2,000,000 bytes each, about 24 GB, all held in memory before
-/// anything is stored.
-// `u32` to `usize` is lossless on every target Slipstream builds for (32 and 64 bits).
-const PQ_HISTORY_MAX_BYTES_PER_REQUEST: usize =
-    MAX_BLOCK_BYTES * (NU7_DEFAULT_TX_EXPIRY_DELTA as usize + 1);
-
-/// The most one post-quantum history reply may deliver. The transaction that goes past any of
-/// them fails the request with [`SlipstreamError::MisbehavingServer`] as it arrives: no more of
-/// the reply is read, nothing is stored and nothing is notified, so the wallet asks again later.
+/// - `transactions` transactions when `n > 1`, and no count limit when `n == 1`. A reply that
+///   goes past the count limit is not read further, nothing of it is stored and the window is
+///   asked again in halves ([`PqReplyOverflow::Transactions`]).
+/// - `transaction_bytes` bytes in any one transaction.
+/// - `bytes_per_block × n` bytes of transactions in all.
+///
+/// A reply that goes past a byte limit fails the request with
+/// [`SlipstreamError::MisbehavingServer`] as the transaction arrives: no more of the reply is
+/// read, nothing is stored and nothing is notified, so the wallet asks again later.
+///
+/// Every transaction of an honest reply was mined in one of the window's blocks, so none is
+/// larger than `MAX_BLOCK_BYTES` (2,000,000 bytes, the consensus `MAX_BLOCK_SIZE`) and all of
+/// them together fit in `n` full blocks: at most 242,000,000 bytes for 121 blocks. Without the
+/// total, the count limit and the size of one transaction together would still let a server
+/// send 12,100 transactions of up to 2,000,000 bytes each, about 24 GB, all held in memory
+/// before anything is stored.
 #[derive(Clone, Copy, Debug)]
 struct PqReplyLimits {
-    /// Transactions in the reply.
+    /// Transactions in the reply to a window of more than one block.
     transactions: usize,
+    /// Bytes of any one transaction.
+    transaction_bytes: usize,
+    /// Bytes of all the reply's transactions together, for each block of the window.
+    bytes_per_block: usize,
+}
+
+/// How many transactions the reply to one window may hold.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PqWindowTransactions {
+    /// At most this many.
+    AtMost(usize),
+    /// Any number that the byte limits allow: the window is a single block.
+    BoundedByBytes,
+}
+
+/// The limits of the reply to one window of blocks, from [`PqReplyLimits::for_window`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PqWindowBudget {
+    /// Transactions in the reply.
+    transactions: PqWindowTransactions,
     /// Bytes of any one transaction.
     transaction_bytes: usize,
     /// Bytes of all the reply's transactions together.
     total_bytes: usize,
 }
 
+impl PqReplyLimits {
+    /// The limits of the reply to a request over `blocks` blocks.
+    fn for_window(self, blocks: u32) -> PqWindowBudget {
+        let transactions = if blocks > 1 {
+            PqWindowTransactions::AtMost(self.transactions)
+        } else {
+            PqWindowTransactions::BoundedByBytes
+        };
+        // The conversion cannot fail on the 32 and 64 bit targets Slipstream builds for, and
+        // saturating keeps a failure on a smaller target from panicking. A saturated product
+        // only loosens the total, which no honest window comes near.
+        let blocks = usize::try_from(blocks).unwrap_or(usize::MAX);
+        PqWindowBudget {
+            transactions,
+            transaction_bytes: self.transaction_bytes,
+            total_bytes: self.bytes_per_block.saturating_mul(blocks),
+        }
+    }
+}
+
 /// The limits of every post-quantum history reply. No transaction can be larger than
 /// `MAX_BLOCK_BYTES`, which zcash_protocol documents as the largest block and so the largest
-/// transaction within one (the consensus `MAX_BLOCK_SIZE`).
+/// transaction within one (the consensus `MAX_BLOCK_SIZE`), and a window of `n` blocks holds at
+/// most `n` blocks of transactions.
 const PQ_HISTORY_REPLY_LIMITS: PqReplyLimits = PqReplyLimits {
     transactions: PQ_HISTORY_MAX_TXS_PER_REQUEST,
     transaction_bytes: MAX_BLOCK_BYTES,
-    total_bytes: PQ_HISTORY_MAX_BYTES_PER_REQUEST,
+    bytes_per_block: MAX_BLOCK_BYTES,
 };
+
+/// The limit a refused post-quantum history transaction went past.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PqReplyOverflow {
+    /// The count limit of a window of more than one block: the window is split.
+    Transactions,
+    /// A byte limit: the server is misbehaving.
+    Bytes,
+}
 
 /// What a post-quantum history reply has delivered so far.
 #[derive(Debug, Default)]
@@ -921,23 +972,32 @@ struct PqReplyReceived {
     transactions: usize,
     /// Bytes of the transactions received, together.
     bytes: usize,
+    /// The limit that [`Self::take`] refused a transaction for, if it did.
+    overflow: Option<PqReplyOverflow>,
 }
 
 impl PqReplyReceived {
     /// Takes the reply's next transaction, `raw`, or refuses it with
-    /// [`SlipstreamError::MisbehavingServer`] when it goes past one of `limits`.
+    /// [`SlipstreamError::MisbehavingServer`] when it goes past one limit of `budget`, and
+    /// records which in `overflow`. The count limit is checked first: a window that goes past it
+    /// is asked again in halves, and the byte limits apply to the reply to each half.
     fn take(
         &mut self,
         raw: RawTransaction,
-        limits: PqReplyLimits,
+        budget: PqWindowBudget,
     ) -> Result<RawTransaction, SlipstreamError> {
         let size = raw.data.len();
         self.transactions = self.transactions.saturating_add(1);
         self.bytes = self.bytes.saturating_add(size);
-        if self.transactions > limits.transactions
-            || size > limits.transaction_bytes
-            || self.bytes > limits.total_bytes
-        {
+        let over_count = match budget.transactions {
+            PqWindowTransactions::AtMost(most) => self.transactions > most,
+            PqWindowTransactions::BoundedByBytes => false,
+        };
+        if over_count {
+            self.overflow = Some(PqReplyOverflow::Transactions);
+            Err(SlipstreamError::MisbehavingServer)
+        } else if size > budget.transaction_bytes || self.bytes > budget.total_bytes {
+            self.overflow = Some(PqReplyOverflow::Bytes);
             Err(SlipstreamError::MisbehavingServer)
         } else {
             Ok(raw)
@@ -1427,6 +1487,32 @@ fn address_request_range_end(
     Ok(Some(block_range_end))
 }
 
+/// The `GetTaddressTxids` filter for `address` over `[start, end)`.
+///
+/// Mirrors `BlockEnhancer.swift:124-171`: the range is `[start, end - 1]` inclusive, because
+/// lightwalletd's `GetTaddressTxids` takes a closed range while `end` is exclusive per the
+/// `TransactionsInvolvingAddress` contract.
+fn address_filter(
+    address: String,
+    start: BlockHeight,
+    end: BlockHeight,
+) -> TransparentAddressBlockFilter {
+    TransparentAddressBlockFilter {
+        address,
+        range: Some(BlockRange {
+            start: Some(BlockId {
+                height: u64::from(start),
+                hash: vec![],
+            }),
+            end: Some(BlockId {
+                height: u64::from(end).saturating_sub(1),
+                hash: vec![],
+            }),
+            pool_types: vec![],
+        }),
+    }
+}
+
 /// Handle one `TransactionsInvolvingAddress` request.
 ///
 /// Mirrors `BlockEnhancer.swift:124-171` skip-guards and streaming logic:
@@ -1438,9 +1524,15 @@ fn address_request_range_end(
 ///    and apply `decrypt_and_store_transaction` for each returned tx, honoring
 ///    `tx_status_filter` (Mined-only / Mempool-only skip per Swift lines 160-163). A
 ///    post-quantum receiver's reply must stay within `pq_limits` ([`PqReplyLimits`]), and its
-///    transactions are stored in [`in_storage_order`].
-/// 5. On success: call `notify_address_checked` with `block_range_end - 1` so the wallet
-///    advances its check watermark. A failed stream or store returns before it.
+///    transactions are stored in [`in_storage_order`]. A post-quantum reply over the count
+///    limit for a window of more than one block is dropped unread and the first half of the
+///    window is asked for instead, again and again until a reply fits; a reply over a byte
+///    limit fails with [`SlipstreamError::MisbehavingServer`].
+/// 5. On success: call `notify_address_checked` with `end - 1`, where `end` is the end of the
+///    window the reply that fit covers (`block_range_end`, or less when the window was split,
+///    in which case the request is narrowed to match), so the wallet advances its check
+///    watermark through that window and asks for the rest next. A failed stream or store
+///    returns before it.
 ///
 /// The skip guards (1-3) run in [`address_request_range_end`], before the caller opens a
 /// connection; this function serves a request that passed them (4-5) with the address
@@ -1459,38 +1551,74 @@ async fn apply_address_request(
     stats: &mut EnhanceStats,
     progress: Option<&Progress>,
 ) -> Result<(), SlipstreamError> {
-    // Build the gRPC filter: range is [start, end - 1] inclusive
-    // (lightwalletd's GetTaddressTxids takes a closed range; block_range_end is exclusive
-    // per the TransactionsInvolvingAddress contract, matching Swift's `blockRangeEnd - 1`).
-    let start_height = u64::from(tia.block_range_start());
-    let end_height = u64::from(block_range_end).saturating_sub(1);
-
-    let filter = TransparentAddressBlockFilter {
-        address,
-        range: Some(BlockRange {
-            start: Some(BlockId {
-                height: start_height,
-                hash: vec![],
-            }),
-            end: Some(BlockId {
-                height: end_height,
-                hash: vec![],
-            }),
-            pool_types: vec![],
-        }),
-    };
-
-    let raw_txs = match tia.address() {
+    let start = tia.block_range_start();
+    let raw_txs;
+    let mut tia = tia;
+    let mut block_range_end = block_range_end;
+    match tia.address() {
         TransparentReceiver::PqP2sh(_) => {
-            let mut received = PqReplyReceived::default();
-            grpc::get_taddress_txids_checked(client, filter, progress, |raw| {
-                received.take(raw, pq_limits)
-            })
-            .await
+            // A reply over the count limit splits the window: nothing of it is kept, and the
+            // first half is asked for. Each pass of the loop halves a window of more than one
+            // block, so it ends after at most 7 requests for a window of 121 blocks.
+            let mut window_end = block_range_end;
+            let fetched = loop {
+                let blocks = u32::from(window_end).saturating_sub(u32::from(start));
+                let budget = pq_limits.for_window(blocks);
+                let mut received = PqReplyReceived::default();
+                let result = grpc::get_taddress_txids_checked(
+                    client,
+                    address_filter(address.clone(), start, window_end),
+                    progress,
+                    |raw| received.take(raw, budget),
+                )
+                .await;
+                if result.is_err()
+                    && received.overflow == Some(PqReplyOverflow::Transactions)
+                    && blocks > 1
+                {
+                    let piece = std::cmp::max(1, blocks / 2);
+                    // `piece < blocks`, so the sum is below `window_end` and cannot overflow.
+                    window_end = start + piece;
+                    debug!(
+                        blocks,
+                        piece, "post-quantum history window over the transaction limit, splitting"
+                    );
+                    continue;
+                }
+                break result;
+            };
+            raw_txs = fetched;
+            if window_end != block_range_end {
+                // The wallet records the request that was asked, so it is rebuilt with the
+                // narrower end, with the other fields as the wallet issued them.
+                let narrowed = TransactionDataRequest::transactions_involving_address(
+                    tia.address(),
+                    start,
+                    Some(window_end),
+                    tia.request_at(),
+                    tia.tx_status_filter().clone(),
+                    tia.output_status_filter().clone(),
+                );
+                let TransactionDataRequest::TransactionsInvolvingAddress(narrowed) = narrowed
+                else {
+                    return Err(SlipstreamError::Wallet(
+                        "narrowed address request is not an address request".into(),
+                    ));
+                };
+                tia = narrowed;
+                block_range_end = window_end;
+            }
         }
-        TransparentReceiver::Legacy(_) => grpc::get_taddress_txids(client, filter, progress).await,
+        TransparentReceiver::Legacy(_) => {
+            raw_txs = grpc::get_taddress_txids(
+                client,
+                address_filter(address, start, block_range_end),
+                progress,
+            )
+            .await;
+        }
     }
-    .map_err(|e| {
+    let raw_txs = raw_txs.map_err(|e| {
         if e.counts_as_unreachable() {
             SlipstreamError::Wallet(format!("get_taddress_txids: {e}"))
         } else {
@@ -1502,7 +1630,6 @@ async fn apply_address_request(
     }
 
     let tx_status_filter = tia.tx_status_filter().clone();
-    let block_range_end_for_notify = block_range_end;
 
     let mut fetched = Vec::with_capacity(raw_txs.len());
     // By value: each raw transaction is dropped once parsed, so the raw and the parsed reply are
@@ -1550,7 +1677,7 @@ async fn apply_address_request(
     // Notify the wallet backend that the address check has completed.
     // as_of_height = block_range_end - 1 per the TransactionDataRequest contract.
     let as_of = BlockHeight::from_u32(
-        u32::try_from(u64::from(block_range_end_for_notify).saturating_sub(1)).unwrap_or(u32::MAX),
+        u32::try_from(u64::from(block_range_end).saturating_sub(1)).unwrap_or(u32::MAX),
     );
     session
         .db_mut()
@@ -2150,15 +2277,12 @@ mod tests {
         response
     }
 
-    /// Fetches `request`, under `limits`, from a server that answers with one transaction of
-    /// zero bytes for each of `sizes`, of that many bytes.
-    async fn fetch_from_a_server_of(
-        session: &mut WalletSession,
+    /// The reply of a server that answers with one transaction of zero bytes for each of
+    /// `sizes`, of that many bytes, for `request`.
+    fn reply_of(
         request: &TransactionsInvolvingAddress,
         sizes: &[usize],
-        limits: PqReplyLimits,
-    ) -> SlipstreamError {
-        let network = crate::network::SlipstreamNetwork::MAIN;
+    ) -> http::Response<tonic::body::Body> {
         let messages: Vec<Vec<u8>> = sizes
             .iter()
             .map(|&size| {
@@ -2169,8 +2293,20 @@ mod tests {
                 .encode_to_vec()
             })
             .collect();
-        let (transport, _) = grpc::fixture_transport(stream_reply(&messages), false).await;
-        apply_address_request(
+        stream_reply(&messages)
+    }
+
+    /// Fetches `request`, under `limits`, from a server that answers with `replies` in turn,
+    /// and returns the outcome with the paths of the requests the server saw.
+    async fn fetch_replies(
+        session: &mut WalletSession,
+        request: &TransactionsInvolvingAddress,
+        replies: Vec<http::Response<tonic::body::Body>>,
+        limits: PqReplyLimits,
+    ) -> (Result<(), SlipstreamError>, grpc::SeenPaths) {
+        let network = crate::network::SlipstreamNetwork::MAIN;
+        let (transport, seen) = grpc::fixture_transport_replies(replies, false).await;
+        let outcome = apply_address_request(
             session,
             &mut LwdClient::new(transport),
             &network,
@@ -2183,21 +2319,100 @@ mod tests {
             &mut EnhanceStats::default(),
             None,
         )
-        .await
-        .expect_err("empty transactions do not parse")
+        .await;
+        (outcome, seen)
     }
 
-    /// A post-quantum history reply over the cap fails the request as soon as the transaction
-    /// past the cap arrives, and nothing is notified: the wallet issues the request again. A
-    /// reply at the cap is read in full (and here fails later, on its first empty transaction).
+    /// Fetches `request`, under `limits`, from a server that answers with one transaction of
+    /// zero bytes for each of `sizes`, of that many bytes.
+    async fn fetch_from_a_server_of(
+        session: &mut WalletSession,
+        request: &TransactionsInvolvingAddress,
+        sizes: &[usize],
+        limits: PqReplyLimits,
+    ) -> SlipstreamError {
+        fetch_replies(session, request, vec![reply_of(request, sizes)], limits)
+            .await
+            .0
+            .expect_err("empty transactions do not parse")
+    }
+
+    /// A post-quantum history reply over the count limit for a window of several blocks is
+    /// dropped as soon as the transaction past the limit arrives, and the first half of the
+    /// window is asked for instead. The half that fits is stored and recorded: the wallet's next
+    /// request starts where the half ended.
     #[tokio::test]
-    async fn an_over_cap_post_quantum_reply_fails_without_notify() {
+    async fn a_busy_window_is_asked_again_in_halves_and_the_piece_that_fits_is_recorded() {
         let dir = tempfile::tempdir().expect("tempdir");
         let nu8 = mainnet_nu8();
         let mut session = pq_wallet(&dir, nu8 + 10, nu8 + 100);
         let request = pq_request(&mut session).expect("the receiver's history is due");
 
-        let over = fetch_from_a_server_of(
+        let (outcome, seen) = fetch_replies(
+            &mut session,
+            &request,
+            vec![
+                reply_of(&request, &vec![0; PQ_HISTORY_MAX_TXS_PER_REQUEST + 1]),
+                stream_reply(&[]),
+            ],
+            PQ_HISTORY_REPLY_LIMITS,
+        )
+        .await;
+        outcome.expect("the half that fits is stored");
+        assert_eq!(
+            *seen.lock().expect("the fixture's record"),
+            [GET_TADDRESS_TXIDS, GET_TADDRESS_TXIDS]
+        );
+        // The window is 91 blocks, so the first half is 45.
+        assert_eq!(
+            pq_request(&mut session).map(|next| next.block_range_start()),
+            Some(request.block_range_start() + 45),
+            "the half was recorded"
+        );
+    }
+
+    /// A window that keeps overflowing is halved down to one block, whose reply is read in full
+    /// (here it fails later, on its first empty transaction): the request fails, nothing is
+    /// recorded.
+    #[tokio::test]
+    async fn a_busy_window_halves_down_to_one_block() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let nu8 = mainnet_nu8();
+        let mut session = pq_wallet(&dir, nu8 + 10, nu8 + 13);
+        let request = pq_request(&mut session).expect("the receiver's history is due");
+        let busy = || reply_of(&request, &vec![0; PQ_HISTORY_MAX_TXS_PER_REQUEST + 1]);
+
+        // 4 blocks, then 2, then 1.
+        let (outcome, seen) = fetch_replies(
+            &mut session,
+            &request,
+            vec![busy(), busy(), busy()],
+            PQ_HISTORY_REPLY_LIMITS,
+        )
+        .await;
+        let error = outcome.expect_err("empty transactions do not parse");
+        assert!(
+            matches!(error, SlipstreamError::Wallet(_)),
+            "the one block was read in full: {error}"
+        );
+        assert_eq!(seen.lock().expect("the fixture's record").len(), 3);
+        assert_eq!(
+            pq_request(&mut session).as_ref(),
+            Some(&request),
+            "nothing was notified"
+        );
+    }
+
+    /// A one-block window has no transaction limit: a payer can put any number of transactions
+    /// in one block, so the reply is read in full.
+    #[tokio::test]
+    async fn a_packed_single_block_is_read_in_full() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let block = mainnet_nu8() + 10;
+        let mut session = pq_wallet(&dir, block, block);
+        let request = pq_request(&mut session).expect("the receiver's history is due");
+
+        let error = fetch_from_a_server_of(
             &mut session,
             &request,
             &vec![0; PQ_HISTORY_MAX_TXS_PER_REQUEST + 1],
@@ -2205,25 +2420,35 @@ mod tests {
         )
         .await;
         assert!(
-            matches!(over, SlipstreamError::MisbehavingServer),
-            "over the cap: {over}"
+            matches!(error, SlipstreamError::Wallet(_)),
+            "the reply is read and parsed: {error}"
+        );
+    }
+
+    /// A one-block window holds one block of transactions: a reply of more bytes fails the
+    /// request, and nothing is notified.
+    #[tokio::test]
+    async fn a_one_block_reply_over_its_byte_budget_fails_without_notify() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let block = mainnet_nu8() + 10;
+        let mut session = pq_wallet(&dir, block, block);
+        let request = pq_request(&mut session).expect("the receiver's history is due");
+
+        let error = fetch_from_a_server_of(
+            &mut session,
+            &request,
+            &[1_000_001, 1_000_000],
+            PQ_HISTORY_REPLY_LIMITS,
+        )
+        .await;
+        assert!(
+            matches!(error, SlipstreamError::MisbehavingServer),
+            "over one block of bytes: {error}"
         );
         assert_eq!(
             pq_request(&mut session).as_ref(),
             Some(&request),
             "nothing was notified"
-        );
-
-        let at = fetch_from_a_server_of(
-            &mut session,
-            &request,
-            &vec![0; PQ_HISTORY_MAX_TXS_PER_REQUEST],
-            PQ_HISTORY_REPLY_LIMITS,
-        )
-        .await;
-        assert!(
-            matches!(at, SlipstreamError::Wallet(_)),
-            "at the cap the reply is read and parsed: {at}"
         );
     }
 
@@ -2447,23 +2672,39 @@ mod tests {
         );
     }
 
+    /// The limits of a window: a window of one block has no count limit, and the byte total is
+    /// one block of bytes for each block of the window.
+    #[test]
+    fn a_window_budget_scales_with_its_blocks() {
+        assert_eq!(PQ_HISTORY_REPLY_LIMITS.bytes_per_block, 2_000_000);
+        let window = PQ_HISTORY_REPLY_LIMITS.for_window(121);
+        assert_eq!(window.total_bytes, 242_000_000);
+        assert_eq!(window.transactions, PqWindowTransactions::AtMost(12_100));
+        let block = PQ_HISTORY_REPLY_LIMITS.for_window(1);
+        assert_eq!(block.total_bytes, 2_000_000);
+        assert_eq!(block.transactions, PqWindowTransactions::BoundedByBytes);
+        // No window, however large, panics.
+        let _ = PQ_HISTORY_REPLY_LIMITS.for_window(u32::MAX);
+        let _ = PQ_HISTORY_REPLY_LIMITS.for_window(0);
+    }
+
     /// A post-quantum history reply whose transactions together go past the byte budget fails
     /// the request as soon as the transaction past it arrives, and nothing is notified. A reply
     /// at the budget is read in full (and here fails later, on its first transaction). The test
-    /// sends a small reply under a small budget, and pins the real budget: 121 full blocks.
+    /// uses a small budget per block: the window is 91 blocks, `nu8 + 10` through `nu8 + 100`.
     #[tokio::test]
     async fn an_over_budget_post_quantum_reply_fails_without_notify() {
-        assert_eq!(PQ_HISTORY_REPLY_LIMITS.total_bytes, 242_000_000);
         let dir = tempfile::tempdir().expect("tempdir");
         let nu8 = mainnet_nu8();
         let mut session = pq_wallet(&dir, nu8 + 10, nu8 + 100);
         let request = pq_request(&mut session).expect("the receiver's history is due");
         let limits = PqReplyLimits {
-            total_bytes: 3_000,
+            bytes_per_block: 30,
             ..PQ_HISTORY_REPLY_LIMITS
         };
 
-        let over = fetch_from_a_server_of(&mut session, &request, &[1_000; 4], limits).await;
+        // 91 blocks of 30 bytes hold 2,730 bytes.
+        let over = fetch_from_a_server_of(&mut session, &request, &[1_000; 3], limits).await;
         assert!(
             matches!(over, SlipstreamError::MisbehavingServer),
             "over the budget: {over}"
@@ -2474,7 +2715,7 @@ mod tests {
             "nothing was notified"
         );
 
-        let at = fetch_from_a_server_of(&mut session, &request, &[1_000; 3], limits).await;
+        let at = fetch_from_a_server_of(&mut session, &request, &[910; 3], limits).await;
         assert!(
             matches!(at, SlipstreamError::Wallet(_)),
             "at the budget the reply is read and parsed: {at}"

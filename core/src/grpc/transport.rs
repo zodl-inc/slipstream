@@ -287,6 +287,45 @@ pub(crate) mod tests {
         (transport, seen)
     }
 
+    /// The paths of the requests a fixture server answered, in order.
+    pub(crate) type SeenPaths = Arc<Mutex<Vec<String>>>;
+
+    /// A transport to an in-memory HTTP/2 server that answers each request with the next of
+    /// `responses`, in order. A request after the last one is a test failure.
+    pub(crate) async fn fixture_transport_replies(
+        responses: Vec<Response<Body>>,
+        local: bool,
+    ) -> (LwdTransport, SeenPaths) {
+        let (send, receive) = tokio::io::duplex(64 * 1024);
+        let responses = Arc::new(Mutex::new(std::collections::VecDeque::from(responses)));
+        let seen = SeenPaths::default();
+        let record = Arc::clone(&seen);
+        tokio::spawn(async move {
+            let handler = hyper::service::service_fn(move |request: Request<_>| {
+                record.lock().unwrap().push(request.uri().path().to_owned());
+                let response = responses
+                    .lock()
+                    .unwrap()
+                    .pop_front()
+                    .expect("a request beyond the fixture's responses");
+                async move { Ok::<_, Infallible>(response) }
+            });
+            let _ = hyper::server::conn::http2::Builder::new(TokioExecutor::new())
+                .serve_connection(TokioIo::new(receive), handler)
+                .await;
+        });
+        let channel = tonic::transport::Endpoint::from_static("http://local-fixture.invalid")
+            .connect_with_connector(Pipe(Some(send)))
+            .await
+            .unwrap();
+        let transport = if local {
+            LwdTransport::local_bridge(channel)
+        } else {
+            channel.into()
+        };
+        (transport, seen)
+    }
+
     async fn client(response: Response<Body>, local: bool) -> LwdClient {
         LwdClient::new(fixture_transport(response, local).await.0)
     }
