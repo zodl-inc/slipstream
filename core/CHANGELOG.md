@@ -61,6 +61,9 @@ workspace.
 
 ### Changed
 
+- Slipstream now fetches post-quantum transparent history from servers that advertise support
+  (lightwallet-protocol `pqTransparentSupport`), completes history before NU8 locally, and skips
+  (counted) otherwise.
 - Slipstream now builds on librustzcash 3479db43, and its wallet facades answer the two new
   wallet-trait methods for post-quantum spending (`get_pq_receiver_for_index` and
   `register_pq_spending_key`): the sparse facade forwards both to the wallet database, and the
@@ -115,9 +118,8 @@ workspace.
   `get_transparent_receiver_accounts`, `get_transparent_address_metadata`, `schedule_next_check`,
   `mark_transparent_addresses_exposed`) and carries post-quantum P2SH receivers as well.
   `refresh_utxos` asks lightwalletd for the UTXOs of the P2PKH and P2SH receivers only, as
-  upstream's `sync` does, and enhancement skips a `TransactionsInvolvingAddress` request for a
-  post-quantum P2SH receiver (counted in `EnhanceStats::skipped`): neither has an address
-  lightwalletd can be queried with. The wallet db asks only for P2PKH and P2SH receivers today.
+  upstream's `sync` does. Enhancement serves a post-quantum receiver's history requests as
+  described above.
 - UTXOs that `refresh_utxos` stores through `put_received_transparent_utxo` are now queued by
   librustzcash for enhancement and spend detection (zcash/librustzcash#3227). Upgrading an existing
   wallet database runs a one-time backfill of that queue.

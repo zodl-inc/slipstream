@@ -294,10 +294,11 @@ pub(crate) struct TrackedConnection {
     /// The transport `client` was built over, for calls whose reply the generated client cannot
     /// decode. `None` when the connection was built from a bare client.
     #[cfg_attr(
-        not(test),
+        not(any(test, feature = "zcash_client_sqlite")),
         expect(
             dead_code,
-            reason = "read only by `pq_transparent_support`, which enhancement does not call yet"
+            reason = "read only by `pq_transparent_support`, which only enhancement (sqlite \
+                      backend) calls"
         )
     )]
     transport: Option<LwdTransport>,
@@ -379,8 +380,11 @@ impl TrackedConnection {
     /// one built from a bare client outside an OHTTP scope, cannot ask; its server counts as
     /// [`PqTransparentSupport::Unsupported`].
     #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "enhancement does not read the flag yet")
+        not(any(test, feature = "zcash_client_sqlite")),
+        expect(
+            dead_code,
+            reason = "only enhancement, which needs the sqlite backend, reads the flag"
+        )
     )]
     pub(crate) async fn pq_transparent_support(
         &self,
