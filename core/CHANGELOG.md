@@ -70,9 +70,11 @@ workspace.
   support at most once. The public `enhance::run_enhancement` and
   `enhance::run_enhancement_isolated` take a bare client, which cannot read the support outside
   an OHTTP connection's scope: there they never fetch post-quantum history and count its requests
-  as skipped. A post-quantum history reply to a window of more than one block that holds more than
-  12,100 transactions is dropped as soon as the transaction past that count arrives, and the first
-  half of the window is asked for instead, again and again until a reply fits. That reply is
+  as skipped. A post-quantum history request runs to the chain tip, so each fetch asks for its
+  first 121 blocks at most, and records that window; the wallet's next request, in the next round
+  or pass, continues where the window ended. A post-quantum history reply to a window of more
+  than one block that holds more than 12,100 transactions is dropped as soon as the transaction
+  past that count arrives, and the first half of the window is asked for instead, again and again until a reply fits. That reply is
   stored and the wallet records the half it covers, so a busy receiver's history advances one
   piece at a time. A window of one block has no transaction count limit. A post-quantum history
   reply fails the enhancement run with `SlipstreamError::MisbehavingServer`, and nothing of it is

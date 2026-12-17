@@ -828,15 +828,26 @@ fn effective_range_end(
 
 /// Post-quantum history rounds that one enhancement pass serves at most.
 ///
-/// Each round serves one 121-block slice of each account's post-quantum address (the ZIP 333
-/// window is 1), so 500 rounds cover about 60,500 blocks, about 52 days of chain, per pass, as
-/// Android's per-address cap does. Requests left over are served on the next pass.
+/// Each round fetches at most [`PQ_HISTORY_MAX_WINDOW_BLOCKS`] = 121 blocks of each account's
+/// post-quantum address (the ZIP 333 window is 1), so 500 rounds cover about 60,500 blocks,
+/// about 52 days of chain, per pass, as Android's per-address cap does. Requests left over are
+/// served on the next pass.
 ///
 /// A round counts here when it fetched at least one post-quantum history request. Such a
 /// round lets the request loop run on past [`MAX_ROUNDS_WITHOUT_PQ_HISTORY`], but those extra
 /// rounds serve post-quantum history requests only: transaction fetches and legacy address
 /// checks keep their bound of [`MAX_ROUNDS_WITHOUT_PQ_HISTORY`] rounds per pass.
 const PQ_HISTORY_MAX_ROUNDS_PER_PASS: usize = 500;
+
+/// Most blocks one post-quantum history fetch asks for: `NU7_DEFAULT_TX_EXPIRY_DELTA + 1` = 121.
+///
+/// librustzcash issues a receiver's history request from its first unchecked height to the
+/// chain tip (zcash/librustzcash#3735), which after a long time offline spans many thousands of
+/// blocks. [`apply_address_request`] fetches only the request's first
+/// `PQ_HISTORY_MAX_WINDOW_BLOCKS` blocks and records that piece, and the wallet's next request
+/// starts where the piece ended. That keeps every reply within the limits of
+/// [`PQ_HISTORY_REPLY_LIMITS`] for 121 blocks.
+const PQ_HISTORY_MAX_WINDOW_BLOCKS: u32 = NU7_DEFAULT_TX_EXPIRY_DELTA + 1;
 
 /// Transactions per block of one receiver's history that [`PQ_HISTORY_MAX_TXS_PER_REQUEST`]
 /// allows for: far more than any wallet's receiver takes part in, block after block.
@@ -848,14 +859,13 @@ const PQ_HISTORY_MAX_TXS_PER_BLOCK: usize = 100;
 /// block has no transaction limit, only the byte limits of [`PqReplyLimits`], because it cannot
 /// be split further and a payer can put any number of transactions into one block.
 ///
-/// One request covers one window of at most `NU7_DEFAULT_TX_EXPIRY_DELTA + 1` = 121 blocks
-/// (every post-quantum fetch is at or after NU8), so the limit is
-/// [`PQ_HISTORY_MAX_TXS_PER_BLOCK`] transactions in every one of them: 12,100, far above what a
-/// receiver takes part in over a window of ordinary use. It bounds the work a server that is not
-/// honest can cause per request; [`in_storage_order`] is linear in it.
+/// One fetch covers one window of at most [`PQ_HISTORY_MAX_WINDOW_BLOCKS`] = 121 blocks, so the
+/// limit is [`PQ_HISTORY_MAX_TXS_PER_BLOCK`] transactions in every one of them: 12,100, far
+/// above what a receiver takes part in over a window of ordinary use. It bounds the work a
+/// server that is not honest can cause per fetch; [`in_storage_order`] is linear in it.
 // `u32` to `usize` is lossless on every target Slipstream builds for (32 and 64 bits).
 const PQ_HISTORY_MAX_TXS_PER_REQUEST: usize =
-    PQ_HISTORY_MAX_TXS_PER_BLOCK * (NU7_DEFAULT_TX_EXPIRY_DELTA as usize + 1);
+    PQ_HISTORY_MAX_TXS_PER_BLOCK * PQ_HISTORY_MAX_WINDOW_BLOCKS as usize;
 
 /// Bytes charged to a reply's byte budget for every post-quantum history transaction at least,
 /// whatever its length and whether or not a filter later drops it. No transaction format mined
@@ -879,7 +889,8 @@ const PQ_HISTORY_MIN_TRANSACTION_BYTES: usize = 20;
 ///
 /// Every transaction of an honest reply was mined in one of the window's blocks, so none is
 /// larger than `MAX_BLOCK_BYTES` (2,000,000 bytes, the consensus `MAX_BLOCK_SIZE`) and all of
-/// them together fit in `n` full blocks: at most 242,000,000 bytes for 121 blocks. Without the
+/// them together fit in `n` full blocks: at most 242,000,000 bytes for the 121 blocks that one
+/// fetch asks for at most ([`PQ_HISTORY_MAX_WINDOW_BLOCKS`]). Without the
 /// total, the count limit and the size of one transaction together would still let a server
 /// send 12,100 transactions of up to 2,000,000 bytes each, about 24 GB, all held in memory
 /// before anything is stored.
@@ -1388,15 +1399,19 @@ fn address_filter(
 /// 4. Otherwise: stream `GetTaddressTxids` over `[block_range_start, block_range_end - 1]`
 ///    and apply `decrypt_and_store_transaction` for each returned tx, honoring
 ///    `tx_status_filter` (Mined-only / Mempool-only skip per Swift lines 160-163). A
-///    post-quantum receiver's reply must stay within `pq_limits` ([`PqReplyLimits`]), and its
-///    transactions are stored in [`in_storage_order`]. A post-quantum reply over the count
+///    post-quantum receiver's request is fetched over its first
+///    [`PQ_HISTORY_MAX_WINDOW_BLOCKS`] blocks at most, its reply must stay within `pq_limits`
+///    ([`PqReplyLimits`]), and its transactions are stored in [`in_storage_order`]. A
+///    post-quantum reply over the count
 ///    limit for a window of more than one block is dropped unread and the first half of the
 ///    window is asked for instead, again and again until a reply fits; a reply over a byte
 ///    limit fails with [`SlipstreamError::MisbehavingServer`].
 /// 5. On success: call `notify_address_checked` with `end - 1`, where `end` is the end of the
-///    window the reply that fit covers (`block_range_end`, or less when the window was split,
-///    in which case the request is narrowed to match), so the wallet advances its check
-///    watermark through that window and asks for the rest next. A failed stream or store
+///    window the reply that fit covers (`block_range_end`, or less when the window was capped or
+///    split, in which case the request is narrowed to match), so the wallet advances its check
+///    watermark through that window and asks for the rest next. librustzcash accepts the
+///    narrowed request: it records a receiver's history through the notified height when the
+///    request starts at its first unchecked height. A failed stream or store
 ///    returns before it.
 ///
 /// The skip guards (1-3) run in [`address_request_range_end`], before the caller opens a
@@ -1422,10 +1437,17 @@ async fn apply_address_request(
     let mut block_range_end = block_range_end;
     match tia.address() {
         TransparentReceiver::PqP2sh(_) => {
+            // The request runs to the chain tip, so only its first piece is fetched and recorded:
+            // the wallet's next request continues from where the piece ends.
+            let mut window_end = std::cmp::min(
+                block_range_end,
+                BlockHeight::from_u32(
+                    u32::from(start).saturating_add(PQ_HISTORY_MAX_WINDOW_BLOCKS),
+                ),
+            );
             // A reply over the count limit splits the window: nothing of it is kept, and the
             // first half is asked for. Each pass of the loop halves a window of more than one
             // block, so it ends after at most 7 requests for a window of 121 blocks.
-            let mut window_end = block_range_end;
             let fetched = loop {
                 let blocks = u32::from(window_end).saturating_sub(u32::from(start));
                 let budget = pq_limits.for_window(blocks);
@@ -2208,6 +2230,108 @@ mod tests {
             pq_request(&mut session).map(|next| next.block_range_start()),
             Some(request.block_range_start() + 45),
             "the half was recorded"
+        );
+    }
+
+    /// A request that runs far past [`PQ_HISTORY_MAX_WINDOW_BLOCKS`] blocks, as librustzcash
+    /// issues one after a long time offline, is fetched over its first 121 blocks only, and
+    /// that piece is recorded: the wallet's next request starts where the piece ended.
+    #[tokio::test]
+    async fn a_long_request_fetches_and_records_only_its_first_window() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let nu8 = mainnet_nu8();
+        let mut session = pq_wallet(&dir, nu8 + 10, nu8 + 1_000);
+        let request = pq_request(&mut session).expect("the receiver's history is due");
+        assert_eq!(
+            request.block_range_end(),
+            Some(nu8 + 1_001),
+            "the request runs to the chain tip"
+        );
+
+        let (outcome, seen, asked) = fetch_replies(
+            &mut session,
+            &request,
+            vec![stream_reply(&[])],
+            PQ_HISTORY_REPLY_LIMITS,
+        )
+        .await;
+        outcome.expect("the first window is stored");
+        assert_eq!(
+            *seen.lock().expect("the fixture's record"),
+            [GET_TADDRESS_TXIDS]
+        );
+        let first = u64::from(nu8 + 10);
+        assert_eq!(asked, [(first, first + 120)], "the first 121 blocks only");
+        assert_eq!(
+            pq_request(&mut session).map(|next| next.block_range_start()),
+            Some(request.block_range_start() + PQ_HISTORY_MAX_WINDOW_BLOCKS),
+            "the first window was recorded"
+        );
+    }
+
+    /// One pass catches a long request up window after window: each round fetches and records
+    /// the next 121 blocks at most, from where the previous round's window ended, until the
+    /// chain tip is checked.
+    #[tokio::test]
+    async fn a_long_request_continues_round_after_round() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let nu8 = mainnet_nu8();
+        let mut session = pq_wallet(&dir, nu8 + 10, nu8 + 300);
+
+        let replies = (0..3).map(|_| stream_reply(&[])).collect();
+        let (transport, seen, bodies) = grpc::fixture_transport_requests(replies, false).await;
+        let mut connection = LazyConnection::new(move || {
+            std::future::ready(Ok(TrackedConnection::plain(transport.clone())))
+        });
+        let mut support = Advertises::new(PqTransparentSupport::Supported);
+        run_enhancement_pass(
+            &mut session,
+            &mut connection,
+            &mut support,
+            &StoppedClock(SystemTime::now()),
+            crate::network::SlipstreamNetwork::MAIN,
+            None,
+            &mut HashSet::new(),
+            &mut None,
+            None,
+        )
+        .await
+        .expect("the server serves the history");
+
+        assert_eq!(
+            *seen.lock().expect("the fixture's record"),
+            [GET_TADDRESS_TXIDS, GET_TADDRESS_TXIDS, GET_TADDRESS_TXIDS]
+        );
+        let asked: Vec<(u64, u64)> = bodies
+            .lock()
+            .expect("the fixture's record")
+            .iter()
+            .map(|body| {
+                let range = TransparentAddressBlockFilter::decode(&body[..])
+                    .expect("a filter")
+                    .range
+                    .expect("a range");
+                (
+                    range.start.expect("a start").height,
+                    range.end.expect("an end").height,
+                )
+            })
+            .collect();
+        // 291 blocks: two full windows of 121 blocks, then the last 49.
+        let first = u64::from(nu8 + 10);
+        assert_eq!(
+            asked,
+            [
+                (first, first + 120),
+                (first + 121, first + 241),
+                (first + 242, first + 290)
+            ],
+            "each round continues where the previous window ended"
+        );
+        assert_eq!(
+            pq_request(&mut session),
+            None,
+            "the history is checked through the chain tip"
         );
     }
 
