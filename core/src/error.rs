@@ -59,9 +59,10 @@ pub enum SlipstreamError {
 
     /// The server's answers to the refresh of unspent post-quantum coins (`GetAddressUtxos` for
     /// post-quantum lookup addresses) broke the request they answered, in the way
-    /// [`UtxoRefreshFault`] names. Nothing of the offending answer is stored. Like
+    /// [`UtxoRefreshFault`] names, or the host has stored more receivers beyond the watch window
+    /// than the round limit allows. Nothing of an offending answer is stored. Like
     /// [`Self::MisbehavingServer`], not transient and never counted as unreachable.
-    #[error("misbehaving server (unspent coin refresh): {0}")]
+    #[error("unspent coin refresh failed: {0}")]
     UtxoRefresh(UtxoRefreshFault),
 
     /// The OHTTP gateway refused this operation by policy (an inner 403). Not a sign that the
@@ -251,7 +252,8 @@ pub enum UtxoRefreshFault {
     #[error("a coin with an out-of-range field")]
     MalformedCoin,
     /// The coins of each answer made the wallet watch post-quantum receivers it had not asked
-    /// about yet, for more rounds than the refresh of one account sends.
+    /// about yet, for more rounds than the refresh of one account sends: the host has stored
+    /// receivers far beyond the watch window. Everything of the earlier rounds is stored.
     #[error("the watched post-quantum receivers kept growing past the round limit")]
     WatchWindowKeptGrowing,
 }
@@ -567,7 +569,7 @@ mod tests {
         assert!(!fault.is_transient());
         assert_eq!(
             fault.to_string(),
-            "misbehaving server (unspent coin refresh): a coin mined below the requested start \
+            "unspent coin refresh failed: a coin mined below the requested start \
              height"
         );
     }

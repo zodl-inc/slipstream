@@ -16,9 +16,10 @@
 
 //! The server's post-quantum transparent support, read from its `GetLightdInfo` reply.
 
-use zcash_client_backend::proto::service::LightdInfo;
+use tonic::Code;
+use zcash_client_backend::proto::service::{Empty, LightdInfo};
 
-use super::LwdClient;
+use super::{LwdClient, status_err, unary_outcome, with_rpc_client};
 use crate::error::SlipstreamError;
 
 /// Whether a light wallet server serves post-quantum transparent coins and history: address RPCs
@@ -46,12 +47,23 @@ impl From<&LightdInfo> for PqTransparentSupport {
 
 /// Asks the server behind `client` for its post-quantum transparent support: its `GetLightdInfo`
 /// reply, sent as [`super::get_lightd_info`] sends it (over a fresh pipe through the OHTTP
-/// factory in scope, else over `client`).
+/// factory in scope, else over `client`). A server that does not implement `GetLightdInfo`
+/// answers [`PqTransparentSupport::Unsupported`], as `zcash_client_backend`'s `sync::run`
+/// reads it; every other failed request is an error.
 pub(crate) async fn pq_transparent_support(
     client: &mut LwdClient,
 ) -> Result<PqTransparentSupport, SlipstreamError> {
-    let info = super::get_lightd_info(client).await?;
-    Ok(PqTransparentSupport::from(&info))
+    const CONTEXT: &str = "get_lightd_info";
+    with_rpc_client(client, async |client| {
+        match unary_outcome(CONTEXT, client.get_lightd_info(Empty {})).await? {
+            Ok(reply) => Ok(PqTransparentSupport::from(&reply.into_inner())),
+            Err(status) if status.code() == Code::Unimplemented => {
+                Ok(PqTransparentSupport::Unsupported)
+            }
+            Err(status) => Err(status_err(CONTEXT, status)),
+        }
+    })
+    .await
 }
 
 #[cfg(test)]
@@ -60,13 +72,13 @@ mod tests {
     use zcash_client_backend::proto::service::LightdInfo;
 
     use super::PqTransparentSupport;
-    use crate::grpc::{
-        LwdClient, TrackedConnection,
-        transport::tests::{fixture_transport, grpc_reply},
+    use crate::{
+        error::SlipstreamError,
+        grpc::{
+            LwdClient, TrackedConnection,
+            transport::tests::{GET_LIGHTD_INFO, fixture_transport, grpc_reply, grpc_status_reply},
+        },
     };
-
-    /// The path of the `GetLightdInfo` request.
-    const GET_LIGHTD_INFO: &str = "/cash.z.wallet.sdk.rpc.CompactTxStreamer/GetLightdInfo";
 
     /// Field 19 (`pqTransparentSupport`, a varint) set to true, as a v0.7.0 server encodes it.
     /// Protobuf merges concatenated encodings of one message, so these bytes after the encoded
@@ -149,5 +161,36 @@ mod tests {
             seen.lock().expect("not poisoned").as_deref(),
             Some(GET_LIGHTD_INFO)
         );
+    }
+
+    /// A server that does not implement `GetLightdInfo` serves no post-quantum coins, as
+    /// `zcash_client_backend`'s sync reads it.
+    #[tokio::test]
+    async fn an_unimplemented_lightd_info_reads_as_unsupported() {
+        let (transport, seen) = fixture_transport(grpc_status_reply("12"), false).await;
+        let support = super::pq_transparent_support(&mut LwdClient::new(transport))
+            .await
+            .expect("the refusal reads as an answer");
+        assert_eq!(support, PqTransparentSupport::Unsupported);
+        assert_eq!(
+            seen.lock().expect("not poisoned").as_deref(),
+            Some(GET_LIGHTD_INFO)
+        );
+    }
+
+    /// Any other refusal still fails the request, as a transport error.
+    #[tokio::test]
+    async fn another_failed_lightd_info_is_still_an_error() {
+        // 14 is unavailable, 13 internal.
+        for status in ["14", "13"] {
+            let (transport, _) = fixture_transport(grpc_status_reply(status), false).await;
+            let error = super::pq_transparent_support(&mut LwdClient::new(transport))
+                .await
+                .expect_err("the refusal fails the request");
+            assert!(
+                matches!(error, SlipstreamError::Transport(_)),
+                "{status}: {error:?}"
+            );
+        }
     }
 }

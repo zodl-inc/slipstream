@@ -1609,6 +1609,7 @@ mod tests {
     use zcash_protocol::consensus::{NetworkUpgrade, Parameters};
 
     use super::*;
+    use crate::grpc::{GET_LIGHTD_INFO, lightd_info};
 
     #[test]
     fn enhance_stats_default_is_zero() {
@@ -2576,17 +2577,6 @@ mod tests {
             None,
             "so is the first, once the pass has moved away from it"
         );
-    }
-
-    const GET_LIGHTD_INFO: &str = "/cash.z.wallet.sdk.rpc.CompactTxStreamer/GetLightdInfo";
-
-    /// A `GetLightdInfo` reply that advertises post-quantum transparent support or not.
-    fn lightd_info(supported: bool) -> http::Response<tonic::body::Body> {
-        let info = zcash_client_backend::proto::service::LightdInfo {
-            pq_transparent_support: supported,
-            ..Default::default()
-        };
-        stream_reply(&[info.encode_to_vec()])
     }
 
     /// With Tor on, the public isolated entry point runs over the connection its isolated

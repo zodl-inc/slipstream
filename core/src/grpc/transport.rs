@@ -367,6 +367,29 @@ pub(crate) mod tests {
         response
     }
 
+    /// A gRPC reply that ends at once with `status`, a `grpc-status` code such as `"12"`
+    /// (unimplemented), as a server that refuses the call answers.
+    pub(crate) fn grpc_status_reply(status: &'static str) -> Response<Body> {
+        let mut response = Response::new(Body::empty());
+        let headers = response.headers_mut();
+        headers.insert("content-type", HeaderValue::from_static("application/grpc"));
+        headers.insert("grpc-status", HeaderValue::from_static(status));
+        response
+    }
+
+    /// The path of the `GetLightdInfo` request.
+    pub(crate) const GET_LIGHTD_INFO: &str =
+        "/cash.z.wallet.sdk.rpc.CompactTxStreamer/GetLightdInfo";
+
+    /// A `GetLightdInfo` reply that advertises post-quantum transparent support or not.
+    pub(crate) fn lightd_info(supported: bool) -> Response<Body> {
+        let info = zcash_client_backend::proto::service::LightdInfo {
+            pq_transparent_support: supported,
+            ..Default::default()
+        };
+        grpc_reply(&[prost::Message::encode_to_vec(&info)])
+    }
+
     async fn client(response: Response<Body>, local: bool) -> LwdClient {
         LwdClient::new(fixture_transport(response, local).await.0)
     }

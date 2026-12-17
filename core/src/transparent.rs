@@ -14,26 +14,28 @@
 //
 // Commercial licensing: see COMMERCIAL-LICENSE.md.
 
-//! Transparent UTXO refresh: port of `zcash_client_backend::sync::refresh_utxos`
-//! (registry `zcash_client_backend-0.22.0/src/sync.rs` lines 475-534 for the
-//! per-account function, lines 108-121 for the per-account driver loop).
+//! Transparent UTXO refresh: port of `zcash_client_backend::sync::refresh_utxos` (registry
+//! `zcash_client_backend-0.26.0/src/sync.rs`, `refresh_utxos` at lines 507-561 for the
+//! per-account function, with the per-account driver loop in `running` at lines 132-138).
 //!
 //! Adaptations vs upstream:
-//! - Error type: upstream `Error::MisbehavingServer` → `SlipstreamError::MisbehavingServer`;
-//!   upstream `Error::Wallet(...)` → `SlipstreamError::Wallet(format!(...))`.
+//! - Error type: upstream `Error::MisbehavingServer` → `SlipstreamError::MisbehavingServer` for
+//!   the legacy coins; the post-quantum answers' faults are not `MisbehavingServer` but
+//!   `SlipstreamError::UtxoRefresh` with the [`UtxoRefreshFault`] that names the broken rule.
+//!   Upstream `Error::Wallet(...)` → `SlipstreamError::Wallet(format!(...))`.
 //! - gRPC: upstream calls `client.get_address_utxos_stream(request)` directly; we call
 //!   `grpc::get_address_utxos(client, addresses, start_height, progress)` which wraps the same
 //!   streaming call (T3.1 wrapper from grpc.rs).
 //! - Network/params: upstream takes a generic `params: &P`; we use `session.network`
 //!   (the same `Network` type from `zcash_protocol::consensus`).
-//! - The driver loop (sync.rs:108-121) is inlined into `refresh_utxos` here because
+//! - The driver loop (`running` upstream) is inlined into `refresh_utxos` here because
 //!   our function owns the entire per-account pass including get_account_ids.
 //! - `put_received_transparent_utxo` returns a `UtxoRef` on success (not `()`); we
-//!   map it to `()` via `.map(|_| ())` exactly as upstream sync.rs:534.
+//!   map it to `()` via `.map(|_| ())` as upstream's `refresh_utxos` does.
 //!
 //! The refresh of post-quantum (PQ) receivers follows `zcash_client_backend` 0.26.0
-//! (`sync.rs` `refresh_utxo_queries` and `decode_utxo`), whose functions are private, with one
-//! difference: it never asks for coins below NU8 activation, and asks nothing on a network where
+//! (`sync.rs` `refresh_utxo_queries` at line 563 and `decode_utxo` at line 598), whose functions
+//! are private, with one difference: it never asks for coins below NU8 activation, and asks nothing on a network where
 //! NU8 does not activate, as no PQ coin exists there.
 
 use std::collections::HashSet;
@@ -70,11 +72,12 @@ use crate::{
 /// The most rounds of post-quantum queries that the refresh of one account sends.
 ///
 /// Each round after the first asks about the receivers that the coins stored in the round before
-/// made the wallet watch. The wallet watches only receivers the host has provisioned, and the
-/// host provisions them up to the end of the watch window, so a refresh normally needs one or
-/// two rounds. The limit keeps a server whose answers keep the window growing from holding the
-/// refresh in the loop: past it the refresh fails with
-/// [`UtxoRefreshFault::WatchWindowKeptGrowing`].
+/// made the wallet watch. The wallet watches only receivers the host has stored, up to the end
+/// of the watch window, and each round must add a stored receiver not yet asked about, so a
+/// refresh normally needs one or two rounds and a server alone cannot keep the loop going. The
+/// limit bounds the rounds when the host has stored receivers far beyond the window: past it the
+/// refresh fails with [`UtxoRefreshFault::WatchWindowKeptGrowing`], every earlier round is
+/// stored, and the next pass continues.
 const PQ_REFRESH_MAX_ROUNDS: u32 = 32;
 
 /// Counters from one `refresh_utxos` call.
@@ -243,18 +246,17 @@ fn decode_pq_coin<AccountId>(
 
 /// Refresh transparent UTXOs for all accounts in the wallet.
 ///
-/// Mirrors `zcash_client_backend::sync::refresh_utxos` (sync.rs:475-534) and the
-/// per-account driver loop (sync.rs:108-121). Must run BEFORE the shielded scan loop
-/// per upstream ordering (sync.rs comment at line 108-110: "We do this before we
-/// perform any shielded scanning, to ensure that we discover any UTXOs between the
-/// old fully-scanned height and the current chain tip.").
+/// Mirrors `zcash_client_backend::sync::refresh_utxos` and the per-account driver loop in its
+/// `running` (0.26.0 `sync.rs`). Must run BEFORE the shielded scan loop, as upstream orders it:
+/// upstream's comment in `running` says it does this "to ensure that we discover any UTXOs
+/// between the old fully-scanned height and the current chain tip".
 ///
 /// Per account:
-/// 1. `db.utxo_query_height(account_id)` — start height (sync.rs:113-115).
-/// 2. `db.get_transparent_receivers(account_id, true, true)` — address set (sync.rs:493).
+/// 1. `db.utxo_query_height(account_id)` — start height of the legacy request.
+/// 2. `db.get_transparent_receivers(account_id, true, true)` — address set.
 /// 3. `grpc::get_address_utxos` — fetch UTXOs from lightwalletd.
 /// 4. For each reply: `WalletTransparentOutput::from_parts(OutPoint::new(...), TxOut::new(...), Some(height))`
-///    then `db.put_received_transparent_utxo(&output)` (sync.rs:511-535).
+///    then `db.put_received_transparent_utxo(&output)`.
 /// 5. The coins of the post-quantum receivers the account watches, from the later of its
 ///    birthday and NU8 activation, on a server that serves them; with each answer that makes
 ///    the wallet watch more receivers, those in one more round.
@@ -293,7 +295,7 @@ async fn refresh_with_support(
         .get_account_ids()
         .map_err(|e| SlipstreamError::wallet("get_account_ids", &e))?;
 
-    // Per-account driver loop — mirrors sync.rs:112-121.
+    // Per-account driver loop — mirrors the one in upstream's `running`.
     for account_id in account_ids {
         refresh_legacy_utxos(session, client, progress, account_id, &mut stats).await?;
         refresh_pq_coins(
@@ -321,7 +323,7 @@ async fn refresh_legacy_utxos(
     account_id: <Db as WalletRead>::AccountId,
     stats: &mut TransparentStats,
 ) -> Result<(), SlipstreamError> {
-    // sync.rs:113-115: start height from utxo_query_height.
+    // Start height from utxo_query_height, as upstream's `refresh_utxos` reads it.
     let start_height = session
         .db_mut()
         .utxo_query_height(account_id)
@@ -329,7 +331,7 @@ async fn refresh_legacy_utxos(
 
     info!(?account_id, %start_height, "refreshing UTXOs");
 
-    // sync.rs:492-497: collect transparent receiver addresses.
+    // Collect transparent receiver addresses, as upstream's `refresh_utxo_queries` does.
     // get_transparent_receivers(account_id, include_change=true, include_standalone=true)
     // exactly as upstream. Only the P2PKH/P2SH receivers are refreshed here; the
     // post-quantum P2SH receivers it also returns are refreshed by `refresh_pq_coins`, by their
@@ -342,7 +344,7 @@ async fn refresh_legacy_utxos(
         .filter_map(|receiver| receiver.legacy().map(|addr| addr.encode(&session.network)))
         .collect();
 
-    // sync.rs:502: skip if no transparent receivers.
+    // Skip if no transparent receivers (upstream's `refresh_utxo_queries` sends no request then).
     if addresses.is_empty() {
         info!(
             ?account_id,
@@ -352,7 +354,7 @@ async fn refresh_legacy_utxos(
     }
 
     // Fetch all UTXOs for these addresses from start_height.
-    // sync.rs:498: start_height.into() converts BlockHeight → u64.
+    // start_height.into() converts BlockHeight → u64, as in upstream's request.
     let replies = grpc::get_address_utxos(client, addresses, start_height.into(), progress).await?;
     // Liveness: each account's answer is progress, even one with no UTXOs (its stream ends
     // without a message, so the per-message stamps cannot cover it).
@@ -360,9 +362,10 @@ async fn refresh_legacy_utxos(
         p.touch();
     }
 
-    // sync.rs:511-537: construct WalletTransparentOutput and store each reply.
+    // Construct a WalletTransparentOutput from each reply and store it (upstream's `decode_utxo`
+    // and `put_received_transparent_utxo`).
     for reply in replies {
-        // sync.rs:512-519: OutPoint::new(txid_bytes, index).
+        // OutPoint::new(txid_bytes, index).
         let outpoint = OutPoint::new(
             reply
                 .txid
@@ -375,27 +378,29 @@ async fn refresh_legacy_utxos(
                 .map_err(|_| SlipstreamError::MisbehavingServer)?,
         );
 
-        // sync.rs:521-525: TxOut::new(Zatoshis, Script).
+        // TxOut::new(Zatoshis, Script).
         let txout = TxOut::new(
             Zatoshis::from_nonnegative_i64(reply.value_zat)
                 .map_err(|_| SlipstreamError::MisbehavingServer)?,
             Script(script::Code(reply.script)),
         );
 
-        // sync.rs:526-529: mined_height from reply.height.
+        // mined_height from reply.height.
         let mined_height = Some(
             BlockHeight::try_from(reply.height).map_err(|_| SlipstreamError::MisbehavingServer)?,
         );
 
-        // sync.rs:511-531: from_parts returns None if recipient address is unknown.
+        // from_parts returns None if recipient address is unknown.
         // [IW-1 SPIKE] the ironwood-era API adds optional recipient/funding
         // attribution params — `None` defers to the store's own address→account
-        // resolution (the pre-existing behavior of this ingest path).
+        // resolution (the pre-existing behavior of this ingest path). Upstream 0.26.0's
+        // `decode_utxo` passes the account and recipient and checks the start height and the
+        // address; this legacy path keeps its earlier, looser decoding.
         let output =
             WalletTransparentOutput::from_parts(outpoint, txout, mined_height, None, None, None)
                 .ok_or(SlipstreamError::MisbehavingServer)?;
 
-        // sync.rs:534-535: put and map UtxoRef → ().
+        // Put and map UtxoRef → ().
         session
             .db_mut()
             .put_received_transparent_utxo(&output)
@@ -503,7 +508,7 @@ mod tests {
     use prost::Message as _;
     use zcash_address::unified::{PqP2shReceiver, PqScheme};
     use zcash_client_backend::proto::service::{
-        GetAddressUtxosArg, GetAddressUtxosReply, LightdInfo, PqOutputData, TreeState,
+        GetAddressUtxosArg, GetAddressUtxosReply, PqOutputData, TreeState,
     };
     use zcash_keys::{address::Address, keys::transparent::pq::PqKeyIndex};
     use zcash_protocol::consensus::{NetworkType, NetworkUpgrade, Parameters};
@@ -511,16 +516,13 @@ mod tests {
     use super::*;
     use crate::{
         error::UtxoRefreshFault,
-        grpc::{fixture_transport_requests, grpc_reply},
+        grpc::{GET_LIGHTD_INFO, fixture_transport_requests, grpc_reply, lightd_info},
         network::{CustomActivations, SlipstreamNetwork},
     };
 
     /// The path of the `GetAddressUtxosStream` request.
     const GET_ADDRESS_UTXOS: &str =
         "/cash.z.wallet.sdk.rpc.CompactTxStreamer/GetAddressUtxosStream";
-
-    /// The path of the `GetLightdInfo` request.
-    const GET_LIGHTD_INFO: &str = "/cash.z.wallet.sdk.rpc.CompactTxStreamer/GetLightdInfo";
 
     /// The server the test refreshes run against, as the sync pass's support answer names it.
     fn server() -> Endpoint {
@@ -646,15 +648,6 @@ mod tests {
     fn coins(coins: &[GetAddressUtxosReply]) -> http::Response<tonic::body::Body> {
         let messages: Vec<Vec<u8>> = coins.iter().map(|coin| coin.encode_to_vec()).collect();
         grpc_reply(&messages)
-    }
-
-    /// A `GetLightdInfo` reply that advertises post-quantum transparent support or not.
-    fn lightd_info(supported: bool) -> http::Response<tonic::body::Body> {
-        let info = LightdInfo {
-            pq_transparent_support: supported,
-            ..LightdInfo::default()
-        };
-        grpc_reply(&[info.encode_to_vec()])
     }
 
     /// What one refresh did.
@@ -1013,5 +1006,98 @@ mod tests {
     async fn legacy_coin_in_a_pq_reply_is_rejected() {
         let error = rejection_of(|coin| coin.pq = None).await;
         assert_eq!(fault_of(error), UtxoRefreshFault::LegacyCoin);
+    }
+
+    /// A coin whose transaction id is 31 bytes long cannot be read.
+    #[tokio::test]
+    async fn pq_reply_with_malformed_txid_is_rejected() {
+        let error = rejection_of(|coin| coin.txid = vec![2; 31]).await;
+        assert_eq!(fault_of(error), UtxoRefreshFault::MalformedCoin);
+    }
+
+    /// A wallet of two accounts shares one support answer: the server is asked for its support
+    /// once, by the first account's refresh, and the second account's refresh reuses it and
+    /// queries its own post-quantum receivers.
+    #[tokio::test]
+    async fn accounts_share_one_support_answer() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let nu8 = mainnet_nu8();
+        let mut session = wallet(&dir, MAIN, nu8 + 10, nu8 + 100, &[receiver(3)]);
+        let first = account(&mut session);
+        let usk = zcash_keys::keys::UnifiedSpendingKey::from_seed(
+            &zcash_protocol::consensus::MAIN_NETWORK,
+            &[9u8; 32],
+            zip32::AccountId::ZERO,
+        )
+        .expect("a spending key");
+        let birthday = TreeState {
+            network: "main".into(),
+            height: u64::from(nu8 + 9),
+            hash: "0".repeat(64),
+            time: 1,
+            ..Default::default()
+        };
+        session
+            .import_account(&usk.to_unified_full_viewing_key(), birthday)
+            .expect("import the second account");
+        let second = session
+            .db_mut()
+            .get_account_ids()
+            .expect("accounts")
+            .into_iter()
+            .find(|id| *id != first)
+            .expect("two accounts");
+        session
+            .db_mut()
+            .store_pq_p2sh_receivers(second, PqKeyIndex::ZERO, &[receiver(4)])
+            .expect("provision the second account's receivers");
+        let second_receivers: HashSet<PqP2shReceiver> = session
+            .db_mut()
+            .get_transparent_receivers(second, true, true)
+            .expect("receivers")
+            .into_keys()
+            .filter_map(|receiver| receiver.pq_p2sh().copied())
+            .collect();
+        assert!(
+            !second_receivers.is_empty(),
+            "the second account watches post-quantum receivers"
+        );
+
+        // Replies are spare: each account's legacy request, the one support request, and each
+        // account's post-quantum request take the next reply, and the rest go unused.
+        let refreshed = refresh(
+            &mut session,
+            vec![
+                coins(&[]),
+                lightd_info(true),
+                coins(&[]),
+                coins(&[]),
+                coins(&[]),
+                coins(&[]),
+            ],
+            None,
+        )
+        .await;
+
+        let stats = refreshed.outcome.expect("the refresh succeeds");
+        assert_eq!(stats.accounts, 2);
+        let asked = refreshed
+            .paths
+            .iter()
+            .filter(|path| path.as_str() == GET_LIGHTD_INFO)
+            .count();
+        assert_eq!(asked, 1, "the support is asked once: {:?}", refreshed.paths);
+        assert_eq!(refreshed.support, Some(PqTransparentSupport::Supported));
+        let queried: HashSet<&String> = refreshed
+            .utxo_requests
+            .iter()
+            .flat_map(|request| &request.addresses)
+            .collect();
+        for receiver in second_receivers.iter().copied().chain([receiver(3)]) {
+            assert!(
+                queried.contains(&lookup(receiver)),
+                "a watched post-quantum receiver is queried"
+            );
+        }
     }
 }

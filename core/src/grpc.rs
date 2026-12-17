@@ -40,7 +40,8 @@ pub use transport::LwdTransport;
 pub(crate) use transport::tests::bridge_outcome_status;
 #[cfg(all(test, feature = "zcash_client_sqlite"))]
 pub(crate) use transport::tests::{
-    SeenPaths, fixture_transport, fixture_transport_requests, grpc_reply,
+    GET_LIGHTD_INFO, SeenPaths, fixture_transport, fixture_transport_requests, grpc_reply,
+    lightd_info,
 };
 
 /// Client returned by Slipstream connectors, preserving local OHTTP error provenance.
@@ -437,14 +438,26 @@ async fn with_unary_timeout<T>(
     context: &str,
     fut: impl std::future::Future<Output = Result<tonic::Response<T>, tonic::Status>>,
 ) -> Result<T, SlipstreamError> {
+    match unary_outcome(context, fut).await? {
+        Ok(resp) => Ok(resp.into_inner()),
+        Err(status) => Err(status_err(context, status)),
+    }
+}
+
+/// Awaits a unary gRPC call under [`UNARY_TIMEOUT`] and hands back the server's answer, a reply
+/// or a status, unmapped, for a caller that reads some statuses as answers. Only a timeout is an
+/// error here.
+async fn unary_outcome<T>(
+    context: &str,
+    fut: impl std::future::Future<Output = Result<tonic::Response<T>, tonic::Status>>,
+) -> Result<Result<tonic::Response<T>, tonic::Status>, SlipstreamError> {
     let health = OHTTP_STREAM_REQUEST
         .try_with(Clone::clone)
         .ok()
         .flatten()
         .or_else(unary_health_request);
     match tokio::time::timeout_at(request_deadline(&health, UNARY_TIMEOUT), fut).await {
-        Ok(Ok(resp)) => Ok(resp.into_inner()),
-        Ok(Err(status)) => Err(status_err(context, status)),
+        Ok(outcome) => Ok(outcome),
         Err(_) => {
             record_unary_deadline(&health);
             Err(SlipstreamError::Transport(format!(
