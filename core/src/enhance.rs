@@ -266,10 +266,11 @@ pub const ENHANCE_FETCH_CONCURRENCY: usize = 8;
 /// [`run_enhancement`], with every wallet-identifying call (each `GetTransaction`, each
 /// `GetTaddressTxids`) on its own isolated Tor circuit when `isolate` names the OHTTP
 /// configuration, the Tor client and the endpoint, so that the relay cannot link them to each
-/// other or to the sync traffic. `client` is used when `isolate` is `None` (Tor off).
+/// other or to the sync traffic. `client` is used only when `isolate` is `None` (Tor off).
 ///
-/// As with [`run_enhancement`], the server's post-quantum transparent support is read over
-/// `client` when a post-quantum history request first needs it.
+/// The server's post-quantum transparent support is read when a post-quantum history request
+/// first needs it: over `client` with Tor off, as in [`run_enhancement`], and with Tor on over an
+/// isolated Tor connection of its own, so that nothing of the run goes over `client`.
 pub async fn run_enhancement_isolated(
     session: &mut WalletSession,
     client: &mut LwdClient,
@@ -278,8 +279,14 @@ pub async fn run_enhancement_isolated(
     skipped_keys: &mut HashSet<String>,
     isolate: Option<(&Arc<OhttpNetworks>, &TorConn, &Endpoint)>,
 ) -> Result<EnhanceStats, SlipstreamError> {
-    let open = TrackedConnection::in_context(client.clone());
-    let mut client = LazyConnection::new(move || std::future::ready(Ok(open.clone())));
+    let mut client = entry_connection(
+        client,
+        isolate.map(|(networks, tor, endpoint)| {
+            move || -> ConnectFuture<'_> {
+                Box::pin(tor.connect_isolated_tracked(networks, endpoint))
+            }
+        }),
+    );
     run_enhancement_lazily_isolated(
         session,
         &mut client,
@@ -296,6 +303,27 @@ pub async fn run_enhancement_isolated(
 type ConnectFuture<'a> = std::pin::Pin<
     Box<dyn std::future::Future<Output = Result<TrackedConnection, SlipstreamError>> + Send + 'a>,
 >;
+
+/// The connection a public enhancement entry point runs its pass over, opened at the first
+/// request that needs it: with Tor off (`isolated` is `None`), the host's `client`, in the OHTTP
+/// factory scope this is called in; with Tor on, a connection `isolated` opens, so that nothing
+/// of the run goes over `client`.
+///
+/// With Tor on, the pass's own requests each open an isolated connection of their own, so the
+/// only request this connection serves is the server's post-quantum transparent support.
+fn entry_connection<'a>(
+    client: &LwdClient,
+    isolated: Option<impl FnMut() -> ConnectFuture<'a> + Send + 'a>,
+) -> LazyConnection<TrackedConnection, impl FnMut() -> ConnectFuture<'a> + Send + 'a> {
+    let open = TrackedConnection::in_context(client.clone());
+    let mut isolated = isolated;
+    LazyConnection::new(move || -> ConnectFuture<'a> {
+        match isolated.as_mut() {
+            Some(connect) => connect(),
+            None => Box::pin(std::future::ready(Ok(open.clone()))),
+        }
+    })
+}
 
 /// The connection the scan's interleaved enhancement and the scheduler's per-range
 /// enhancement each run over, opened on first use (see [`run_enhancement_lazily`]). What it
@@ -2547,6 +2575,74 @@ mod tests {
             *answers.for_server(&server("a")),
             None,
             "so is the first, once the pass has moved away from it"
+        );
+    }
+
+    const GET_LIGHTD_INFO: &str = "/cash.z.wallet.sdk.rpc.CompactTxStreamer/GetLightdInfo";
+
+    /// A `GetLightdInfo` reply that advertises post-quantum transparent support or not.
+    fn lightd_info(supported: bool) -> http::Response<tonic::body::Body> {
+        let info = zcash_client_backend::proto::service::LightdInfo {
+            pq_transparent_support: supported,
+            ..Default::default()
+        };
+        stream_reply(&[info.encode_to_vec()])
+    }
+
+    /// With Tor on, the public isolated entry point runs over the connection its isolated
+    /// connector opens: the server's post-quantum transparent support is asked there, and
+    /// nothing goes over the host's client.
+    #[tokio::test]
+    async fn an_isolated_entry_asks_the_support_over_its_isolated_connection() {
+        let (given, given_seen) = grpc::fixture_transport(lightd_info(false), false).await;
+        let (isolated, isolated_seen) = grpc::fixture_transport(lightd_info(true), false).await;
+        let mut connection = entry_connection(
+            &LwdClient::new(given),
+            Some(move || -> ConnectFuture<'static> {
+                Box::pin(std::future::ready(Ok(TrackedConnection::plain(
+                    isolated.clone(),
+                ))))
+            }),
+        );
+
+        let support = ServerAdvertisement
+            .pq_transparent_support(&mut connection)
+            .await
+            .expect("the isolated connection answers");
+
+        assert_eq!(support, PqTransparentSupport::Supported);
+        assert_eq!(
+            isolated_seen
+                .lock()
+                .expect("the fixture's record")
+                .as_deref(),
+            Some(GET_LIGHTD_INFO)
+        );
+        assert_eq!(
+            given_seen.lock().expect("the fixture's record").as_deref(),
+            None,
+            "nothing goes over the host's client"
+        );
+    }
+
+    /// With Tor off, the public entry point asks the support over the host's client.
+    #[tokio::test]
+    async fn a_direct_entry_asks_the_support_over_its_client() {
+        let (given, given_seen) = grpc::fixture_transport(lightd_info(true), false).await;
+        let mut connection = entry_connection(
+            &LwdClient::new(given),
+            None::<fn() -> ConnectFuture<'static>>,
+        );
+
+        let support = ServerAdvertisement
+            .pq_transparent_support(&mut connection)
+            .await
+            .expect("the client answers");
+
+        assert_eq!(support, PqTransparentSupport::Supported);
+        assert_eq!(
+            given_seen.lock().expect("the fixture's record").as_deref(),
+            Some(GET_LIGHTD_INFO)
         );
     }
 

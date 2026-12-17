@@ -255,7 +255,9 @@ fn decode_pq_coin<AccountId>(
 /// 3. `grpc::get_address_utxos` — fetch UTXOs from lightwalletd.
 /// 4. For each reply: `WalletTransparentOutput::from_parts(OutPoint::new(...), TxOut::new(...), Some(height))`
 ///    then `db.put_received_transparent_utxo(&output)` (sync.rs:511-535).
-/// 5. The coins of the post-quantum receivers the account watches ([`refresh_pq_coins`]).
+/// 5. The coins of the post-quantum receivers the account watches, from the later of its
+///    birthday and NU8 activation, on a server that serves them; with each answer that makes
+///    the wallet watch more receivers, those in one more round.
 ///
 /// `progress` is stamped for every UTXO received and again after each account's answer (an
 /// account with no UTXOs answers with an empty stream), so a wallet with many accounts on a
@@ -520,6 +522,15 @@ mod tests {
     /// The path of the `GetLightdInfo` request.
     const GET_LIGHTD_INFO: &str = "/cash.z.wallet.sdk.rpc.CompactTxStreamer/GetLightdInfo";
 
+    /// The server the test refreshes run against, as the sync pass's support answer names it.
+    fn server() -> Endpoint {
+        Endpoint {
+            host: "lightwalletd.invalid".into(),
+            port: 9067,
+            tls: true,
+        }
+    }
+
     /// The network of the test wallets, unless a test names another.
     const MAIN: SlipstreamNetwork = SlipstreamNetwork::MAIN;
 
@@ -654,6 +665,9 @@ mod tests {
         paths: Vec<String>,
         /// The arguments of the `GetAddressUtxos` requests, in order.
         utxo_requests: Vec<GetAddressUtxosArg>,
+        /// The server's post-quantum support as the sync pass's answer holds it afterwards, for
+        /// the pass's enhancement to reuse.
+        support: Option<PqTransparentSupport>,
     }
 
     /// Refreshes `session` against a server that answers with `replies` in turn, with the
@@ -661,11 +675,19 @@ mod tests {
     async fn refresh(
         session: &mut WalletSession,
         replies: Vec<http::Response<tonic::body::Body>>,
-        mut support: Option<PqTransparentSupport>,
+        support: Option<PqTransparentSupport>,
     ) -> Refreshed {
         let (transport, seen, bodies) = fixture_transport_requests(replies, false).await;
-        let outcome =
-            refresh_with_support(session, &mut LwdClient::new(transport), None, &mut support).await;
+        let mut answer = PqSupportAnswer::default();
+        *answer.for_server(&server()) = support;
+        let outcome = refresh_utxos(
+            session,
+            &mut LwdClient::new(transport),
+            None,
+            &mut answer,
+            &server(),
+        )
+        .await;
         let paths = seen.lock().expect("the fixture's record").clone();
         let bodies = bodies.lock().expect("the fixture's record").clone();
         let utxo_requests = paths
@@ -678,6 +700,7 @@ mod tests {
             outcome,
             paths,
             utxo_requests,
+            support: *answer.for_server(&server()),
         }
     }
 
@@ -767,6 +790,11 @@ mod tests {
             "the legacy request names no post-quantum receiver"
         );
         assert_eq!(stats.pq_coins(), 0);
+        assert_eq!(
+            refreshed.support,
+            Some(PqTransparentSupport::Unsupported),
+            "the answer is recorded for the pass's enhancement"
+        );
     }
 
     /// An account born before NU8 asks for its post-quantum coins from NU8, after asking the
@@ -794,6 +822,11 @@ mod tests {
         };
         assert_eq!(pq.addresses, [lookup(receiver(3))]);
         assert_eq!(pq.start_height, u64::from(nu8));
+        assert_eq!(
+            refreshed.support,
+            Some(PqTransparentSupport::Supported),
+            "the answer is recorded for the pass's enhancement"
+        );
     }
 
     /// An account born after NU8 asks for its post-quantum coins from its birthday; a support
@@ -838,6 +871,7 @@ mod tests {
 
         refreshed.outcome.expect("the refresh succeeds");
         assert_eq!(refreshed.paths, [GET_ADDRESS_UTXOS]);
+        assert_eq!(refreshed.support, None, "the server was not asked");
     }
 
     /// Storing a coin of a watched receiver makes the wallet watch the next provisioned one: the

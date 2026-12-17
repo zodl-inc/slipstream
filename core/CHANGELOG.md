@@ -67,9 +67,10 @@ workspace.
   an NU8 height (zcash/librustzcash#3735), so Slipstream neither completes history before NU8
   locally nor skips the history of a custom network (`SlipstreamNetwork::Custom`), whose NU8
   height it does not know: no such request reaches it. A sync pass asks its server for the
-  support at most once. The public `enhance::run_enhancement` and
-  `enhance::run_enhancement_isolated` ask the support over the client they are given. A
-  post-quantum history request runs to the chain tip, so each fetch asks for its
+  support at most once. The public `enhance::run_enhancement` asks the support
+  over the client it is given, and `enhance::run_enhancement_isolated` over that client with Tor
+  off and over an isolated Tor connection of its own with Tor on, so that with Tor on nothing goes
+  over the client. A post-quantum history request runs to the chain tip, so each fetch asks for its
   first 121 blocks at most, and records that window; the wallet's next request, in the next round
   or pass, continues where the window ended. A post-quantum history reply to a window of more
   than one block that holds more than 12,100 transactions is dropped as soon as the transaction
