@@ -1974,6 +1974,7 @@ mod tests {
             request,
             ConfirmationsPolicy::new_symmetrical(NonZeroU32::MIN, true),
             &zcash_client_backend::data_api::wallet::input_selection::SpendPolicy::default(),
+            zcash_client_backend::proposal::MaxTransactionSize::default(),
             None,
             None,
         )

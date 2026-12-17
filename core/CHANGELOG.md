@@ -119,16 +119,15 @@ workspace.
 - Direct TLS gRPC connects with hyper-util's `HttpConnector`, as tonic's own connector did: the
   addresses of a host are tried with IPv6 and IPv4 raced (happy eyeballs), so a host whose IPv6
   address does not answer is reached over IPv4.
-- Builds against unreleased librustzcash from git rev `6727ff87`, the `nu8-optimistic`
-  integration branch: librustzcash main at `3479db43` (zcash/librustzcash#2333, #3273 and NU8,
-  plus Arti 0.44 (#3507), the post-quantum P2SH receivers (ZIP 273) and the NU8 Sapling rules
-  (ZIP 219)) with the open NU8 wallet-support PRs #3703, #3705, #3706, #3710, #3712, #3715,
-  #3723, #3725, #3726, #3728, #3734, #3735, #3737, #3742 and #3744 merged on top. With it come
-  the released `orchard 0.17.0`, `sapling-crypto 0.10.0` and `zcash_script 0.7.1` from
-  crates.io, and `zcash_transparent 0.13.0`, `zcash_primitives 0.32.0`, `zcash_keys 0.18.0`,
-  `zcash_protocol 0.12.0` and `zcash_address 0.15.0` from the git rev. The sparse persistence lane follows
-  upstream's `put_blocks` checkpoint planning and anchor retention (#3273), so it writes the note
-  commitment tree checkpoints that upstream's `put_blocks` writes.
+- Builds against the librustzcash crates published on crates.io: `zcash_client_backend 0.26.0` and
+  `zcash_client_sqlite 0.24.0`, with the point releases of the lower crates they bring
+  (`zcash_keys 0.18.1`, `zcash_primitives 0.32.1`, `zcash_protocol 0.12.1`,
+  `zcash_transparent 0.13.1`, `zcash_address 0.15.1`), `pczt 0.11.0`, `zip321 0.11` and
+  `zcash_pool_migration 0.3.0`. The generation brings the spendability redesign, the NU8 wallet
+  rules, the post-quantum P2SH receivers (ZIP 273), the NU8 Sapling rules (ZIP 219) and Arti 0.44,
+  together with the released `orchard 0.17.0`, `sapling-crypto 0.10.0` and `zcash_script 0.7.1`.
+  The sparse persistence lane follows upstream's `put_blocks` checkpoint planning and anchor
+  retention, so it writes the note commitment tree checkpoints that upstream's `put_blocks` writes.
 - The sparse persistence facade forwards the transaction expiry that
   `reserve_next_n_ephemeral_addresses` now takes (ZIP 333 address windows; zcash/librustzcash#3578),
   so librustzcash releases an ephemeral address reservation whose transaction expired unmined.
