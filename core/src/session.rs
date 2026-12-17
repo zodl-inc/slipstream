@@ -1363,6 +1363,7 @@ mod tests {
             SlipstreamError::Wallet("local".into()),
             wallet_busy("database is locked"),
             SlipstreamError::MisbehavingServer,
+            SlipstreamError::UtxoRefresh(crate::error::UtxoRefreshFault::WatchWindowKeptGrowing),
             SlipstreamError::PolicyDenied("inner 403".into()),
             SlipstreamError::RateLimited("outer 429".into()),
             SlipstreamError::RequestTooLarge("outer 413".into()),

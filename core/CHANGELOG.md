@@ -68,9 +68,8 @@ workspace.
   locally nor skips the history of a custom network (`SlipstreamNetwork::Custom`), whose NU8
   height it does not know: no such request reaches it. A sync pass asks its server for the
   support at most once. The public `enhance::run_enhancement` and
-  `enhance::run_enhancement_isolated` take a bare client, which cannot read the support outside
-  an OHTTP connection's scope: there they never fetch post-quantum history and count its requests
-  as skipped. A post-quantum history request runs to the chain tip, so each fetch asks for its
+  `enhance::run_enhancement_isolated` ask the support over the client they are given. A
+  post-quantum history request runs to the chain tip, so each fetch asks for its
   first 121 blocks at most, and records that window; the wallet's next request, in the next round
   or pass, continues where the window ended. A post-quantum history reply to a window of more
   than one block that holds more than 12,100 transactions is dropped as soon as the transaction
@@ -84,6 +83,22 @@ workspace.
   bytes, so a reply to a one-block window is cut off at 100,000 transactions. It fails as soon as
   the transaction past the limit arrives. One sync pass serves up to 500 rounds of post-quantum
   history (about 60,500 blocks) and continues on the next pass.
+- Slipstream now refreshes the unspent coins of the post-quantum receivers the wallet watches,
+  on servers that support them, as `zcash_client_backend`'s own sync does, except that it never
+  asks for coins mined below NU8 activation and asks nothing on a network where NU8 does not
+  activate. The server's support is read from the standard `LightdInfo` field
+  `pq_transparent_support`, which `zcash_client_backend` now decodes; a sync pass asks it at most
+  once and its refresh and enhancement share the answer. When the coins stored make the wallet
+  watch more receivers, the refresh asks about those in one more round, up to 32 rounds per
+  account. `transparent::refresh_utxos` takes the sync pass's `enhance::PqSupportAnswer` and the
+  server's `config::Endpoint` after `progress`. A post-quantum answer holding a coin mined below
+  the requested height, a coin with a legacy script, post-quantum data of a format other than 0,
+  a legacy coin, a coin of a receiver that was not requested, or an address other than the
+  receiver's lookup address fails the refresh with the new
+  `SlipstreamError::UtxoRefresh(UtxoRefreshFault)`, and nothing of that answer is stored; a
+  refresh that needs a 33rd round fails with `UtxoRefreshFault::WatchWindowKeptGrowing`.
+  `TransparentStats::pq_coins()` counts the post-quantum coins among `utxos`; its field is
+  private, so `TransparentStats` can no longer be built with a struct literal outside the crate.
 - `scan::scan_chunks` and `scheduler::run_to_completion` take the sync pass's
   `enhance::PqSupportAnswer`, after `skipped_keys`.
 - The wallet facades answer the two new wallet-trait methods for post-quantum spending

@@ -230,10 +230,8 @@ pub struct EnhanceStats {
 /// once per pass and counted once in `stats.skipped`; duplicates across all
 /// interleaved/per-range/final runs are `debug!` only and do not increment the counter.
 ///
-/// `client` is a bare client, so the connection built from it keeps no transport of its own.
-/// Unless the call runs in an OHTTP connection's scope, the server's post-quantum transparent
-/// support cannot be read over it and counts as unsupported. The engine's own sync runs
-/// enhancement over its tracked connection instead.
+/// The server's post-quantum transparent support is read over `client`, in the OHTTP factory
+/// scope the call runs in, when a post-quantum history request first needs it.
 pub async fn run_enhancement(
     session: &mut WalletSession,
     client: &mut LwdClient,
@@ -270,9 +268,8 @@ pub const ENHANCE_FETCH_CONCURRENCY: usize = 8;
 /// configuration, the Tor client and the endpoint, so that the relay cannot link them to each
 /// other or to the sync traffic. `client` is used when `isolate` is `None` (Tor off).
 ///
-/// As with [`run_enhancement`], `client` is a bare client: unless the call runs in an OHTTP
-/// connection's scope, the server's post-quantum transparent support cannot be read over it and
-/// counts as unsupported.
+/// As with [`run_enhancement`], the server's post-quantum transparent support is read over
+/// `client` when a post-quantum history request first needs it.
 pub async fn run_enhancement_isolated(
     session: &mut WalletSession,
     client: &mut LwdClient,

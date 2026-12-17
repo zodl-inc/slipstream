@@ -344,6 +344,29 @@ pub(crate) mod tests {
         (transport, seen, bodies)
     }
 
+    /// A gRPC reply carrying `messages`, each an encoded message, then status OK: a unary reply
+    /// when it carries one message, a server-streaming reply of any length.
+    pub(crate) fn grpc_reply(messages: &[Vec<u8>]) -> Response<Body> {
+        let mut data = Vec::new();
+        for message in messages {
+            let length = u32::try_from(message.len()).expect("a small message");
+            data.push(0u8);
+            data.extend_from_slice(&length.to_be_bytes());
+            data.extend_from_slice(message);
+        }
+        let mut trailers = HeaderMap::new();
+        trailers.insert("grpc-status", HeaderValue::from_static("0"));
+        let frames = futures_util::stream::iter([
+            Ok::<_, Infallible>(Frame::data(Bytes::from(data))),
+            Ok(Frame::trailers(trailers)),
+        ]);
+        let mut response = Response::new(Body::new(StreamBody::new(frames)));
+        response
+            .headers_mut()
+            .insert("content-type", HeaderValue::from_static("application/grpc"));
+        response
+    }
+
     async fn client(response: Response<Body>, local: bool) -> LwdClient {
         LwdClient::new(fixture_transport(response, local).await.0)
     }

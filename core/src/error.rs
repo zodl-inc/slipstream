@@ -57,6 +57,13 @@ pub enum SlipstreamError {
     #[error("misbehaving server (invalid or out-of-range data in response)")]
     MisbehavingServer,
 
+    /// The server's answers to the refresh of unspent post-quantum coins (`GetAddressUtxos` for
+    /// post-quantum lookup addresses) broke the request they answered, in the way
+    /// [`UtxoRefreshFault`] names. Nothing of the offending answer is stored. Like
+    /// [`Self::MisbehavingServer`], not transient and never counted as unreachable.
+    #[error("misbehaving server (unspent coin refresh): {0}")]
+    UtxoRefresh(UtxoRefreshFault),
+
     /// The OHTTP gateway refused this operation by policy (an inner 403). Not a sign that the
     /// server is unreachable: not retried, and never counted towards `EndpointUnreachable`.
     #[error("policy denied: {0}")]
@@ -175,6 +182,7 @@ impl SlipstreamError {
     /// - `ScanContinuity`  → false     (internally handled by the reorg recovery arm)
     /// - `Discontinuity`   → false     (fetch continuity bug; retry would loop)
     /// - `MisbehavingServer` → false   (bad proto / decode error; not a transport transient)
+    /// - `UtxoRefresh`     → false     (the server's coins broke the refresh's request)
     /// - `PolicyDenied`    → false     (server policy refusal; not a transport issue)
     /// - `RateLimited`     → **true**  (back off and retry; not counted as unreachable)
     /// - `RequestTooLarge` → false     (the same request is refused again)
@@ -211,6 +219,41 @@ impl SlipstreamError {
     pub fn is_stop_for_wallet_change(&self) -> bool {
         matches!(self, SlipstreamError::StoppedForWalletChange)
     }
+}
+
+/// How a server's answers to the refresh of unspent post-quantum coins broke the request: the
+/// payload of [`SlipstreamError::UtxoRefresh`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum UtxoRefreshFault {
+    /// A coin was mined below the height the request asked for coins from.
+    #[error("a coin mined below the requested start height")]
+    BelowStartHeight,
+    /// A post-quantum coin came with a legacy `scriptPubKey`, which a post-quantum output never
+    /// has.
+    #[error("a post-quantum coin with a legacy script")]
+    PqCoinWithScript,
+    /// A post-quantum coin of an output format other than format 0, the only one defined.
+    #[error("a post-quantum coin of an unknown output format")]
+    UnknownPqFormat,
+    /// A legacy coin, one without post-quantum output data, answered a request for post-quantum
+    /// receivers only.
+    #[error("a legacy coin in answer to a post-quantum request")]
+    LegacyCoin,
+    /// A coin pays a receiver the request did not name.
+    #[error("a coin paid to a receiver that was not requested")]
+    UnrequestedRecipient,
+    /// A coin's address is not the lookup address of the receiver the coin pays.
+    #[error("a coin whose address is not its receiver's lookup address")]
+    AddressMismatch,
+    /// A coin's transaction id, output index, value, height, scheme or commitment is out of
+    /// range.
+    #[error("a coin with an out-of-range field")]
+    MalformedCoin,
+    /// The coins of each answer made the wallet watch post-quantum receivers it had not asked
+    /// about yet, for more rounds than the refresh of one account sends.
+    #[error("the watched post-quantum receivers kept growing past the round limit")]
+    WatchWindowKeptGrowing,
 }
 
 /// Which of SQLite's lock errors a wallet database operation failed with: its primary result
@@ -294,7 +337,7 @@ pub(crate) fn sqlite_busy(_err: &(dyn std::error::Error + 'static)) -> Option<Sq
 
 #[cfg(test)]
 mod tests {
-    use super::{SlipstreamError, SqliteLock, WalletBusy};
+    use super::{SlipstreamError, SqliteLock, UtxoRefreshFault, WalletBusy};
 
     /// The lock a `WalletBusy` carries, `None` for any other variant.
     fn lock_of(error: &SlipstreamError) -> Option<SqliteLock> {
@@ -519,6 +562,17 @@ mod tests {
     }
 
     #[test]
+    fn utxo_refresh_fault_is_not_transient() {
+        let fault = SlipstreamError::UtxoRefresh(UtxoRefreshFault::BelowStartHeight);
+        assert!(!fault.is_transient());
+        assert_eq!(
+            fault.to_string(),
+            "misbehaving server (unspent coin refresh): a coin mined below the requested start \
+             height"
+        );
+    }
+
+    #[test]
     fn stopped_is_not_transient() {
         assert!(!SlipstreamError::Stopped.is_transient());
     }
@@ -544,6 +598,10 @@ mod tests {
                 false,
             ),
             (SlipstreamError::MisbehavingServer, false),
+            (
+                SlipstreamError::UtxoRefresh(UtxoRefreshFault::UnrequestedRecipient),
+                false,
+            ),
             (SlipstreamError::PolicyDenied("inner 403".into()), false),
             (SlipstreamError::RateLimited("outer 429".into()), false),
             (SlipstreamError::RequestTooLarge("outer 413".into()), false),

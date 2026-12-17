@@ -363,6 +363,10 @@ pub async fn sync_once(
     // that we discover any UTXOs between the old fully-scanned height and the current
     // chain tip.").
     // GetAddressUtxos names the wallet's addresses: with Tor on it gets a circuit of its own.
+    // The server's post-quantum transparent support, asked once and held for the pass's later
+    // requests to the same server (same scope): the refresh asks it first if it has post-quantum
+    // receivers to query, and enhancement reuses the answer.
+    let mut pq_support = PqSupportAnswer::default();
     let transparent = match tor {
         Some(t) => {
             let utxo_client = t
@@ -373,7 +377,14 @@ pub async fn sync_once(
                 &config.endpoint,
                 true,
                 utxo_client.call(async |client| {
-                    refresh_utxos(&mut session, client, progress.as_deref()).await
+                    refresh_utxos(
+                        &mut session,
+                        client,
+                        progress.as_deref(),
+                        &mut pq_support,
+                        &config.endpoint,
+                    )
+                    .await
                 }),
             )
             .await?
@@ -384,7 +395,14 @@ pub async fn sync_once(
                 &config.endpoint,
                 false,
                 client.call(async |client| {
-                    refresh_utxos(&mut session, client, progress.as_deref()).await
+                    refresh_utxos(
+                        &mut session,
+                        client,
+                        progress.as_deref(),
+                        &mut pq_support,
+                        &config.endpoint,
+                    )
+                    .await
                 }),
             )
             .await?
@@ -397,9 +415,6 @@ pub async fn sync_once(
     // T6.1: per-pass dedupe set for TransactionsInvolvingAddress skip keys.
     // Scope = one sync pass (all interleaved/per-range/final runs share it).
     let mut skipped_keys: std::collections::HashSet<String> = std::collections::HashSet::new();
-    // The server's post-quantum transparent support, asked once and held for the pass's later
-    // runs over the same server (same scope).
-    let mut pq_support = PqSupportAnswer::default();
 
     // [v0.7 P2] Failover loop: WireCollapse (raised by the fetch detector,
     // and ONLY when armed — alternates present + wire_failover on) cools the
@@ -497,9 +512,8 @@ pub async fn sync_once(
     // Stats are merged into the report's `enhance` field so the stage-split log
     // reports total enhancement time (per-range runs + this final run) correctly.
     //
-    // It runs over the session's own tracked connection rather than a bare client, so the
-    // connection's transport stays available to it, in the scope every call of that
-    // connection runs in (`TrackedConnection::in_scope`).
+    // It runs over the session's own tracked connection rather than a bare client, in the
+    // scope every call of that connection runs in (`TrackedConnection::in_scope`).
     let enhance_started = Instant::now();
     let open = client.clone();
     let mut enhance_client = LazyConnection::new(move || std::future::ready(Ok(open.clone())));
