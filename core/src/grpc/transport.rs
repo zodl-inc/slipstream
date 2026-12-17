@@ -344,6 +344,52 @@ pub(crate) mod tests {
         (transport, seen, bodies)
     }
 
+    /// A gRPC reply carrying `messages`, each an encoded message, then status OK: a unary reply
+    /// when it carries one message, a server-streaming reply of any length.
+    pub(crate) fn grpc_reply(messages: &[Vec<u8>]) -> Response<Body> {
+        let mut data = Vec::new();
+        for message in messages {
+            let length = u32::try_from(message.len()).expect("a small message");
+            data.push(0u8);
+            data.extend_from_slice(&length.to_be_bytes());
+            data.extend_from_slice(message);
+        }
+        let mut trailers = HeaderMap::new();
+        trailers.insert("grpc-status", HeaderValue::from_static("0"));
+        let frames = futures_util::stream::iter([
+            Ok::<_, Infallible>(Frame::data(Bytes::from(data))),
+            Ok(Frame::trailers(trailers)),
+        ]);
+        let mut response = Response::new(Body::new(StreamBody::new(frames)));
+        response
+            .headers_mut()
+            .insert("content-type", HeaderValue::from_static("application/grpc"));
+        response
+    }
+
+    /// A gRPC reply that ends at once with `status`, a `grpc-status` code such as `"12"`
+    /// (unimplemented), as a server that refuses the call answers.
+    pub(crate) fn grpc_status_reply(status: &'static str) -> Response<Body> {
+        let mut response = Response::new(Body::empty());
+        let headers = response.headers_mut();
+        headers.insert("content-type", HeaderValue::from_static("application/grpc"));
+        headers.insert("grpc-status", HeaderValue::from_static(status));
+        response
+    }
+
+    /// The path of the `GetLightdInfo` request.
+    pub(crate) const GET_LIGHTD_INFO: &str =
+        "/cash.z.wallet.sdk.rpc.CompactTxStreamer/GetLightdInfo";
+
+    /// A `GetLightdInfo` reply that advertises post-quantum transparent support or not.
+    pub(crate) fn lightd_info(supported: bool) -> Response<Body> {
+        let info = zcash_client_backend::proto::service::LightdInfo {
+            pq_transparent_support: supported,
+            ..Default::default()
+        };
+        grpc_reply(&[prost::Message::encode_to_vec(&info)])
+    }
+
     async fn client(response: Response<Body>, local: bool) -> LwdClient {
         LwdClient::new(fixture_transport(response, local).await.0)
     }

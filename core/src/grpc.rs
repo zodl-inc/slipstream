@@ -34,12 +34,15 @@ use crate::{config::Endpoint, error::SlipstreamError, ohttp::OhttpNetworks};
 
 mod pq_support;
 mod transport;
-pub(crate) use pq_support::PqTransparentSupport;
+pub(crate) use pq_support::{PqTransparentSupport, pq_transparent_support};
 pub use transport::LwdTransport;
 #[cfg(test)]
 pub(crate) use transport::tests::bridge_outcome_status;
 #[cfg(all(test, feature = "zcash_client_sqlite"))]
-pub(crate) use transport::tests::{SeenPaths, fixture_transport, fixture_transport_requests};
+pub(crate) use transport::tests::{
+    GET_LIGHTD_INFO, SeenPaths, fixture_transport, fixture_transport_requests, grpc_reply,
+    lightd_info,
+};
 
 /// Client returned by Slipstream connectors, preserving local OHTTP error provenance.
 /// Manual remote channels use `LwdClient::new(channel.into())`. Consumers annotating the
@@ -293,17 +296,6 @@ pub(crate) fn current_factory() -> Option<OhttpFactory> {
 #[derive(Clone)]
 pub(crate) struct TrackedConnection {
     client: LwdClient,
-    /// The transport `client` was built over, for calls whose reply the generated client cannot
-    /// decode. `None` when the connection was built from a bare client.
-    #[cfg_attr(
-        not(any(test, feature = "zcash_client_sqlite")),
-        expect(
-            dead_code,
-            reason = "read only by `pq_transparent_support`, which only enhancement (sqlite \
-                      backend) calls"
-        )
-    )]
-    transport: Option<LwdTransport>,
     pub(crate) factory: Option<OhttpFactory>,
 }
 
@@ -323,18 +315,15 @@ impl TrackedConnection {
     /// Tor stream.
     pub(crate) fn plain(transport: LwdTransport) -> Self {
         Self {
-            client: LwdClient::new(transport.clone()),
-            transport: Some(transport),
+            client: LwdClient::new(transport),
             factory: None,
         }
     }
-    /// A connection over a bare `client`, in the OHTTP factory scope it is built in. It keeps no
-    /// transport of its own.
+    /// A connection over a bare `client`, in the OHTTP factory scope it is built in.
     #[cfg(feature = "zcash_client_sqlite")]
     pub(crate) fn in_context(client: LwdClient) -> Self {
         Self {
             client,
-            transport: None,
             factory: current_factory(),
         }
     }
@@ -345,10 +334,8 @@ impl TrackedConnection {
         connector: crate::ohttp::OhttpConnector,
         uri: String,
     ) -> Self {
-        let transport = LwdTransport::local_bridge(channel);
         Self {
-            client: LwdClient::new(transport.clone()),
-            transport: Some(transport),
+            client: LwdClient::new(LwdTransport::local_bridge(channel)),
             factory: Some(OhttpFactory { connector, uri }),
         }
     }
@@ -373,14 +360,9 @@ impl TrackedConnection {
         let mut client = self.client.clone();
         self.in_scope(Box::pin(call(&mut client))).await
     }
-    /// Whether the server serves post-quantum transparent history, as its `GetLightdInfo` reply
-    /// advertises.
-    ///
-    /// The generated client decodes that reply with lightwallet-protocol v0.5.0 types, which
-    /// drop the flag, so the query is sent over the transport itself: a fresh pipe through the
-    /// OHTTP factory in scope, else this connection's own transport. A connection with neither,
-    /// one built from a bare client outside an OHTTP scope, cannot ask; its server counts as
-    /// [`PqTransparentSupport::Unsupported`].
+    /// Whether the server serves post-quantum transparent coins and history, as its
+    /// `GetLightdInfo` reply advertises ([`pq_transparent_support`]), asked in this connection's
+    /// scope like every [`call`](Self::call).
     #[cfg_attr(
         not(any(test, feature = "zcash_client_sqlite")),
         expect(
@@ -391,7 +373,7 @@ impl TrackedConnection {
     pub(crate) async fn pq_transparent_support(
         &self,
     ) -> Result<PqTransparentSupport, SlipstreamError> {
-        self.in_scope(Box::pin(pq_support::read(self.transport.clone())))
+        self.call(async |client| pq_transparent_support(client).await)
             .await
     }
 }
@@ -456,14 +438,26 @@ async fn with_unary_timeout<T>(
     context: &str,
     fut: impl std::future::Future<Output = Result<tonic::Response<T>, tonic::Status>>,
 ) -> Result<T, SlipstreamError> {
+    match unary_outcome(context, fut).await? {
+        Ok(resp) => Ok(resp.into_inner()),
+        Err(status) => Err(status_err(context, status)),
+    }
+}
+
+/// Awaits a unary gRPC call under [`UNARY_TIMEOUT`] and hands back the server's answer, a reply
+/// or a status, unmapped, for a caller that reads some statuses as answers. Only a timeout is an
+/// error here.
+async fn unary_outcome<T>(
+    context: &str,
+    fut: impl std::future::Future<Output = Result<tonic::Response<T>, tonic::Status>>,
+) -> Result<Result<tonic::Response<T>, tonic::Status>, SlipstreamError> {
     let health = OHTTP_STREAM_REQUEST
         .try_with(Clone::clone)
         .ok()
         .flatten()
         .or_else(unary_health_request);
     match tokio::time::timeout_at(request_deadline(&health, UNARY_TIMEOUT), fut).await {
-        Ok(Ok(resp)) => Ok(resp.into_inner()),
-        Ok(Err(status)) => Err(status_err(context, status)),
+        Ok(outcome) => Ok(outcome),
         Err(_) => {
             record_unary_deadline(&health);
             Err(SlipstreamError::Transport(format!(

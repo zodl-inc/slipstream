@@ -31,10 +31,10 @@
 //! - `GetStatus(txid)` — fetch + `set_transaction_status` (Mined/NotInMainChain/TxidNotRecognized)
 //! - `Enhancement(txid)` — fetch + `decrypt_and_store_transaction`; on not-found → TxidNotRecognized
 //! - `TransactionsInvolvingAddress` — see `apply_address_request`; several skip-guards per Swift oracle.
-//!   A post-quantum P2SH receiver's request is served by `pq_history_action`: history before
-//!   NU8 is completed locally, later history is fetched from a server that advertises
-//!   post-quantum transparent support and skipped otherwise. On a custom network, whose NU8
-//!   height Slipstream does not know, it is skipped.
+//!   A post-quantum P2SH receiver's request is served by `pq_history_action`: it is fetched
+//!   from a server that advertises post-quantum transparent support and skipped otherwise.
+//!   librustzcash starts such a request no earlier than NU8 and issues none on a network
+//!   without an NU8 height, so no history before NU8 reaches enhancement.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
@@ -53,9 +53,7 @@ use zcash_client_backend::util::{Clock, SystemClock};
 use zcash_keys::address::TransparentReceiver;
 use zcash_keys::encoding::AddressCodec;
 use zcash_primitives::transaction::{Transaction, TxId};
-use zcash_protocol::consensus::{
-    BlockHeight, NU7_DEFAULT_TX_EXPIRY_DELTA, NetworkUpgrade, Parameters,
-};
+use zcash_protocol::consensus::{BlockHeight, NU7_DEFAULT_TX_EXPIRY_DELTA};
 use zcash_protocol::constants::MAX_BLOCK_BYTES;
 
 use crate::{
@@ -198,8 +196,7 @@ pub struct EnhanceStats {
     pub statuses_set: u64,
     /// Count of **unique** `TransactionsInvolvingAddress` requests skipped due to unsupported
     /// filters (open-ended range, `requestAt`, unspent-only), or for a post-quantum P2SH
-    /// receiver whose history the server does not support, or on a custom network, whose NU8
-    /// height Slipstream does not know.
+    /// receiver whose history the server does not support.
     /// Within a single `run_enhancement` call, duplicate skip keys (address + range) are
     /// counted only once; subsequent rounds that re-issue the same already-skipped request
     /// are silently dropped and do not increment this counter.
@@ -233,10 +230,8 @@ pub struct EnhanceStats {
 /// once per pass and counted once in `stats.skipped`; duplicates across all
 /// interleaved/per-range/final runs are `debug!` only and do not increment the counter.
 ///
-/// `client` is a bare client, so the connection built from it keeps no transport of its own.
-/// Unless the call runs in an OHTTP connection's scope, the server's post-quantum transparent
-/// support cannot be read over it and counts as unsupported. The engine's own sync runs
-/// enhancement over its tracked connection instead.
+/// The server's post-quantum transparent support is read over `client`, in the OHTTP factory
+/// scope the call runs in, when a post-quantum history request first needs it.
 pub async fn run_enhancement(
     session: &mut WalletSession,
     client: &mut LwdClient,
@@ -271,11 +266,11 @@ pub const ENHANCE_FETCH_CONCURRENCY: usize = 8;
 /// [`run_enhancement`], with every wallet-identifying call (each `GetTransaction`, each
 /// `GetTaddressTxids`) on its own isolated Tor circuit when `isolate` names the OHTTP
 /// configuration, the Tor client and the endpoint, so that the relay cannot link them to each
-/// other or to the sync traffic. `client` is used when `isolate` is `None` (Tor off).
+/// other or to the sync traffic. `client` is used only when `isolate` is `None` (Tor off).
 ///
-/// As with [`run_enhancement`], `client` is a bare client: unless the call runs in an OHTTP
-/// connection's scope, the server's post-quantum transparent support cannot be read over it and
-/// counts as unsupported.
+/// The server's post-quantum transparent support is read when a post-quantum history request
+/// first needs it: over `client` with Tor off, as in [`run_enhancement`], and with Tor on over an
+/// isolated Tor connection of its own, so that nothing of the run goes over `client`.
 pub async fn run_enhancement_isolated(
     session: &mut WalletSession,
     client: &mut LwdClient,
@@ -284,8 +279,14 @@ pub async fn run_enhancement_isolated(
     skipped_keys: &mut HashSet<String>,
     isolate: Option<(&Arc<OhttpNetworks>, &TorConn, &Endpoint)>,
 ) -> Result<EnhanceStats, SlipstreamError> {
-    let open = TrackedConnection::in_context(client.clone());
-    let mut client = LazyConnection::new(move || std::future::ready(Ok(open.clone())));
+    let mut client = entry_connection(
+        client,
+        isolate.map(|(networks, tor, endpoint)| {
+            move || -> ConnectFuture<'_> {
+                Box::pin(tor.connect_isolated_tracked(networks, endpoint))
+            }
+        }),
+    );
     run_enhancement_lazily_isolated(
         session,
         &mut client,
@@ -302,6 +303,27 @@ pub async fn run_enhancement_isolated(
 type ConnectFuture<'a> = std::pin::Pin<
     Box<dyn std::future::Future<Output = Result<TrackedConnection, SlipstreamError>> + Send + 'a>,
 >;
+
+/// The connection a public enhancement entry point runs its pass over, opened at the first
+/// request that needs it: with Tor off (`isolated` is `None`), the host's `client`, in the OHTTP
+/// factory scope this is called in; with Tor on, a connection `isolated` opens, so that nothing
+/// of the run goes over `client`.
+///
+/// With Tor on, the pass's own requests each open an isolated connection of their own, so the
+/// only request this connection serves is the server's post-quantum transparent support.
+fn entry_connection<'a>(
+    client: &LwdClient,
+    isolated: Option<impl FnMut() -> ConnectFuture<'a> + Send + 'a>,
+) -> LazyConnection<TrackedConnection, impl FnMut() -> ConnectFuture<'a> + Send + 'a> {
+    let open = TrackedConnection::in_context(client.clone());
+    let mut isolated = isolated;
+    LazyConnection::new(move || -> ConnectFuture<'a> {
+        match isolated.as_mut() {
+            Some(connect) => connect(),
+            None => Box::pin(std::future::ready(Ok(open.clone()))),
+        }
+    })
+}
 
 /// The connection the scan's interleaved enhancement and the scheduler's per-range
 /// enhancement each run over, opened on first use (see [`run_enhancement_lazily`]). What it
@@ -326,7 +348,7 @@ pub(crate) fn enhancement_connection<'a>(
 /// server: a transaction fetch, an address check that gets past the skip guards of
 /// [`apply_address_request`], or a post-quantum history request that needs the server's
 /// post-quantum transparent support. A run with nothing to fetch — no requests, or only checks
-/// it skips or completes locally, such as the ephemeral-address checks every account with a
+/// it skips, such as the ephemeral-address checks every account with a
 /// transparent receiver is due — opens no connection (with Tor on, no isolated circuit). A
 /// failed connect fails the run.
 ///
@@ -441,10 +463,9 @@ where
 /// One enhancement pass: [`run_enhancement_lazily_isolated`], with the server's post-quantum
 /// transparent support read from `support_source` and request times judged against `clock`.
 ///
-/// The support is asked only for a post-quantum history request whose action depends on it
-/// ([`pq_history_action_without_server`]) and whose request time has come, and only if
-/// `pq_support` holds no answer yet: the answer is recorded there and holds for the rest of the
-/// run and for the sync pass's later runs. `clock` is read once, at the start of the pass.
+/// The support is asked only for a post-quantum history request whose request time has come,
+/// and only if `pq_support` holds no answer yet: the answer is recorded there and holds for the
+/// rest of the run and for the sync pass's later runs. `clock` is read once, at the start of the pass.
 #[allow(clippy::too_many_arguments)] // the pass's inputs, plus its two capabilities
 async fn run_enhancement_pass<F, Fut, S>(
     session: &mut WalletSession,
@@ -472,7 +493,6 @@ where
     });
     let mut stats = EnhanceStats::default();
     let now = clock.now();
-    let nu8 = Nu8Activation::of(&network);
     let mut pq_rounds: usize = 0;
     let mut round: u32 = 0;
 
@@ -634,45 +654,30 @@ where
                         debug!("post-quantum history request with no chain tip — deferred");
                         continue;
                     };
-                    let start = tia.block_range_start();
-                    let action = match pq_history_action_without_server(start, nu8, tip) {
-                        Some(action) => action,
-                        None => {
-                            if fetch_timing(tia.request_at(), now) == FetchTiming::Deferred {
-                                debug!(
-                                    start = u32::from(start),
-                                    "post-quantum history request not due yet — deferred"
-                                );
-                                continue;
-                            }
-                            let support = match *pq_support {
-                                Some(support) => support,
-                                // An earlier run of this sync pass learned that the server
-                                // cannot serve it, and counted the skip: asking again would
-                                // only open a connection (with Tor on, a circuit).
-                                None if skipped_keys.contains(&pq_skip_key(&tia)) => {
-                                    debug!(
-                                        "post-quantum history skip (duplicate, already counted)"
-                                    );
-                                    continue;
-                                }
-                                None => {
-                                    let support =
-                                        support_source.pq_transparent_support(client).await?;
-                                    debug!(?support, "server's post-quantum transparent support");
-                                    *pq_support = Some(support);
-                                    support
-                                }
-                            };
-                            pq_history_action(start, nu8, tip, support)
-                        }
-                    };
-                    match action {
-                        PqHistoryAction::CompleteLocallyThrough(through) => {
-                            complete_pq_history_locally(session, &tia, through)?;
-                            served = served.max(RoundServed::PqHistory);
+                    if fetch_timing(tia.request_at(), now) == FetchTiming::Deferred {
+                        debug!(
+                            start = u32::from(tia.block_range_start()),
+                            "post-quantum history request not due yet — deferred"
+                        );
+                        continue;
+                    }
+                    let support = match *pq_support {
+                        Some(support) => support,
+                        // An earlier run of this sync pass learned that the server cannot
+                        // serve it, and counted the skip: asking again would only open a
+                        // connection (with Tor on, a circuit).
+                        None if skipped_keys.contains(&pq_skip_key(&tia)) => {
+                            debug!("post-quantum history skip (duplicate, already counted)");
                             continue;
                         }
+                        None => {
+                            let support = support_source.pq_transparent_support(client).await?;
+                            debug!(?support, "server's post-quantum transparent support");
+                            *pq_support = Some(support);
+                            support
+                        }
+                    };
+                    match pq_history_action(support) {
                         PqHistoryAction::Skip(reason) => {
                             skip_pq_history(&tia, reason, &mut stats, skipped_keys);
                             continue;
@@ -848,16 +853,26 @@ fn effective_range_end(
 
 /// Post-quantum history rounds that one enhancement pass serves at most.
 ///
-/// Each round serves one 121-block slice of each account's post-quantum address (the ZIP 333
-/// window is 1), so 500 rounds cover about 60,500 blocks, about 52 days of chain, per pass, as
-/// Android's per-address cap does. Requests left over are served on the next pass.
+/// Each round fetches at most [`PQ_HISTORY_MAX_WINDOW_BLOCKS`] = 121 blocks of each account's
+/// post-quantum address (the ZIP 333 window is 1), so 500 rounds cover about 60,500 blocks,
+/// about 52 days of chain, per pass, as Android's per-address cap does. Requests left over are
+/// served on the next pass.
 ///
-/// A round counts here when it fetched at least one post-quantum history request or completed
-/// one locally. Such a round lets the request loop run on past
-/// [`MAX_ROUNDS_WITHOUT_PQ_HISTORY`], but those extra rounds serve post-quantum history
-/// requests only: transaction fetches and legacy address checks keep their bound of
-/// [`MAX_ROUNDS_WITHOUT_PQ_HISTORY`] rounds per pass.
+/// A round counts here when it fetched at least one post-quantum history request. Such a
+/// round lets the request loop run on past [`MAX_ROUNDS_WITHOUT_PQ_HISTORY`], but those extra
+/// rounds serve post-quantum history requests only: transaction fetches and legacy address
+/// checks keep their bound of [`MAX_ROUNDS_WITHOUT_PQ_HISTORY`] rounds per pass.
 const PQ_HISTORY_MAX_ROUNDS_PER_PASS: usize = 500;
+
+/// Most blocks one post-quantum history fetch asks for: `NU7_DEFAULT_TX_EXPIRY_DELTA + 1` = 121.
+///
+/// librustzcash issues a receiver's history request from its first unchecked height to the
+/// chain tip (zcash/librustzcash#3735), which after a long time offline spans many thousands of
+/// blocks. [`apply_address_request`] fetches only the request's first
+/// `PQ_HISTORY_MAX_WINDOW_BLOCKS` blocks and records that piece, and the wallet's next request
+/// starts where the piece ended. That keeps every reply within the limits of
+/// [`PQ_HISTORY_REPLY_LIMITS`] for 121 blocks.
+const PQ_HISTORY_MAX_WINDOW_BLOCKS: u32 = NU7_DEFAULT_TX_EXPIRY_DELTA + 1;
 
 /// Transactions per block of one receiver's history that [`PQ_HISTORY_MAX_TXS_PER_REQUEST`]
 /// allows for: far more than any wallet's receiver takes part in, block after block.
@@ -869,14 +884,13 @@ const PQ_HISTORY_MAX_TXS_PER_BLOCK: usize = 100;
 /// block has no transaction limit, only the byte limits of [`PqReplyLimits`], because it cannot
 /// be split further and a payer can put any number of transactions into one block.
 ///
-/// One request covers one window of at most `NU7_DEFAULT_TX_EXPIRY_DELTA + 1` = 121 blocks
-/// (every post-quantum fetch is at or after NU8), so the limit is
-/// [`PQ_HISTORY_MAX_TXS_PER_BLOCK`] transactions in every one of them: 12,100, far above what a
-/// receiver takes part in over a window of ordinary use. It bounds the work a server that is not
-/// honest can cause per request; [`in_storage_order`] is linear in it.
+/// One fetch covers one window of at most [`PQ_HISTORY_MAX_WINDOW_BLOCKS`] = 121 blocks, so the
+/// limit is [`PQ_HISTORY_MAX_TXS_PER_BLOCK`] transactions in every one of them: 12,100, far
+/// above what a receiver takes part in over a window of ordinary use. It bounds the work a
+/// server that is not honest can cause per fetch; [`in_storage_order`] is linear in it.
 // `u32` to `usize` is lossless on every target Slipstream builds for (32 and 64 bits).
 const PQ_HISTORY_MAX_TXS_PER_REQUEST: usize =
-    PQ_HISTORY_MAX_TXS_PER_BLOCK * (NU7_DEFAULT_TX_EXPIRY_DELTA as usize + 1);
+    PQ_HISTORY_MAX_TXS_PER_BLOCK * PQ_HISTORY_MAX_WINDOW_BLOCKS as usize;
 
 /// Bytes charged to a reply's byte budget for every post-quantum history transaction at least,
 /// whatever its length and whether or not a filter later drops it. No transaction format mined
@@ -900,7 +914,8 @@ const PQ_HISTORY_MIN_TRANSACTION_BYTES: usize = 20;
 ///
 /// Every transaction of an honest reply was mined in one of the window's blocks, so none is
 /// larger than `MAX_BLOCK_BYTES` (2,000,000 bytes, the consensus `MAX_BLOCK_SIZE`) and all of
-/// them together fit in `n` full blocks: at most 242,000,000 bytes for 121 blocks. Without the
+/// them together fit in `n` full blocks: at most 242,000,000 bytes for the 121 blocks that one
+/// fetch asks for at most ([`PQ_HISTORY_MAX_WINDOW_BLOCKS`]). Without the
 /// total, the count limit and the size of one transaction together would still let a server
 /// send 12,100 transactions of up to 2,000,000 bytes each, about 24 GB, all held in memory
 /// before anything is stored.
@@ -1031,7 +1046,7 @@ enum RoundServed {
     Nothing,
     /// Transaction fetches or legacy address checks only.
     OtherRequests,
-    /// At least one post-quantum history request, fetched or completed locally.
+    /// At least one fetched post-quantum history request.
     PqHistory,
 }
 
@@ -1078,8 +1093,6 @@ fn next_round(rounds_done: u32, pq_rounds: usize, last: RoundServed) -> NextRoun
 /// What enhancement does with one post-quantum history request.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PqHistoryAction {
-    /// Record the receiver's history as checked through this height, with no server call.
-    CompleteLocallyThrough(BlockHeight),
     /// Fetch the history from the server.
     Fetch,
     /// Leave the request unserved, for this reason: nothing is recorded, so the wallet issues it
@@ -1092,90 +1105,16 @@ enum PqHistoryAction {
 enum PqSkipReason {
     /// The server does not support post-quantum transparent history.
     ServerUnsupported,
-    /// The network's NU8 height is unknown ([`Nu8Activation::Unknown`]).
-    Nu8HeightUnknown,
 }
 
-/// When NU8 activates on the network, as far as Slipstream knows.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Nu8Activation {
-    /// NU8 activates at this height.
-    At(BlockHeight),
-    /// The network's parameters have no NU8 height: NU8 never activates.
-    Never,
-    /// A custom network ([`crate::network::SlipstreamNetwork::Custom`]) with no NU8 height. Its
-    /// activation heights have no NU8 field yet, so it reports none as a placeholder, not because
-    /// the chain lacks NU8.
-    Unknown,
-}
-
-impl Nu8Activation {
-    /// NU8's activation on `network`.
-    fn of(network: &crate::network::SlipstreamNetwork) -> Self {
-        match (network, network.activation_height(NetworkUpgrade::Nu8)) {
-            (_, Some(nu8)) => Self::At(nu8),
-            (crate::network::SlipstreamNetwork::Standard(_), None) => Self::Never,
-            (crate::network::SlipstreamNetwork::Custom { .. }, None) => Self::Unknown,
-        }
-    }
-}
-
-/// The height through which a post-quantum history request starting at `range_start` can be
-/// completed with no server call, if any. No post-quantum transparent output can exist before
-/// NU8, so history before `nu8` is empty, and on a network that never activates NU8 all of it
-/// is, through `tip`.
+/// What enhancement does with a post-quantum history request against a server with `support`.
 ///
-/// A custom network's NU8 height is unknown ([`Nu8Activation::Unknown`]):
-/// `SlipstreamNetwork::Custom` reports none as a placeholder, so none of its history is completed
-/// locally. Completing it would record it as checked for good, even once Slipstream learns the
-/// chain's NU8 height.
-fn completes_locally(
-    range_start: BlockHeight,
-    nu8: Nu8Activation,
-    tip: BlockHeight,
-) -> Option<BlockHeight> {
-    match nu8 {
-        Nu8Activation::Never => Some(tip),
-        // `range_start < nu8`, so `nu8` is at least 1 and `nu8 - 1` does not saturate.
-        Nu8Activation::At(nu8) if range_start < nu8 => Some(nu8 - 1),
-        Nu8Activation::At(_) | Nu8Activation::Unknown => None,
-    }
-}
-
-/// What enhancement does with a post-quantum history request starting at `range_start`, on a
-/// network whose NU8 activation is `nu8`, at chain tip `tip`, when that does not depend on the
-/// server's support; `None` when it does ([`pq_history_action`]).
-fn pq_history_action_without_server(
-    range_start: BlockHeight,
-    nu8: Nu8Activation,
-    tip: BlockHeight,
-) -> Option<PqHistoryAction> {
-    match (completes_locally(range_start, nu8, tip), nu8) {
-        (Some(through), _) => Some(PqHistoryAction::CompleteLocallyThrough(through)),
-        (None, Nu8Activation::Unknown) => {
-            Some(PqHistoryAction::Skip(PqSkipReason::Nu8HeightUnknown))
-        }
-        (None, Nu8Activation::At(_) | Nu8Activation::Never) => None,
-    }
-}
-
-/// What enhancement does with a post-quantum history request starting at `range_start`, on a
-/// network whose NU8 activation is `nu8`, at chain tip `tip`, against a server with `support`.
-fn pq_history_action(
-    range_start: BlockHeight,
-    nu8: Nu8Activation,
-    tip: BlockHeight,
-    support: PqTransparentSupport,
-) -> PqHistoryAction {
-    match (
-        pq_history_action_without_server(range_start, nu8, tip),
-        support,
-    ) {
-        (Some(action), _) => action,
-        (None, PqTransparentSupport::Supported) => PqHistoryAction::Fetch,
-        (None, PqTransparentSupport::Unsupported) => {
-            PqHistoryAction::Skip(PqSkipReason::ServerUnsupported)
-        }
+/// librustzcash starts the request no earlier than NU8 activation and issues none on a network
+/// without an NU8 height (zcash/librustzcash#3735), so every request needs the server.
+fn pq_history_action(support: PqTransparentSupport) -> PqHistoryAction {
+    match support {
+        PqTransparentSupport::Supported => PqHistoryAction::Fetch,
+        PqTransparentSupport::Unsupported => PqHistoryAction::Skip(PqSkipReason::ServerUnsupported),
     }
 }
 
@@ -1215,62 +1154,11 @@ fn skip_pq_history(
                 "TransactionsInvolvingAddress for a post-quantum P2SH receiver — skipping (the \
                  server does not support post-quantum transparent history)"
             ),
-            PqSkipReason::Nu8HeightUnknown => warn!(
-                "TransactionsInvolvingAddress for a post-quantum P2SH receiver — skipping (NU8's \
-                 height on this custom network is unknown)"
-            ),
         }
         stats.skipped += 1;
     } else {
         debug!("TransactionsInvolvingAddress post-quantum skip (duplicate, already counted)");
     }
-}
-
-/// Records the history of `request`'s post-quantum receiver as checked through `through`, with
-/// no server call ([`PqHistoryAction::CompleteLocallyThrough`]).
-///
-/// The wallet accepts a notification only for the last height of the request it names, so it
-/// is given the request rebuilt to end right after `through`: same receiver, start, request
-/// time and filters.
-fn complete_pq_history_locally(
-    session: &mut WalletSession,
-    request: &TransactionsInvolvingAddress,
-    through: BlockHeight,
-) -> Result<(), SlipstreamError> {
-    // UPSTREAM(lrz): the wallet issues post-quantum history requests from the birthday even before NU8 activation; it should start them at NU8, and this local completion then goes away.
-    let end = u32::from(through)
-        .checked_add(1)
-        .map(BlockHeight::from_u32)
-        .ok_or_else(|| {
-            SlipstreamError::Wallet(format!(
-                "post-quantum history completed through {through}: no height follows it"
-            ))
-        })?;
-    let TransactionDataRequest::TransactionsInvolvingAddress(completed) =
-        TransactionDataRequest::transactions_involving_address(
-            request.address(),
-            request.block_range_start(),
-            Some(end),
-            request.request_at(),
-            request.tx_status_filter().clone(),
-            request.output_status_filter().clone(),
-        )
-    else {
-        // `transactions_involving_address` builds no other variant.
-        return Err(SlipstreamError::Wallet(
-            "post-quantum history completion built no address request".into(),
-        ));
-    };
-    session
-        .db_mut()
-        .notify_address_checked(completed, through)
-        .map_err(|e| SlipstreamError::wallet("notify_address_checked (post-quantum, local)", &e))?;
-    debug!(
-        start = u32::from(request.block_range_start()),
-        through = u32::from(through),
-        "post-quantum history completed locally"
-    );
-    Ok(())
 }
 
 /// Where a fetched transaction sits in the chain: mined transactions in increasing height,
@@ -1536,15 +1424,19 @@ fn address_filter(
 /// 4. Otherwise: stream `GetTaddressTxids` over `[block_range_start, block_range_end - 1]`
 ///    and apply `decrypt_and_store_transaction` for each returned tx, honoring
 ///    `tx_status_filter` (Mined-only / Mempool-only skip per Swift lines 160-163). A
-///    post-quantum receiver's reply must stay within `pq_limits` ([`PqReplyLimits`]), and its
-///    transactions are stored in [`in_storage_order`]. A post-quantum reply over the count
+///    post-quantum receiver's request is fetched over its first
+///    [`PQ_HISTORY_MAX_WINDOW_BLOCKS`] blocks at most, its reply must stay within `pq_limits`
+///    ([`PqReplyLimits`]), and its transactions are stored in [`in_storage_order`]. A
+///    post-quantum reply over the count
 ///    limit for a window of more than one block is dropped unread and the first half of the
 ///    window is asked for instead, again and again until a reply fits; a reply over a byte
 ///    limit fails with [`SlipstreamError::MisbehavingServer`].
 /// 5. On success: call `notify_address_checked` with `end - 1`, where `end` is the end of the
-///    window the reply that fit covers (`block_range_end`, or less when the window was split,
-///    in which case the request is narrowed to match), so the wallet advances its check
-///    watermark through that window and asks for the rest next. A failed stream or store
+///    window the reply that fit covers (`block_range_end`, or less when the window was capped or
+///    split, in which case the request is narrowed to match), so the wallet advances its check
+///    watermark through that window and asks for the rest next. librustzcash accepts the
+///    narrowed request: it records a receiver's history through the notified height when the
+///    request starts at its first unchecked height. A failed stream or store
 ///    returns before it.
 ///
 /// The skip guards (1-3) run in [`address_request_range_end`], before the caller opens a
@@ -1570,10 +1462,17 @@ async fn apply_address_request(
     let mut block_range_end = block_range_end;
     match tia.address() {
         TransparentReceiver::PqP2sh(_) => {
+            // The request runs to the chain tip, so only its first piece is fetched and recorded:
+            // the wallet's next request continues from where the piece ends.
+            let mut window_end = std::cmp::min(
+                block_range_end,
+                BlockHeight::from_u32(
+                    u32::from(start).saturating_add(PQ_HISTORY_MAX_WINDOW_BLOCKS),
+                ),
+            );
             // A reply over the count limit splits the window: nothing of it is kept, and the
             // first half is asked for. Each pass of the loop halves a window of more than one
             // block, so it ends after at most 7 requests for a window of 121 blocks.
-            let mut window_end = block_range_end;
             let fetched = loop {
                 let blocks = u32::from(window_end).saturating_sub(u32::from(start));
                 let budget = pq_limits.for_window(blocks);
@@ -1707,8 +1606,10 @@ mod tests {
     use prost::Message as _;
     use zcash_address::unified::{PqP2shReceiver, PqScheme};
     use zcash_keys::keys::transparent::pq::PqKeyIndex;
+    use zcash_protocol::consensus::{NetworkUpgrade, Parameters};
 
     use super::*;
+    use crate::grpc::{GET_LIGHTD_INFO, lightd_info};
 
     #[test]
     fn enhance_stats_default_is_zero() {
@@ -2071,66 +1972,14 @@ mod tests {
     }
 
     #[test]
-    fn pq_history_action_follows_the_upgrade_and_the_server() {
-        let nu8 = BlockHeight::from_u32(1_000);
-        let at_nu8 = Nu8Activation::At(nu8);
-        let tip = BlockHeight::from_u32(1_100);
-        let before = BlockHeight::from_u32(900);
-        let last_before = BlockHeight::from_u32(999);
-
+    fn pq_history_action_follows_the_server() {
         assert_eq!(
-            completes_locally(before, Nu8Activation::Never, tip),
-            Some(tip)
-        );
-        assert_eq!(completes_locally(before, at_nu8, tip), Some(last_before));
-        assert_eq!(completes_locally(nu8, at_nu8, tip), None);
-        assert_eq!(completes_locally(before, Nu8Activation::Unknown, tip), None);
-
-        for support in [
-            PqTransparentSupport::Supported,
-            PqTransparentSupport::Unsupported,
-        ] {
-            assert_eq!(
-                pq_history_action(nu8, Nu8Activation::Never, tip, support),
-                PqHistoryAction::CompleteLocallyThrough(tip),
-                "no NU8 on the network: {support:?}"
-            );
-            assert_eq!(
-                pq_history_action(before, at_nu8, tip, support),
-                PqHistoryAction::CompleteLocallyThrough(last_before),
-                "start before NU8: {support:?}"
-            );
-            assert_eq!(
-                pq_history_action(before, Nu8Activation::Unknown, tip, support),
-                PqHistoryAction::Skip(PqSkipReason::Nu8HeightUnknown),
-                "NU8 height unknown: {support:?}"
-            );
-        }
-        assert_eq!(
-            pq_history_action(nu8, at_nu8, tip, PqTransparentSupport::Supported),
+            pq_history_action(PqTransparentSupport::Supported),
             PqHistoryAction::Fetch
         );
         assert_eq!(
-            pq_history_action(nu8, at_nu8, tip, PqTransparentSupport::Unsupported),
+            pq_history_action(PqTransparentSupport::Unsupported),
             PqHistoryAction::Skip(PqSkipReason::ServerUnsupported)
-        );
-
-        // Only a request whose action depends on the server's support gets it asked.
-        assert_eq!(pq_history_action_without_server(nu8, at_nu8, tip), None);
-        assert_eq!(
-            pq_history_action_without_server(before, Nu8Activation::Unknown, tip),
-            Some(PqHistoryAction::Skip(PqSkipReason::Nu8HeightUnknown))
-        );
-        assert_eq!(
-            Nu8Activation::of(&crate::network::SlipstreamNetwork::MAIN),
-            Nu8Activation::At(mainnet_nu8())
-        );
-        assert_eq!(
-            Nu8Activation::of(&crate::network::SlipstreamNetwork::Custom {
-                constants: zcash_protocol::consensus::NetworkType::Main,
-                heights: crate::network::CustomActivations::all_from_genesis(),
-            }),
-            Nu8Activation::Unknown
         );
     }
 
@@ -2410,6 +2259,108 @@ mod tests {
         );
     }
 
+    /// A request that runs far past [`PQ_HISTORY_MAX_WINDOW_BLOCKS`] blocks, as librustzcash
+    /// issues one after a long time offline, is fetched over its first 121 blocks only, and
+    /// that piece is recorded: the wallet's next request starts where the piece ended.
+    #[tokio::test]
+    async fn a_long_request_fetches_and_records_only_its_first_window() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let nu8 = mainnet_nu8();
+        let mut session = pq_wallet(&dir, nu8 + 10, nu8 + 1_000);
+        let request = pq_request(&mut session).expect("the receiver's history is due");
+        assert_eq!(
+            request.block_range_end(),
+            Some(nu8 + 1_001),
+            "the request runs to the chain tip"
+        );
+
+        let (outcome, seen, asked) = fetch_replies(
+            &mut session,
+            &request,
+            vec![stream_reply(&[])],
+            PQ_HISTORY_REPLY_LIMITS,
+        )
+        .await;
+        outcome.expect("the first window is stored");
+        assert_eq!(
+            *seen.lock().expect("the fixture's record"),
+            [GET_TADDRESS_TXIDS]
+        );
+        let first = u64::from(nu8 + 10);
+        assert_eq!(asked, [(first, first + 120)], "the first 121 blocks only");
+        assert_eq!(
+            pq_request(&mut session).map(|next| next.block_range_start()),
+            Some(request.block_range_start() + PQ_HISTORY_MAX_WINDOW_BLOCKS),
+            "the first window was recorded"
+        );
+    }
+
+    /// One pass catches a long request up window after window: each round fetches and records
+    /// the next 121 blocks at most, from where the previous round's window ended, until the
+    /// chain tip is checked.
+    #[tokio::test]
+    async fn a_long_request_continues_round_after_round() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let nu8 = mainnet_nu8();
+        let mut session = pq_wallet(&dir, nu8 + 10, nu8 + 300);
+
+        let replies = (0..3).map(|_| stream_reply(&[])).collect();
+        let (transport, seen, bodies) = grpc::fixture_transport_requests(replies, false).await;
+        let mut connection = LazyConnection::new(move || {
+            std::future::ready(Ok(TrackedConnection::plain(transport.clone())))
+        });
+        let mut support = Advertises::new(PqTransparentSupport::Supported);
+        run_enhancement_pass(
+            &mut session,
+            &mut connection,
+            &mut support,
+            &StoppedClock(SystemTime::now()),
+            crate::network::SlipstreamNetwork::MAIN,
+            None,
+            &mut HashSet::new(),
+            &mut None,
+            None,
+        )
+        .await
+        .expect("the server serves the history");
+
+        assert_eq!(
+            *seen.lock().expect("the fixture's record"),
+            [GET_TADDRESS_TXIDS, GET_TADDRESS_TXIDS, GET_TADDRESS_TXIDS]
+        );
+        let asked: Vec<(u64, u64)> = bodies
+            .lock()
+            .expect("the fixture's record")
+            .iter()
+            .map(|body| {
+                let range = TransparentAddressBlockFilter::decode(&body[..])
+                    .expect("a filter")
+                    .range
+                    .expect("a range");
+                (
+                    range.start.expect("a start").height,
+                    range.end.expect("an end").height,
+                )
+            })
+            .collect();
+        // 291 blocks: two full windows of 121 blocks, then the last 49.
+        let first = u64::from(nu8 + 10);
+        assert_eq!(
+            asked,
+            [
+                (first, first + 120),
+                (first + 121, first + 241),
+                (first + 242, first + 290)
+            ],
+            "each round continues where the previous window ended"
+        );
+        assert_eq!(
+            pq_request(&mut session),
+            None,
+            "the history is checked through the chain tip"
+        );
+    }
+
     /// A window that keeps overflowing is halved down to one block, whose reply is read in full
     /// (here it fails later, on its first empty transaction): the request fails, nothing is
     /// recorded.
@@ -2628,11 +2579,69 @@ mod tests {
         );
     }
 
-    /// On a custom network Slipstream does not know NU8's height (its activation heights have no
-    /// NU8 field yet), so it cannot tell which history may hold post-quantum outputs. The request
-    /// is skipped and counted: the server is not asked and the wallet records nothing.
+    /// With Tor on, the public isolated entry point runs over the connection its isolated
+    /// connector opens: the server's post-quantum transparent support is asked there, and
+    /// nothing goes over the host's client.
     #[tokio::test]
-    async fn a_custom_network_skips_without_notify() {
+    async fn an_isolated_entry_asks_the_support_over_its_isolated_connection() {
+        let (given, given_seen) = grpc::fixture_transport(lightd_info(false), false).await;
+        let (isolated, isolated_seen) = grpc::fixture_transport(lightd_info(true), false).await;
+        let mut connection = entry_connection(
+            &LwdClient::new(given),
+            Some(move || -> ConnectFuture<'static> {
+                Box::pin(std::future::ready(Ok(TrackedConnection::plain(
+                    isolated.clone(),
+                ))))
+            }),
+        );
+
+        let support = ServerAdvertisement
+            .pq_transparent_support(&mut connection)
+            .await
+            .expect("the isolated connection answers");
+
+        assert_eq!(support, PqTransparentSupport::Supported);
+        assert_eq!(
+            isolated_seen
+                .lock()
+                .expect("the fixture's record")
+                .as_deref(),
+            Some(GET_LIGHTD_INFO)
+        );
+        assert_eq!(
+            given_seen.lock().expect("the fixture's record").as_deref(),
+            None,
+            "nothing goes over the host's client"
+        );
+    }
+
+    /// With Tor off, the public entry point asks the support over the host's client.
+    #[tokio::test]
+    async fn a_direct_entry_asks_the_support_over_its_client() {
+        let (given, given_seen) = grpc::fixture_transport(lightd_info(true), false).await;
+        let mut connection = entry_connection(
+            &LwdClient::new(given),
+            None::<fn() -> ConnectFuture<'static>>,
+        );
+
+        let support = ServerAdvertisement
+            .pq_transparent_support(&mut connection)
+            .await
+            .expect("the client answers");
+
+        assert_eq!(support, PqTransparentSupport::Supported);
+        assert_eq!(
+            given_seen.lock().expect("the fixture's record").as_deref(),
+            Some(GET_LIGHTD_INFO)
+        );
+    }
+
+    /// On a custom network Slipstream does not know NU8's height (its activation heights have no
+    /// NU8 field yet). librustzcash issues post-quantum history requests only from NU8
+    /// activation (zcash/librustzcash#3735), so the wallet issues none here: the pass asks no
+    /// server and opens no connection.
+    #[tokio::test]
+    async fn a_custom_network_issues_no_post_quantum_history_request() {
         let dir = tempfile::tempdir().expect("tempdir");
         let network = crate::network::SlipstreamNetwork::Custom {
             constants: zcash_protocol::consensus::NetworkType::Main,
@@ -2644,7 +2653,7 @@ mod tests {
             BlockHeight::from_u32(1_000),
             BlockHeight::from_u32(1_100),
         );
-        let request = pq_request(&mut session).expect("the receiver's history is due");
+        assert_eq!(pq_request(&mut session), None, "no history request");
 
         let connects = std::cell::Cell::new(0u32);
         let mut support = Advertises::new(PqTransparentSupport::Supported);
@@ -2663,17 +2672,8 @@ mod tests {
         .await
         .expect("the pass needs no server");
 
-        assert!(
-            skipped_keys.contains(&pq_skip_key(&request)),
-            "the skip is counted"
-        );
         assert_eq!(support.asked, 0, "the server's support was not asked");
         assert_eq!(connects.get(), 0, "no connection was opened");
-        assert_eq!(
-            pq_request(&mut session).as_ref(),
-            Some(&request),
-            "nothing was recorded"
-        );
     }
 
     /// A post-quantum history reply with a transaction larger than any block can hold fails the
@@ -2839,20 +2839,19 @@ mod tests {
         );
     }
 
-    /// History before NU8 cannot hold a post-quantum output, so the whole of it is recorded
-    /// as checked in one step, with no server: the wallet's next request starts at NU8.
-    /// librustzcash accepts the completion request built from the issued one.
+    /// History before NU8 cannot hold a post-quantum output, so librustzcash requests none of
+    /// it (zcash/librustzcash#3735): a wallet whose chain tip is below NU8 issues no request, and
+    /// once the tip passes NU8 the receiver's history request starts at NU8.
     #[tokio::test]
-    async fn pre_upgrade_history_is_completed_in_one_step() {
+    async fn pre_upgrade_history_is_not_requested() {
         let dir = tempfile::tempdir().expect("tempdir");
         let nu8 = mainnet_nu8();
         let birthday = nu8 - 20_000;
         let mut session = pq_wallet(&dir, birthday, nu8 - 1);
-        let first = pq_request(&mut session).expect("the receiver's history is due");
-        assert_eq!(first.block_range_start(), birthday);
-        assert!(
-            first.block_range_end().is_some_and(|end| end < nu8),
-            "one request covers one window: {first:?}"
+        assert_eq!(
+            pq_request(&mut session),
+            None,
+            "no history request below NU8"
         );
 
         let connects = std::cell::Cell::new(0u32);
@@ -2861,7 +2860,6 @@ mod tests {
         assert_eq!(connects.get(), 0, "no connection was opened");
         assert_eq!(support.asked, 0, "the server's support was not asked");
 
-        // The wallet requests history up to its chain tip only; past NU8 it asks for the rest.
         session
             .update_chain_tip(u64::from(nu8) + 100)
             .expect("chain tip");

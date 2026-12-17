@@ -2,9 +2,9 @@
 
 > For Zcash protocol / cryptographic engineers. This is a **map** — where to look and why — not a
 > tutorial.
-> The engine consumes **canonical** librustzcash from crates.io, currently the NU7 release
-> pinned with `=` requirements (see `Cargo.toml`), never a third-party fork. It adds *scheduling,
-> persistence shape, and transport policy* — **not cryptography**.
+> The engine consumes **canonical** librustzcash from crates.io, currently the 0.26.0 release
+> generation with plain caret requirements (see `Cargo.toml`), never a third-party fork. It adds
+> *scheduling, persistence shape, and transport policy* — **not cryptography**.
 
 ## TL;DR
 A mobile-first compact-block sync engine. Same wallet DB and note-commitment math as

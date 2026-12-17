@@ -63,7 +63,7 @@ use zcash_client_backend::data_api::{
     error::{FindAccountForAddressError, LockError},
     ll::{LowLevelWalletWrite, wallet::PutBlocksError as LlPutBlocksError},
     scanning::{ScanPriority, ScanRange},
-    wallet::{ConfirmationsPolicy, TargetHeight},
+    wallet::{ConfirmationsPolicy, SpendPurpose, TargetHeight},
 };
 use zcash_client_backend::scanning::ScanError;
 use zcash_client_backend::wallet::{
@@ -3199,9 +3199,10 @@ impl WalletRead for SparseFacade<'_> {
         txid: TxId,
         target_height: TargetHeight,
         confirmations_policy: ConfirmationsPolicy,
+        spend_purpose: SpendPurpose,
     ) -> Result<Vec<ReceivedTransactionOutput>, Self::Error> {
         self.inner
-            .get_received_outputs(txid, target_height, confirmations_policy)
+            .get_received_outputs(txid, target_height, confirmations_policy, spend_purpose)
     }
 }
 
@@ -3944,6 +3945,7 @@ impl WalletRead for WriteBehindFacade {
         _txid: TxId,
         _target_height: TargetHeight,
         _confirmations_policy: ConfirmationsPolicy,
+        _spend_purpose: SpendPurpose,
     ) -> Result<Vec<ReceivedTransactionOutput>, Self::Error> {
         Err(unvirtualized("get_received_outputs"))
     }

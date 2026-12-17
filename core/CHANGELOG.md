@@ -62,15 +62,19 @@ workspace.
 ### Changed
 
 - Slipstream now fetches post-quantum transparent history from servers that advertise support
-  (lightwallet-protocol `pqTransparentSupport`), completes history before NU8 locally, and skips
-  (counted) otherwise. On a custom network (`SlipstreamNetwork::Custom`), whose NU8 height
-  Slipstream does not know, it skips all of that history. A sync pass asks its server for the
-  support at most once. The public `enhance::run_enhancement` and
-  `enhance::run_enhancement_isolated` take a bare client, which cannot read the support outside
-  an OHTTP connection's scope: there they never fetch post-quantum history and count its requests
-  as skipped. A post-quantum history reply to a window of more than one block that holds more than
-  12,100 transactions is dropped as soon as the transaction past that count arrives, and the first
-  half of the window is asked for instead, again and again until a reply fits. That reply is
+  (lightwallet-protocol `pqTransparentSupport`) and skips (counted) otherwise. librustzcash
+  requests that history only from NU8 activation to the chain tip, and none on a network without
+  an NU8 height (zcash/librustzcash#3735), so Slipstream neither completes history before NU8
+  locally nor skips the history of a custom network (`SlipstreamNetwork::Custom`), whose NU8
+  height it does not know: no such request reaches it. A sync pass asks its server for the
+  support at most once. The public `enhance::run_enhancement` asks the support
+  over the client it is given, and `enhance::run_enhancement_isolated` over that client with Tor
+  off and over an isolated Tor connection of its own with Tor on, so that with Tor on nothing goes
+  over the client. A post-quantum history request runs to the chain tip, so each fetch asks for its
+  first 121 blocks at most, and records that window; the wallet's next request, in the next round
+  or pass, continues where the window ended. A post-quantum history reply to a window of more
+  than one block that holds more than 12,100 transactions is dropped as soon as the transaction
+  past that count arrives, and the first half of the window is asked for instead, again and again until a reply fits. That reply is
   stored and the wallet records the half it covers, so a busy receiver's history advances one
   piece at a time. A window of one block has no transaction count limit. A post-quantum history
   reply fails the enhancement run with `SlipstreamError::MisbehavingServer`, and nothing of it is
@@ -80,6 +84,26 @@ workspace.
   bytes, so a reply to a one-block window is cut off at 100,000 transactions. It fails as soon as
   the transaction past the limit arrives. One sync pass serves up to 500 rounds of post-quantum
   history (about 60,500 blocks) and continues on the next pass.
+- Slipstream now refreshes the unspent coins of the post-quantum receivers the wallet watches,
+  on servers that support them, as `zcash_client_backend`'s own sync does, except that it never
+  asks for coins mined below NU8 activation and asks nothing on a network where NU8 does not
+  activate. The server's support is read from the standard `LightdInfo` field
+  `pq_transparent_support`, which `zcash_client_backend` now decodes, and a server that does not
+  implement `GetLightdInfo` (gRPC status `Unimplemented`) reads as not supporting it; any other
+  failed `GetLightdInfo` request fails the call as a transport error. A sync pass asks it at most
+  once and its refresh and enhancement share the answer. When the coins stored make the wallet
+  watch more receivers, the refresh asks about those in one more round, up to 32 rounds per
+  account. `transparent::refresh_utxos` takes the sync pass's `enhance::PqSupportAnswer` and the
+  server's `config::Endpoint` after `progress`. A post-quantum answer holding a coin mined below
+  the requested height, a coin with a legacy script, post-quantum data of a format other than 0,
+  a legacy coin, a coin of a receiver that was not requested, an address other than the
+  receiver's lookup address, or a coin with a field out of range (a transaction id, output index,
+  value, height, scheme or commitment that cannot be read, `UtxoRefreshFault::MalformedCoin`)
+  fails the refresh with the new `SlipstreamError::UtxoRefresh(UtxoRefreshFault)`, and nothing of
+  that answer is stored; a refresh that needs a 33rd round fails with
+  `UtxoRefreshFault::WatchWindowKeptGrowing`.
+  `TransparentStats::pq_coins()` counts the post-quantum coins among `utxos`; its field is
+  private, so `TransparentStats` can no longer be built with a struct literal outside the crate.
 - `scan::scan_chunks` and `scheduler::run_to_completion` take the sync pass's
   `enhance::PqSupportAnswer`, after `skipped_keys`.
 - The wallet facades answer the two new wallet-trait methods for post-quantum spending
@@ -115,16 +139,15 @@ workspace.
 - Direct TLS gRPC connects with hyper-util's `HttpConnector`, as tonic's own connector did: the
   addresses of a host are tried with IPv6 and IPv4 raced (happy eyeballs), so a host whose IPv6
   address does not answer is reached over IPv4.
-- Builds against unreleased librustzcash from git rev `794d6269`, the `nu8-optimistic`
-  integration branch: librustzcash main at `3479db43` (zcash/librustzcash#2333, #3273 and NU8,
-  plus Arti 0.44 (#3507), the post-quantum P2SH receivers (ZIP 273) and the NU8 Sapling rules
-  (ZIP 219)) with the open NU8 wallet-support PRs #3703, #3705, #3706, #3707, #3710, #3712,
-  #3715 and #3717 merged on top. With it come the released `orchard 0.17.0`,
-  `sapling-crypto 0.10.0` and `zcash_script 0.7.1` from crates.io, and `zcash_transparent 0.13.0`,
-  `zcash_primitives 0.32.0`, `zcash_keys 0.18.0`, `zcash_protocol 0.12.0` and
-  `zcash_address 0.15.0` from the git rev. The sparse persistence lane follows
-  upstream's `put_blocks` checkpoint planning and anchor retention (#3273), so it writes the note
-  commitment tree checkpoints that upstream's `put_blocks` writes.
+- Builds against the librustzcash crates published on crates.io: `zcash_client_backend 0.26.0` and
+  `zcash_client_sqlite 0.24.0`, with the point releases of the lower crates they bring
+  (`zcash_keys 0.18.1`, `zcash_primitives 0.32.1`, `zcash_protocol 0.12.1`,
+  `zcash_transparent 0.13.1`, `zcash_address 0.15.1`), `pczt 0.11.0`, `zip321 0.11` and
+  `zcash_pool_migration 0.3.0`. The generation brings the spendability redesign, the NU8 wallet
+  rules, the post-quantum P2SH receivers (ZIP 273), the NU8 Sapling rules (ZIP 219) and Arti 0.44,
+  together with the released `orchard 0.17.0`, `sapling-crypto 0.10.0` and `zcash_script 0.7.1`.
+  The sparse persistence lane follows upstream's `put_blocks` checkpoint planning and anchor
+  retention, so it writes the note commitment tree checkpoints that upstream's `put_blocks` writes.
 - The sparse persistence facade forwards the transaction expiry that
   `reserve_next_n_ephemeral_addresses` now takes (ZIP 333 address windows; zcash/librustzcash#3578),
   so librustzcash releases an ephemeral address reservation whose transaction expired unmined.
@@ -134,6 +157,9 @@ workspace.
   other operations that reach the wallet db outside a scan.
 - The sparse persistence facade forwards `get_pq_spending_key_origins`, which librustzcash now
   requires of `WalletRead`, to the wallet db; the write-behind facade refuses it.
+- The sparse persistence facade forwards the `SpendPurpose` that `get_received_outputs` now
+  takes (received-output confirmations per spend purpose; zcash/librustzcash#3744) to the wallet
+  db; the write-behind facade still refuses the call.
 - The persistence facades follow librustzcash's `TransparentReceiver`, which replaces the plain
   transparent address in the wallet APIs (`get_transparent_receivers`,
   `get_transparent_receiver_accounts`, `get_transparent_address_metadata`, `schedule_next_check`,

@@ -15,56 +15,28 @@
 // Commercial licensing: see COMMERCIAL-LICENSE.md.
 
 //! The server's post-quantum transparent support, read from its `GetLightdInfo` reply.
-//!
-//! `zcash_client_backend` binds lightwallet-protocol v0.5.0, whose `LightdInfo` has no
-//! `pqTransparentSupport` field and drops it on decode. This module sends the same
-//! `GetLightdInfo` call over the connection's transport and decodes the reply with a binding of
-//! that one v0.7.0 field.
 
-use http::uri::PathAndQuery;
-use tonic::{GrpcMethod, Status, client::Grpc};
-use tonic_prost::ProstCodec;
-use zcash_client_backend::proto::service::Empty;
+use tonic::Code;
+use zcash_client_backend::proto::service::{Empty, LightdInfo};
 
-use super::{
-    LwdTransport, RpcTransport, bridge_transport, current_factory, unary_health_request,
-    with_owner_health, with_unary_timeout,
-};
+use super::{LwdClient, status_err, unary_outcome, with_rpc_client};
 use crate::error::SlipstreamError;
 
-/// The gRPC service that serves `GetLightdInfo`.
-const SERVICE: &str = "cash.z.wallet.sdk.rpc.CompactTxStreamer";
-
-/// The `GetLightdInfo` method name.
-const GET_LIGHTD_INFO: &str = "GetLightdInfo";
-
-/// The request path of `GetLightdInfo`, as the generated client sends it.
-const GET_LIGHTD_INFO_PATH: &str = "/cash.z.wallet.sdk.rpc.CompactTxStreamer/GetLightdInfo";
-
-/// Error context of the query, in transport and timeout errors.
-const CONTEXT: &str = "get_lightd_info (post-quantum transparent support)";
-
-/// Whether a light wallet server serves post-quantum transparent history: address RPCs that
-/// accept post-quantum lookup addresses (lightwallet-protocol v0.7.0 `pqTransparentSupport`).
+/// Whether a light wallet server serves post-quantum transparent coins and history: address RPCs
+/// that accept post-quantum lookup addresses (lightwallet-protocol v0.7.0
+/// `pqTransparentSupport`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum PqTransparentSupport {
     /// The server advertises the support.
     Supported,
-    /// The server does not advertise it, or predates the field, or it could not be asked.
+    /// The server does not advertise it, or predates the field.
     Unsupported,
 }
 
-/// lightwallet-protocol v0.7.0 `LightdInfo`, reduced to field 19, `pqTransparentSupport`.
-/// Decoding skips every other field, and an older server's reply, which has no field 19,
-/// decodes as `false`.
-#[derive(Clone, PartialEq, prost::Message)]
-struct PqLightdInfo {
-    #[prost(bool, tag = "19")]
-    pq_transparent_support: bool,
-}
-
-impl From<PqLightdInfo> for PqTransparentSupport {
-    fn from(info: PqLightdInfo) -> Self {
+impl From<&LightdInfo> for PqTransparentSupport {
+    /// The support `info` advertises in its field 19, `pqTransparentSupport`. An older server's
+    /// reply has no field 19 and decodes as `false`.
+    fn from(info: &LightdInfo) -> Self {
         if info.pq_transparent_support {
             Self::Supported
         } else {
@@ -73,83 +45,47 @@ impl From<PqLightdInfo> for PqTransparentSupport {
     }
 }
 
-/// Asks the server for its post-quantum transparent support, in the connection's scope (see
-/// [`super::TrackedConnection::pq_transparent_support`]).
-///
-/// The query goes over a fresh pipe through the OHTTP factory in scope, with the same request
-/// health handling as every other RPC; without a factory, over `plain`, the connection's own
-/// transport. With neither there is nothing to send it over, and the server counts as
-/// unsupported.
-pub(super) async fn read(
-    plain: Option<LwdTransport>,
+/// Asks the server behind `client` for its post-quantum transparent support: its `GetLightdInfo`
+/// reply, sent as [`super::get_lightd_info`] sends it (over a fresh pipe through the OHTTP
+/// factory in scope, else over `client`). A server that does not implement `GetLightdInfo`
+/// answers [`PqTransparentSupport::Unsupported`], as `zcash_client_backend`'s `sync::run`
+/// reads it; every other failed request is an error.
+pub(crate) async fn pq_transparent_support(
+    client: &mut LwdClient,
 ) -> Result<PqTransparentSupport, SlipstreamError> {
-    let request = match (current_factory(), plain) {
-        (Some(factory), _) => Box::pin(bridge_transport(factory)).await?,
-        (None, Some(transport)) => RpcTransport {
-            transport,
-            health: unary_health_request(),
-        },
-        (None, None) => {
-            tracing::debug!(
-                "the server's post-quantum transparent support cannot be read over this \
-                 connection (no transport of its own, no OHTTP factory in scope); \
-                 counting it as unsupported"
-            );
-            return Ok(PqTransparentSupport::Unsupported);
+    const CONTEXT: &str = "get_lightd_info";
+    with_rpc_client(client, async |client| {
+        match unary_outcome(CONTEXT, client.get_lightd_info(Empty {})).await? {
+            Ok(reply) => Ok(PqTransparentSupport::from(&reply.into_inner())),
+            Err(status) if status.code() == Code::Unimplemented => {
+                Ok(PqTransparentSupport::Unsupported)
+            }
+            Err(status) => Err(status_err(CONTEXT, status)),
         }
-    };
-    let info =
-        with_owner_health(request.health, Box::pin(get_lightd_info(request.transport))).await?;
-    Ok(PqTransparentSupport::from(info))
-}
-
-/// `GetLightdInfo` over `transport`, decoded with [`PqLightdInfo`], under the same unary
-/// deadline and status mapping as [`super::get_lightd_info`].
-async fn get_lightd_info(transport: LwdTransport) -> Result<PqLightdInfo, SlipstreamError> {
-    let mut grpc = Grpc::new(transport);
-    with_unary_timeout(CONTEXT, async {
-        grpc.ready()
-            .await
-            .map_err(|error| Status::unknown(format!("Service was not ready: {error}")))?;
-        let mut request = tonic::Request::new(Empty {});
-        request
-            .extensions_mut()
-            .insert(GrpcMethod::new(SERVICE, GET_LIGHTD_INFO));
-        grpc.unary(
-            request,
-            PathAndQuery::from_static(GET_LIGHTD_INFO_PATH),
-            ProstCodec::<Empty, PqLightdInfo>::default(),
-        )
-        .await
     })
     .await
 }
 
 #[cfg(test)]
 mod tests {
-    use std::convert::Infallible;
-
-    use bytes::Bytes;
-    use http::{HeaderMap, HeaderValue, Response};
-    use http_body::Frame;
-    use http_body_util::StreamBody;
     use prost::Message;
-    use tonic::body::Body;
     use zcash_client_backend::proto::service::LightdInfo;
 
-    use super::{PqLightdInfo, PqTransparentSupport};
-    use crate::grpc::{TrackedConnection, transport::tests::fixture_transport};
+    use super::PqTransparentSupport;
+    use crate::{
+        error::SlipstreamError,
+        grpc::{
+            LwdClient, TrackedConnection,
+            transport::tests::{GET_LIGHTD_INFO, fixture_transport, grpc_reply, grpc_status_reply},
+        },
+    };
 
-    /// The two fields lightwallet-protocol v0.7.0 adds to `LightdInfo` after the v0.5.0 ones.
-    #[derive(Clone, PartialEq, prost::Message)]
-    struct V07Additions {
-        #[prost(bool, tag = "19")]
-        pq_transparent_support: bool,
-        #[prost(bool, tag = "20")]
-        pq_compact_support: bool,
-    }
+    /// Field 19 (`pqTransparentSupport`, a varint) set to true, as a v0.7.0 server encodes it.
+    /// Protobuf merges concatenated encodings of one message, so these bytes after the encoded
+    /// v0.5.0 fields make one encoded v0.7.0 `LightdInfo`.
+    const FIELD_19_TRUE: [u8; 3] = [0x98, 0x01, 0x01];
 
-    /// Every field the v0.5.0 binding knows, set as a mainnet server would report them.
+    /// Every field lightwallet-protocol v0.5.0 knows, set as a mainnet server would report them.
     fn v05_fields(protocol_version: &str) -> LightdInfo {
         LightdInfo {
             version: "v0.4.18".into(),
@@ -170,33 +106,19 @@ mod tests {
             upgrade_name: "NU8".into(),
             upgrade_height: 3_200_000,
             lightwallet_protocol_version: protocol_version.into(),
+            ..LightdInfo::default()
         }
     }
 
-    /// A v0.7.0 server's `LightdInfo`: all twenty fields, `pqTransparentSupport` as given.
-    /// Protobuf merges concatenated encodings of one message, so the v0.5.0 fields followed by
-    /// the v0.7.0 additions are one encoded v0.7.0 `LightdInfo`.
-    fn v07_lightd_info(pq_transparent_support: bool) -> Vec<u8> {
+    /// A v0.7.0 server's encoded `LightdInfo` that advertises the support.
+    fn v07_supporting() -> Vec<u8> {
         let mut encoded = v05_fields("v0.7.0").encode_to_vec();
-        V07Additions {
-            pq_transparent_support,
-            pq_compact_support: true,
-        }
-        .encode(&mut encoded)
-        .expect("a Vec grows to fit");
+        encoded.extend_from_slice(&FIELD_19_TRUE);
         encoded
     }
 
     fn support_of(encoded: &[u8]) -> PqTransparentSupport {
-        PqTransparentSupport::from(PqLightdInfo::decode(encoded).expect("decodes"))
-    }
-
-    #[test]
-    fn pq_flag_true_decodes_as_supported() {
-        assert_eq!(
-            support_of(&v07_lightd_info(true)),
-            PqTransparentSupport::Supported
-        );
+        PqTransparentSupport::from(&LightdInfo::decode(encoded).expect("decodes"))
     }
 
     /// An older server's reply has no field 19.
@@ -206,51 +128,30 @@ mod tests {
         assert_eq!(support_of(&encoded), PqTransparentSupport::Unsupported);
     }
 
-    /// A connection built from a bare client, outside any OHTTP scope, has nothing to send the
-    /// query over: it answers `Unsupported` without dialling. The lazy channel would fail to
-    /// resolve its `.invalid` host if anything dialled it.
-    #[cfg(feature = "zcash_client_sqlite")]
+    /// The flag is field 19 of the `LightdInfo` that the generated client decodes: a reply that
+    /// carries it set reads as `Supported`, asked with `GetLightdInfo`.
     #[tokio::test]
-    async fn a_connection_without_transport_or_factory_reads_unsupported_offline() {
-        let client = crate::grpc::LwdClient::new(
-            tonic::transport::Endpoint::from_static("http://pq-support.invalid")
-                .connect_lazy()
-                .into(),
-        );
-        let connection = TrackedConnection::in_context(client);
+    async fn pq_support_flag_read_from_lightd_info() {
         assert_eq!(
-            connection
-                .pq_transparent_support()
-                .await
-                .expect("no network error"),
-            PqTransparentSupport::Unsupported
+            support_of(&v07_supporting()),
+            PqTransparentSupport::Supported
+        );
+
+        let (transport, seen) = fixture_transport(grpc_reply(&[v07_supporting()]), false).await;
+        let support = super::pq_transparent_support(&mut LwdClient::new(transport))
+            .await
+            .expect("answers");
+        assert_eq!(support, PqTransparentSupport::Supported);
+        assert_eq!(
+            seen.lock().expect("not poisoned").as_deref(),
+            Some(GET_LIGHTD_INFO)
         );
     }
 
-    /// A unary gRPC reply carrying `message`.
-    fn unary_reply(message: &[u8]) -> Response<Body> {
-        let length = u32::try_from(message.len()).expect("a small message");
-        let mut data = vec![0u8];
-        data.extend_from_slice(&length.to_be_bytes());
-        data.extend_from_slice(message);
-        let mut trailers = HeaderMap::new();
-        trailers.insert("grpc-status", HeaderValue::from_static("0"));
-        let frames = futures_util::stream::iter([
-            Ok::<_, Infallible>(Frame::data(Bytes::from(data))),
-            Ok(Frame::trailers(trailers)),
-        ]);
-        let mut response = Response::new(Body::new(StreamBody::new(frames)));
-        response
-            .headers_mut()
-            .insert("content-type", HeaderValue::from_static("application/grpc"));
-        response
-    }
-
-    /// A direct connection sends `GetLightdInfo` over its own transport and reads field 19 of
-    /// the reply.
+    /// A tracked connection asks over its own client, in its scope.
     #[tokio::test]
-    async fn a_plain_connection_reads_the_flag_over_its_transport() {
-        let (transport, seen) = fixture_transport(unary_reply(&v07_lightd_info(true)), false).await;
+    async fn a_tracked_connection_reads_the_flag() {
+        let (transport, seen) = fixture_transport(grpc_reply(&[v07_supporting()]), false).await;
         let connection = TrackedConnection::plain(transport);
         assert_eq!(
             connection.pq_transparent_support().await.expect("answers"),
@@ -258,7 +159,38 @@ mod tests {
         );
         assert_eq!(
             seen.lock().expect("not poisoned").as_deref(),
-            Some("/cash.z.wallet.sdk.rpc.CompactTxStreamer/GetLightdInfo")
+            Some(GET_LIGHTD_INFO)
         );
+    }
+
+    /// A server that does not implement `GetLightdInfo` serves no post-quantum coins, as
+    /// `zcash_client_backend`'s sync reads it.
+    #[tokio::test]
+    async fn an_unimplemented_lightd_info_reads_as_unsupported() {
+        let (transport, seen) = fixture_transport(grpc_status_reply("12"), false).await;
+        let support = super::pq_transparent_support(&mut LwdClient::new(transport))
+            .await
+            .expect("the refusal reads as an answer");
+        assert_eq!(support, PqTransparentSupport::Unsupported);
+        assert_eq!(
+            seen.lock().expect("not poisoned").as_deref(),
+            Some(GET_LIGHTD_INFO)
+        );
+    }
+
+    /// Any other refusal still fails the request, as a transport error.
+    #[tokio::test]
+    async fn another_failed_lightd_info_is_still_an_error() {
+        // 14 is unavailable, 13 internal.
+        for status in ["14", "13"] {
+            let (transport, _) = fixture_transport(grpc_status_reply(status), false).await;
+            let error = super::pq_transparent_support(&mut LwdClient::new(transport))
+                .await
+                .expect_err("the refusal fails the request");
+            assert!(
+                matches!(error, SlipstreamError::Transport(_)),
+                "{status}: {error:?}"
+            );
+        }
     }
 }
