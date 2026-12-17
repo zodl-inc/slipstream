@@ -62,9 +62,11 @@ workspace.
 ### Changed
 
 - Slipstream now fetches post-quantum transparent history from servers that advertise support
-  (lightwallet-protocol `pqTransparentSupport`), completes history before NU8 locally, and skips
-  (counted) otherwise. On a custom network (`SlipstreamNetwork::Custom`), whose NU8 height
-  Slipstream does not know, it skips all of that history. A sync pass asks its server for the
+  (lightwallet-protocol `pqTransparentSupport`) and skips (counted) otherwise. librustzcash
+  requests that history only from NU8 activation to the chain tip, and none on a network without
+  an NU8 height (zcash/librustzcash#3735), so Slipstream neither completes history before NU8
+  locally nor skips the history of a custom network (`SlipstreamNetwork::Custom`), whose NU8
+  height it does not know: no such request reaches it. A sync pass asks its server for the
   support at most once. The public `enhance::run_enhancement` and
   `enhance::run_enhancement_isolated` take a bare client, which cannot read the support outside
   an OHTTP connection's scope: there they never fetch post-quantum history and count its requests
