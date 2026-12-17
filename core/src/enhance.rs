@@ -2629,10 +2629,11 @@ mod tests {
     }
 
     /// On a custom network Slipstream does not know NU8's height (its activation heights have no
-    /// NU8 field yet), so it cannot tell which history may hold post-quantum outputs. The request
-    /// is skipped and counted: the server is not asked and the wallet records nothing.
+    /// NU8 field yet). librustzcash issues post-quantum history requests only from NU8
+    /// activation (zcash/librustzcash#3735), so the wallet issues none here: the pass asks no
+    /// server and opens no connection.
     #[tokio::test]
-    async fn a_custom_network_skips_without_notify() {
+    async fn a_custom_network_issues_no_post_quantum_history_request() {
         let dir = tempfile::tempdir().expect("tempdir");
         let network = crate::network::SlipstreamNetwork::Custom {
             constants: zcash_protocol::consensus::NetworkType::Main,
@@ -2644,7 +2645,7 @@ mod tests {
             BlockHeight::from_u32(1_000),
             BlockHeight::from_u32(1_100),
         );
-        let request = pq_request(&mut session).expect("the receiver's history is due");
+        assert_eq!(pq_request(&mut session), None, "no history request");
 
         let connects = std::cell::Cell::new(0u32);
         let mut support = Advertises::new(PqTransparentSupport::Supported);
@@ -2663,17 +2664,8 @@ mod tests {
         .await
         .expect("the pass needs no server");
 
-        assert!(
-            skipped_keys.contains(&pq_skip_key(&request)),
-            "the skip is counted"
-        );
         assert_eq!(support.asked, 0, "the server's support was not asked");
         assert_eq!(connects.get(), 0, "no connection was opened");
-        assert_eq!(
-            pq_request(&mut session).as_ref(),
-            Some(&request),
-            "nothing was recorded"
-        );
     }
 
     /// A post-quantum history reply with a transaction larger than any block can hold fails the
@@ -2839,20 +2831,19 @@ mod tests {
         );
     }
 
-    /// History before NU8 cannot hold a post-quantum output, so the whole of it is recorded
-    /// as checked in one step, with no server: the wallet's next request starts at NU8.
-    /// librustzcash accepts the completion request built from the issued one.
+    /// History before NU8 cannot hold a post-quantum output, so librustzcash requests none of
+    /// it (zcash/librustzcash#3735): a wallet whose chain tip is below NU8 issues no request, and
+    /// once the tip passes NU8 the receiver's history request starts at NU8.
     #[tokio::test]
-    async fn pre_upgrade_history_is_completed_in_one_step() {
+    async fn pre_upgrade_history_is_not_requested() {
         let dir = tempfile::tempdir().expect("tempdir");
         let nu8 = mainnet_nu8();
         let birthday = nu8 - 20_000;
         let mut session = pq_wallet(&dir, birthday, nu8 - 1);
-        let first = pq_request(&mut session).expect("the receiver's history is due");
-        assert_eq!(first.block_range_start(), birthday);
-        assert!(
-            first.block_range_end().is_some_and(|end| end < nu8),
-            "one request covers one window: {first:?}"
+        assert_eq!(
+            pq_request(&mut session),
+            None,
+            "no history request below NU8"
         );
 
         let connects = std::cell::Cell::new(0u32);
@@ -2861,7 +2852,6 @@ mod tests {
         assert_eq!(connects.get(), 0, "no connection was opened");
         assert_eq!(support.asked, 0, "the server's support was not asked");
 
-        // The wallet requests history up to its chain tip only; past NU8 it asks for the rest.
         session
             .update_chain_tip(u64::from(nu8) + 100)
             .expect("chain tip");

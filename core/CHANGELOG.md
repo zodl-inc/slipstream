@@ -115,14 +115,14 @@ workspace.
 - Direct TLS gRPC connects with hyper-util's `HttpConnector`, as tonic's own connector did: the
   addresses of a host are tried with IPv6 and IPv4 raced (happy eyeballs), so a host whose IPv6
   address does not answer is reached over IPv4.
-- Builds against unreleased librustzcash from git rev `794d6269`, the `nu8-optimistic`
+- Builds against unreleased librustzcash from git rev `6727ff87`, the `nu8-optimistic`
   integration branch: librustzcash main at `3479db43` (zcash/librustzcash#2333, #3273 and NU8,
   plus Arti 0.44 (#3507), the post-quantum P2SH receivers (ZIP 273) and the NU8 Sapling rules
-  (ZIP 219)) with the open NU8 wallet-support PRs #3703, #3705, #3706, #3707, #3710, #3712,
-  #3715 and #3717 merged on top. With it come the released `orchard 0.17.0`,
-  `sapling-crypto 0.10.0` and `zcash_script 0.7.1` from crates.io, and `zcash_transparent 0.13.0`,
-  `zcash_primitives 0.32.0`, `zcash_keys 0.18.0`, `zcash_protocol 0.12.0` and
-  `zcash_address 0.15.0` from the git rev. The sparse persistence lane follows
+  (ZIP 219)) with the open NU8 wallet-support PRs #3703, #3705, #3706, #3710, #3712, #3715,
+  #3723, #3725, #3726, #3728, #3734, #3735, #3737, #3742 and #3744 merged on top. With it come
+  the released `orchard 0.17.0`, `sapling-crypto 0.10.0` and `zcash_script 0.7.1` from
+  crates.io, and `zcash_transparent 0.13.0`, `zcash_primitives 0.32.0`, `zcash_keys 0.18.0`,
+  `zcash_protocol 0.12.0` and `zcash_address 0.15.0` from the git rev. The sparse persistence lane follows
   upstream's `put_blocks` checkpoint planning and anchor retention (#3273), so it writes the note
   commitment tree checkpoints that upstream's `put_blocks` writes.
 - The sparse persistence facade forwards the transaction expiry that
@@ -134,6 +134,9 @@ workspace.
   other operations that reach the wallet db outside a scan.
 - The sparse persistence facade forwards `get_pq_spending_key_origins`, which librustzcash now
   requires of `WalletRead`, to the wallet db; the write-behind facade refuses it.
+- The sparse persistence facade forwards the `SpendPurpose` that `get_received_outputs` now
+  takes (received-output confirmations per spend purpose; zcash/librustzcash#3744) to the wallet
+  db; the write-behind facade still refuses the call.
 - The persistence facades follow librustzcash's `TransparentReceiver`, which replaces the plain
   transparent address in the wallet APIs (`get_transparent_receivers`,
   `get_transparent_receiver_accounts`, `get_transparent_address_metadata`, `schedule_next_check`,

@@ -170,6 +170,7 @@ mod tests {
             upgrade_name: "NU8".into(),
             upgrade_height: 3_200_000,
             lightwallet_protocol_version: protocol_version.into(),
+            ..LightdInfo::default()
         }
     }
 
