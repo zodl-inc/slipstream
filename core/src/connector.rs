@@ -46,8 +46,7 @@ use arti_client::{
     DataStream, StreamPrefs, TorClient,
     config::{BoolOrAuto, TorClientConfigBuilder},
 };
-use hyper_util::rt::TokioIo;
-use tonic::transport::{ClientTlsConfig, Endpoint as TonicEndpoint, Uri};
+use tonic::transport::{Endpoint as TonicEndpoint, Uri};
 use tor_rtcompat::PreferredRuntime;
 use tower_service::Service;
 
@@ -203,6 +202,9 @@ impl TorConn {
         dangerously_trust_everyone: bool,
         client_trace_prefix: Option<String>,
     ) -> Result<Self, SlipstreamError> {
+        // First: Arti builds its TLS to Tor relays from the process-wide default provider when
+        // its runtime is created.
+        crate::tls::install_default_crypto_provider();
         let boot =
             |e: &dyn std::fmt::Display| SlipstreamError::Transport(format!("tor bootstrap: {e}"));
         let runtime = PreferredRuntime::current().map_err(|e| boot(&e))?;
@@ -240,6 +242,11 @@ impl TorConn {
     }
 
     /// Wrap an already-bootstrapped arti client (e.g. one shared with another component).
+    ///
+    /// Arti built that client's TLS from the process-wide default rustls provider when its
+    /// runtime was created, so the host installs a default before it creates the client:
+    /// [`crate::tls::install_default_crypto_provider`], or a provider of its own. Without one it
+    /// panics in Arti. Which provider the client uses is the one installed then.
     pub fn from_client(
         client: Arc<TorClient<PreferredRuntime>>,
         client_trace_prefix: Option<String>,
@@ -465,30 +472,41 @@ impl TorConn {
         if endpoint.host.ends_with(".onion") {
             prefs.connect_to_onion_services(BoolOrAuto::Explicit(true));
         }
-        let mut ep = TonicEndpoint::from(uri)
+        // TLS, when the endpoint has it, runs in the connector on Slipstream's provider
+        // (X25519MLKEM768 offered), not the process-wide default (crate::tls::GrpcConnector).
+        let (ep, connector) = if endpoint.tls {
+            let ep = crate::tls::tls_endpoint(endpoint).map_err(SlipstreamError::Config)?;
+            let config = crate::tls::grpc_client_config(crate::tls::webpki_root_store())
+                .map_err(SlipstreamError::Transport)?;
+            let connector = crate::tls::GrpcConnector::tls(
+                TorTcpConnector { client, prefs },
+                &endpoint.host,
+                config,
+            )
+            .map_err(SlipstreamError::Config)?;
+            (ep, connector)
+        } else {
+            (
+                TonicEndpoint::from(uri),
+                crate::tls::GrpcConnector::plain(TorTcpConnector { client, prefs }),
+            )
+        };
+        let ep = ep
             .connect_timeout(TOR_GRPC_CONNECT_TIMEOUT)
             .timeout(TOR_GRPC_REQUEST_TIMEOUT)
             .http2_keep_alive_interval(TOR_GRPC_KEEPALIVE_INTERVAL)
             .keep_alive_timeout(TOR_GRPC_KEEPALIVE_TIMEOUT)
             .keep_alive_while_idle(false);
-        if endpoint.tls {
-            ep = ep
-                .tls_config(ClientTlsConfig::new().with_webpki_roots())
-                .map_err(|e| SlipstreamError::Transport(format!("tls config: {e}")))?;
-        }
-        let channel = ep
-            .connect_with_connector(TorTcpConnector { client, prefs })
-            .await
-            .map_err(|e| {
-                let source = std::error::Error::source(&e)
-                    .map(|s| format!(" ({s})"))
-                    .unwrap_or_default();
-                SlipstreamError::Transport(format!(
-                    "tor connect {}: {e}{source}",
-                    crate::ohttp::log_host(networks, &endpoint.host)
-                ))
-            })?;
-        Ok(TrackedConnection::plain(LwdClient::new(channel.into())))
+        let channel = ep.connect_with_connector(connector).await.map_err(|e| {
+            let source = std::error::Error::source(&e)
+                .map(|s| format!(" ({s})"))
+                .unwrap_or_default();
+            SlipstreamError::Transport(format!(
+                "tor connect {}: {e}{source}",
+                crate::ohttp::log_host(networks, &endpoint.host)
+            ))
+        })?;
+        Ok(TrackedConnection::plain(channel.into()))
     }
 }
 
@@ -500,7 +518,7 @@ struct TorTcpConnector {
 }
 
 impl Service<Uri> for TorTcpConnector {
-    type Response = TokioIo<DataStream>;
+    type Response = DataStream;
     type Error = Box<dyn std::error::Error + Send + Sync>;
     type Future = Pin<Box<dyn Future<Output = Result<Self::Response, Self::Error>> + Send>>;
 
@@ -524,7 +542,7 @@ impl Service<Uri> for TorTcpConnector {
             let stream = client
                 .connect_with_prefs((host.as_str(), port), &prefs)
                 .await?;
-            Ok(TokioIo::new(stream))
+            Ok(stream)
         })
     }
 }
@@ -616,11 +634,6 @@ pub(crate) async fn connect_via_tracked(
     tor: Option<&TorConn>,
     purpose: ConnPurpose,
 ) -> Result<TrackedConnection, SlipstreamError> {
-    if crate::ohttp::relay_for(networks, &endpoint.host).is_none() {
-        return connect_via(networks, endpoint, tor, purpose)
-            .await
-            .map(TrackedConnection::plain);
-    }
     if let Some(tor) = tor {
         return tor
             .connect(
@@ -982,22 +995,17 @@ mod tests {
     #[tokio::test]
     async fn shared_connection_is_not_reused_under_another_configuration() {
         use crate::ohttp::tests::{example_networks, example_testnet_with_another_signer};
-        let tor = TorConn::from_client(
-            arti_client::TorClient::builder()
-                .create_unbootstrapped()
-                .expect("unbootstrapped tor client"),
-            None,
-        );
+        let tor = TorConn::from_client(crate::ohttp::tests::unbootstrapped_tor_client(), None);
         let endpoint = ohttp_endpoint();
         let opens = std::cell::Cell::new(0);
         // Opens a connection without any network: a lazy channel, counted.
         let open = || {
             opens.set(opens.get() + 1);
-            std::future::ready(Ok(TrackedConnection::plain(LwdClient::new(
+            std::future::ready(Ok(TrackedConnection::plain(
                 TonicEndpoint::from_static("http://shared-connection.invalid")
                     .connect_lazy()
                     .into(),
-            ))))
+            )))
         };
 
         // An earlier session opened the endpoint's shared connection under the example

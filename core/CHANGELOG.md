@@ -10,6 +10,183 @@ workspace.
 
 ## [Unreleased]
 
+## [0.9.0] - 2026-12-18
+
+### Added
+
+- Post-quantum OHTTP (the version 2 envelope and version 2 relay weights stay off until the host
+  turns them on; the hybrid suite and its pool apply whenever a key document offers it):
+  - The hybrid HPKE suite MLKEM1024-P384 (`0x0051`) is used whenever the gateway's key document
+    offers it (the strongest suite offered, never one below the network's
+    `OhttpConfig::pq_floor`); requests are padded for their suite, and every post of one request,
+    across its attempts (the freshness retry included), is sealed under the suite of its first
+    sealing or not at all.
+  - `ohttp::sender_pool`: a per-process pool of prepared HPKE sender contexts per gateway key
+    (hybrid suite only; 16 contexts, filled when a key is loaded and after requests use it, never
+    on a timer, on low-priority background threads, at most 2 on devices of up to 4 cores and 4
+    otherwise, never more than the contexts missing; taken oldest first; dropped unused once 5
+    minutes old by the monotonic or the wall clock, when the pool is next used; discarded with
+    its fill threads stopped on a key change, a classic key or a refused key; zeroized, never
+    persisted; inline sealing when empty), `clear()` for the host (on going to the background:
+    empties every pool and stops its fill threads until the next key load or request), and
+    `seal_stats()` / `reset_seal_stats()`: counts and durations of the sealings for the
+    measurement of a sync burst (no request, host or transaction data); `seal_stats_json()` with
+    the debug-only feature `client-trace`, for an SDK's debug FFI.
+  - `ohttp::envelope_v2`: the version 2 key-configuration envelope (Ed25519 + SLH-DSA-SHA2-256s)
+    with its anti-rollback state in a `RollbackStorage` the host provides
+    (`envelope_v2::install(network, EnvelopeV2Settings, storage)`, or
+    `envelope_v2::install_verifier` with the host's own verifier, one per process). Without an
+    installation a network reads the version 1 envelope exactly as before. With one, its clients
+    read the version 2 envelope only, through the relays and then the version 2 DNS manifest and
+    parts, verified on a blocking thread. `EnvelopeV2Settings::new` reads keys trimmed in either
+    case, names the field of a refused value and refuses a `min_signing_generation` above the
+    highest configured signing generation.
+  - `SlipstreamError::OhttpState`: the version 2 anti-rollback state could not be read or written
+    (an unreadable state, a failing storage); no envelope is used until the host repairs it.
+  - Version 2 relay weights (Ed25519 + ML-DSA-87, per-relay exclusion): with the network's
+    post-quantum relay weights key on its `OhttpConfig` (`envelope_v2::parse_relay_weights_pq_key`)
+    and its state loaded (`envelope_v2::relay_weights_storage_path`, `FileRelayWeightsStorage`),
+    the object every accepted version 2 envelope carries sets the relays' shares and exclusions;
+    an excluded relay gets no request, probe or key fetch while the object is valid. Without the
+    key nothing changes.
+  - CLI: the `--ohttp-config` values `pq_floor` (`pq1` only with the version 2 envelope),
+    `signing_pubkey_v2_ed25519`, `signing_pubkey_pq`, their `_next` successors,
+    `min_signing_generation`, `envelope_v2_state` and `relay_weights_pubkey_pq` (version 2 relay
+    weights, state next to `envelope_v2_state`; a key that cannot be used is reported and left
+    out); `--ohttp-seal-stats`.
+
+- `tls::install_default_crypto_provider()` installs Slipstream's rustls provider (aws-lc-rs,
+  X25519MLKEM768 offered first) as the process-wide default unless a default is installed
+  already, and returns `tls::ProcessDefault`: `Slipstream`, or `Other { post_quantum }` for a
+  provider installed earlier, which stays in place. Every call returns the same answer; the
+  outcome is logged once.
+
+### Changed
+
+- Slipstream now fetches post-quantum transparent history from servers that advertise support
+  (lightwallet-protocol `pqTransparentSupport`) and skips (counted) otherwise. librustzcash
+  requests that history only from NU8 activation to the chain tip, and none on a network without
+  an NU8 height (zcash/librustzcash#3735), so Slipstream neither completes history before NU8
+  locally nor skips the history of a custom network (`SlipstreamNetwork::Custom`), whose NU8
+  height it does not know: no such request reaches it. A sync pass asks its server for the
+  support at most once. The public `enhance::run_enhancement` asks the support
+  over the client it is given, and `enhance::run_enhancement_isolated` over that client with Tor
+  off and over an isolated Tor connection of its own with Tor on, so that with Tor on nothing goes
+  over the client. A post-quantum history request runs to the chain tip, so each fetch asks for its
+  first 121 blocks at most, and records that window; the wallet's next request, in the next round
+  or pass, continues where the window ended. A post-quantum history reply to a window of more
+  than one block that holds more than 12,100 transactions is dropped as soon as the transaction
+  past that count arrives, and the first half of the window is asked for instead, again and again until a reply fits. That reply is
+  stored and the wallet records the half it covers, so a busy receiver's history advances one
+  piece at a time. A window of one block has no transaction count limit. A post-quantum history
+  reply fails the enhancement run with `SlipstreamError::MisbehavingServer`, and nothing of it is
+  stored, when it holds a transaction larger than 2,000,000 bytes (the consensus maximum block
+  size) or more bytes of transactions in all than its blocks can hold (2,000,000 per block, so
+  242,000,000 for the 121 blocks of a full window), where each transaction counts for at least 20
+  bytes, so a reply to a one-block window is cut off at 100,000 transactions. It fails as soon as
+  the transaction past the limit arrives. One sync pass serves up to 500 rounds of post-quantum
+  history (about 60,500 blocks) and continues on the next pass.
+- Slipstream now refreshes the unspent coins of the post-quantum receivers the wallet watches,
+  on servers that support them, as `zcash_client_backend`'s own sync does, except that it never
+  asks for coins mined below NU8 activation and asks nothing on a network where NU8 does not
+  activate. The server's support is read from the standard `LightdInfo` field
+  `pq_transparent_support`, which `zcash_client_backend` now decodes, and a server that does not
+  implement `GetLightdInfo` (gRPC status `Unimplemented`) reads as not supporting it; any other
+  failed `GetLightdInfo` request fails the call as a transport error. A sync pass asks it at most
+  once and its refresh and enhancement share the answer. When the coins stored make the wallet
+  watch more receivers, the refresh asks about those in one more round, up to 32 rounds per
+  account. `transparent::refresh_utxos` takes the sync pass's `enhance::PqSupportAnswer` and the
+  server's `config::Endpoint` after `progress`. A post-quantum answer holding a coin mined below
+  the requested height, a coin with a legacy script, post-quantum data of a format other than 0,
+  a legacy coin, a coin of a receiver that was not requested, an address other than the
+  receiver's lookup address, or a coin with a field out of range (a transaction id, output index,
+  value, height, scheme or commitment that cannot be read, `UtxoRefreshFault::MalformedCoin`)
+  fails the refresh with the new `SlipstreamError::UtxoRefresh(UtxoRefreshFault)`, and nothing of
+  that answer is stored; a refresh that needs a 33rd round fails with
+  `UtxoRefreshFault::WatchWindowKeptGrowing`.
+  `TransparentStats::pq_coins()` counts the post-quantum coins among `utxos`; its field is
+  private, so `TransparentStats` can no longer be built with a struct literal outside the crate.
+- `scan::scan_chunks` and `scheduler::run_to_completion` take the sync pass's
+  `enhance::PqSupportAnswer`, after `skipped_keys`.
+- The wallet facades answer the two new wallet-trait methods for post-quantum spending
+  (`get_pq_receiver_for_index` and `register_pq_spending_key`): the sparse facade forwards both to
+  the wallet database, and the write-behind facade refuses both, as it does the other calls a scan
+  never makes.
+- **Breaking (host action):** Slipstream's TLS moves from the ring to the
+  aws-lc-rs provider of rustls, and `zcash_client_backend`'s Tor support keeps ring compiled
+  in. With both providers in the graph, rustls no longer picks a process-wide default by
+  itself, and every `rustls::ClientConfig::builder()` in the host process panics until one is
+  installed; Arti and `zcash_client_backend`'s Tor HTTP client take that path. Hosts call
+  `tls::install_default_crypto_provider()` once at start-up, before any other TLS use (the
+  Swift and Android SDKs in their library-load init), or install a provider of their own.
+  Slipstream also calls it when a session starts and first thing in `TorConn::bootstrap`; a
+  Tor client handed to `TorConn::from_client` must be created after a default is installed.
+  The build compiles aws-lc-sys from C: a C compiler for the target, no CMake or NASM; iOS
+  builds must set `IPHONEOS_DEPLOYMENT_TARGET`. aws-lc-rs 1.19.0 and aws-lc-sys 0.47.0 are
+  pinned exactly; this is the non-FIPS build.
+- The OHTTP client (relay requests, key configuration fetches, DNS-over-HTTPS) and lightwalletd
+  gRPC over TLS (direct and over Tor) offer the hybrid post-quantum key exchange X25519MLKEM768,
+  whatever the process-wide default provider is: they pass Slipstream's provider explicitly, and
+  gRPC TLS now runs in Slipstream's connector instead of tonic's `ClientTlsConfig`. TLS 1.3
+  handshakes offer X25519MLKEM768 first with an X25519 share alongside, so a server without it
+  completes in one round trip on X25519; TLS 1.2 is unchanged. Trust anchors, hostname checks
+  and the verification policy are unchanged; the cryptographic backend under them changes. The
+  post-quantum key exchange protects the TLS connection only: the OHTTP (HPKE) encapsulation
+  and certificate signatures stay classical. Arti's TLS to Tor relays uses the process-wide
+  default, so it offers X25519MLKEM768 only when Slipstream's provider is the default, which
+  also changes that ClientHello.
+- `zodl-ohttp-client` is updated to 2.7.0 (with the features `unstable-anti-rollback` and
+  `unstable-relay-weights-v2`): the hybrid suite, the version 2 envelope (policy versions 1 and 2)
+  and version 2 relay weights.
+- Direct TLS gRPC connects with hyper-util's `HttpConnector`, as tonic's own connector did: the
+  addresses of a host are tried with IPv6 and IPv4 raced (happy eyeballs), so a host whose IPv6
+  address does not answer is reached over IPv4.
+- Builds against the librustzcash crates published on crates.io: `zcash_client_backend 0.26.0` and
+  `zcash_client_sqlite 0.24.0`, with the point releases of the lower crates they bring
+  (`zcash_keys 0.18.1`, `zcash_primitives 0.32.1`, `zcash_protocol 0.12.1`,
+  `zcash_transparent 0.13.1`, `zcash_address 0.15.1`), `pczt 0.11.0`, `zip321 0.11` and
+  `zcash_pool_migration 0.3.0`. The generation brings the spendability redesign, the NU8 wallet
+  rules, the post-quantum P2SH receivers (ZIP 273), the NU8 Sapling rules (ZIP 219) and Arti 0.44,
+  together with the released `orchard 0.17.0`, `sapling-crypto 0.10.0` and `zcash_script 0.7.1`.
+  The sparse persistence lane follows upstream's `put_blocks` checkpoint planning and anchor
+  retention, so it writes the note commitment tree checkpoints that upstream's `put_blocks` writes.
+- The sparse persistence facade forwards the transaction expiry that
+  `reserve_next_n_ephemeral_addresses` now takes (ZIP 333 address windows; zcash/librustzcash#3578),
+  so librustzcash releases an ephemeral address reservation whose transaction expired unmined.
+- The sparse persistence facade forwards `pq_p2sh_receiver_request` and `store_pq_p2sh_receivers`,
+  which librustzcash now requires of `WalletRead` and `WalletWrite` (ZIP 333 post-quantum receivers;
+  zcash/librustzcash#3586), to the wallet db. The write-behind facade refuses both, as it does the
+  other operations that reach the wallet db outside a scan.
+- The sparse persistence facade forwards `get_pq_spending_key_origins`, which librustzcash now
+  requires of `WalletRead`, to the wallet db; the write-behind facade refuses it.
+- The sparse persistence facade forwards the `SpendPurpose` that `get_received_outputs` now
+  takes (received-output confirmations per spend purpose; zcash/librustzcash#3744) to the wallet
+  db; the write-behind facade still refuses the call.
+- The persistence facades follow librustzcash's `TransparentReceiver`, which replaces the plain
+  transparent address in the wallet APIs (`get_transparent_receivers`,
+  `get_transparent_receiver_accounts`, `get_transparent_address_metadata`, `schedule_next_check`,
+  `mark_transparent_addresses_exposed`) and carries post-quantum P2SH receivers as well.
+  `refresh_utxos` asks lightwalletd for the UTXOs of the P2PKH and P2SH receivers only;
+  upstream's `sync` now also asks for those of the post-quantum receivers. Enhancement serves a
+  post-quantum receiver's history requests as described above.
+- UTXOs that `refresh_utxos` stores through `put_received_transparent_utxo` are now queued by
+  librustzcash for enhancement and spend detection (zcash/librustzcash#3227). Upgrading an existing
+  wallet database runs a one-time backfill of that queue.
+- Queued `ScanPriority::Anchor` work (#2333: the unscanned part of the chain-tip pruning window)
+  counts as pending tip work. At the start of a pass, `Progress::spendable()` is not set while an
+  `Anchor` range is queued. It is set when an `Anchor` range finishes scanning, as for `ChainTip`.
+- A block-hash mismatch between a scanned batch and the blocks the wallet holds is now a
+  continuity error, and so is a note commitment tree conflict while a batch is persisted. Before,
+  both were `SlipstreamError::Wallet`. `scheduler::run_to_completion` recovers from it as from a
+  reorg: it truncates to 10 blocks below the error height and rescans. After five back-to-back
+  recoveries it returns `SlipstreamError::ScanContinuity`.
+- `EngineConfig::anchor_retention` set to `None` (the default) now applies the wallet's own
+  anchor-retention policy (`WalletDb::anchor_retention`), as upstream's `put_blocks` does. Before,
+  `None` turned retention off.
+- **Breaking:** `census::BenchSummary` drops `persist_frontier_s` and `persist_ensure_s`, and
+  `persist::lane_stats::Totals` drops `frontier_ms` and `ensure_ms`. The lane no longer has those
+  stages.
+
 ## [0.8.0] - 2026-12-04
 
 ### Added
@@ -125,6 +302,12 @@ workspace.
   - A started session reports `Syncing` at once, so a restart after a host stop does
     not show the previous `Idle`. `SessionReporter::state()` reads the state. The
     `SyncState` values and the FFI are unchanged.
+
+## [0.7.1] - 2026-12-15
+
+### Changed
+
+- The librustzcash pins in the workspace `[patch.crates-io]` block move to revision `39f34953b88c54302d71ee3a1aae5140a28f3bdd`, which adds the NU8 network upgrade and the ZIP 219 Sapling pool deposit check to the previous revision, so this crate builds against the same librustzcash as the SDK. No release.
 
 ## [0.7.0] - 2026-11-26
 

@@ -30,7 +30,9 @@ use crate::{
     chunk::chunk_queue,
     config::EngineConfig,
     connector::TorConn,
-    enhance::{EnhanceStats, enhancement_connection, run_enhancement_lazily_isolated},
+    enhance::{
+        EnhanceStats, PqSupportAnswer, enhancement_connection, run_enhancement_lazily_isolated,
+    },
     error::SlipstreamError,
     events::{
         PASS_UNIT_BLOCKS, PASS_UNIT_WORK, Progress,
@@ -439,9 +441,15 @@ pub fn seed_progress_from_wallet(
         .is_some_and(|ru| ranges.iter().any(|r| u64::from(r.block_range().start) < ru));
     progress.set_recovering(recovering);
 
-    let recent_pending = ranges
-        .iter()
-        .any(|r| matches!(r.priority(), ScanPriority::ChainTip | ScanPriority::Verify));
+    // `Anchor` (librustzcash#2333): the unscanned part of the chain-tip pruning window after
+    // the tip advanced or the anchor was disturbed — value is spendable again only once it is
+    // scanned, so it is pending tip work like `ChainTip`.
+    let recent_pending = ranges.iter().any(|r| {
+        matches!(
+            r.priority(),
+            ScanPriority::ChainTip | ScanPriority::Anchor | ScanPriority::Verify
+        )
+    });
     if !recent_pending {
         progress.set_spendable();
     }
@@ -632,6 +640,7 @@ pub async fn run_to_completion(
     session: &mut WalletSession,
     progress: Option<Arc<Progress>>,
     skipped_keys: &mut HashSet<String>,
+    pq_support: &mut PqSupportAnswer,
     tor: Option<&TorConn>,
 ) -> Result<SyncReport, SlipstreamError> {
     let mut report = SyncReport::default();
@@ -654,12 +663,14 @@ pub async fn run_to_completion(
     // rows at positions it does not feed) for the next pass's sweep, and the pass runs.
     // Its SQLite and tree work blocks, so it runs off the async worker, as the range-end
     // finish does (`block_in_place`, which a current-thread runtime does not offer).
+    let anchor_retention =
+        crate::persist::anchor_retention(&*session.db_mut(), config.anchor_retention.as_ref())?;
     let mut sweep = || {
         crate::persist::sweep_stranded_graft_rows(
             session.db_mut(),
             &config.wallet_db_path,
             config.graft_subtree,
-            config.anchor_retention.as_ref(),
+            anchor_retention.as_ref(),
         )
     };
     let swept = match tokio::runtime::Handle::current().runtime_flavor() {
@@ -901,6 +912,7 @@ pub async fn run_to_completion(
             progress.clone(),
             config,
             skipped_keys,
+            pq_support,
             tor,
             // v0.4 Plan A: only Historic ranges buffer (accumulator rule 2).
             range.priority() == ScanPriority::Historic,
@@ -1100,11 +1112,14 @@ pub async fn run_to_completion(
         // B1: accumulate scanned work when using work-based progress.
         scanned_work_so_far_in_pass += scan_stats.work;
 
-        // Spendable latch: if this range was ChainTip priority, funds are now likely
-        // spendable (SBS semantics — the tip-priority range covers the most-recent
-        // blocks where the wallet's own notes appear as spendable).
-        if range.priority() == ScanPriority::ChainTip
-            && let Some(ref p) = progress
+        // Spendable latch: if this range was ChainTip (or Anchor: the pruning window
+        // re-established after the tip moved) priority, funds are now likely spendable
+        // (SBS semantics — the tip-priority range covers the most-recent blocks where
+        // the wallet's own notes appear as spendable).
+        if matches!(
+            range.priority(),
+            ScanPriority::ChainTip | ScanPriority::Anchor
+        ) && let Some(ref p) = progress
         {
             p.set_spendable();
         }
@@ -1137,6 +1152,7 @@ pub async fn run_to_completion(
                     config.network,
                     progress.clone(),
                     skipped_keys,
+                    pq_support.for_server(&config.endpoint),
                     tor.map(|t| (&config.ohttp, t, &config.endpoint)),
                 ),
             )
@@ -1248,6 +1264,7 @@ mod tests {
             &mut session,
             Some(Arc::clone(&progress)),
             &mut skipped_keys,
+            &mut PqSupportAnswer::default(),
             None,
         )
         .await
@@ -1271,6 +1288,7 @@ mod tests {
             &mut session,
             Some(Arc::clone(&progress)),
             &mut skipped_keys,
+            &mut PqSupportAnswer::default(),
             None,
         )
         .await
@@ -1286,6 +1304,7 @@ mod tests {
             &mut session,
             Some(Arc::clone(&progress)),
             &mut skipped_keys,
+            &mut PqSupportAnswer::default(),
             None,
         )
         .await
@@ -4475,9 +4494,12 @@ mod tests {
         );
         // Wiring proof: the spendable latch mirrors the actual queue contents.
         let ranges = s.suggest_scan_ranges().expect("ranges");
-        let recent_pending = ranges
-            .iter()
-            .any(|r| matches!(r.priority(), ScanPriority::ChainTip | ScanPriority::Verify));
+        let recent_pending = ranges.iter().any(|r| {
+            matches!(
+                r.priority(),
+                ScanPriority::ChainTip | ScanPriority::Anchor | ScanPriority::Verify
+            )
+        });
         assert_eq!(
             p.spendable() == 1,
             !recent_pending,
@@ -5186,6 +5208,7 @@ mod catch_up_progress_tests {
             &mut session,
             Some(Arc::clone(&progress)),
             &mut skipped_keys,
+            &mut PqSupportAnswer::default(),
             None,
         )
         .await

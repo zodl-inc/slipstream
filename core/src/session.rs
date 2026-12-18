@@ -809,6 +809,9 @@ pub fn run_session_with_tor_startup(
     pass_lock: Arc<tokio::sync::Mutex<()>>,
     startup: Option<TorStartupControl>,
 ) -> impl std::future::Future<Output = ()> + Send {
+    // Every session starts here: install the process-wide default rustls provider before any
+    // Tor runtime exists (crate::tls::install_default_crypto_provider).
+    crate::tls::install_default_crypto_provider();
     let guard = startup.as_ref().map(TorStartupControl::cancel_on_drop);
     async move {
         let _startup_guard = guard;
@@ -1360,6 +1363,7 @@ mod tests {
             SlipstreamError::Wallet("local".into()),
             wallet_busy("database is locked"),
             SlipstreamError::MisbehavingServer,
+            SlipstreamError::UtxoRefresh(crate::error::UtxoRefreshFault::WatchWindowKeptGrowing),
             SlipstreamError::PolicyDenied("inner 403".into()),
             SlipstreamError::RateLimited("outer 429".into()),
             SlipstreamError::RequestTooLarge("outer 413".into()),
@@ -2669,6 +2673,7 @@ mod tests {
             directory.path().join("cache"),
         );
         builder.storage().permissions().dangerously_trust_everyone();
+        crate::tls::install_default_crypto_provider();
         let client = arti_client::TorClient::with_runtime(
             tor_rtcompat::PreferredRuntime::current().unwrap(),
         )

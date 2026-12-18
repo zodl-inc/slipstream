@@ -1,0 +1,7 @@
+# Slipstream's TLS clients pass `tls::crypto_provider()` explicitly (aws-lc-rs, post-quantum key
+# exchange offered first); see core/src/tls.rs.
+disallowed-methods = [
+    { path = "rustls::crypto::ring::default_provider", reason = "ring offers no post-quantum key exchange; use crate::tls::crypto_provider()" },
+    { path = "rustls::ClientConfig::builder", reason = "depends on the process-wide default provider; use ClientConfig::builder_with_provider(Arc::new(crate::tls::crypto_provider()))" },
+    { path = "tonic::transport::Endpoint::tls_config", reason = "tonic's TLS uses the process-wide default provider; use crate::tls::GrpcConnector" },
+]
