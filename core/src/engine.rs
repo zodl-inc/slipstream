@@ -25,8 +25,8 @@ use zcash_protocol::consensus::BlockHeight;
 
 use crate::{
     config::{Endpoint, EngineConfig},
-    connector::{ConnPurpose, TorConn, connect_via_tracked as connect_via},
-    enhance::{EnhanceStats, run_enhancement_isolated},
+    connector::{ConnPurpose, LazyConnection, TorConn, connect_via_tracked as connect_via},
+    enhance::{EnhanceStats, PqSupportAnswer, run_enhancement_lazily_isolated},
     error::SlipstreamError,
     events::Progress,
     grpc,
@@ -363,6 +363,10 @@ pub async fn sync_once(
     // that we discover any UTXOs between the old fully-scanned height and the current
     // chain tip.").
     // GetAddressUtxos names the wallet's addresses: with Tor on it gets a circuit of its own.
+    // The server's post-quantum transparent support, asked once and held for the pass's later
+    // requests to the same server (same scope): the refresh asks it first if it has post-quantum
+    // receivers to query, and enhancement reuses the answer.
+    let mut pq_support = PqSupportAnswer::default();
     let transparent = match tor {
         Some(t) => {
             let utxo_client = t
@@ -373,7 +377,14 @@ pub async fn sync_once(
                 &config.endpoint,
                 true,
                 utxo_client.call(async |client| {
-                    refresh_utxos(&mut session, client, progress.as_deref()).await
+                    refresh_utxos(
+                        &mut session,
+                        client,
+                        progress.as_deref(),
+                        &mut pq_support,
+                        &config.endpoint,
+                    )
+                    .await
                 }),
             )
             .await?
@@ -384,7 +395,14 @@ pub async fn sync_once(
                 &config.endpoint,
                 false,
                 client.call(async |client| {
-                    refresh_utxos(&mut session, client, progress.as_deref()).await
+                    refresh_utxos(
+                        &mut session,
+                        client,
+                        progress.as_deref(),
+                        &mut pq_support,
+                        &config.endpoint,
+                    )
+                    .await
                 }),
             )
             .await?
@@ -418,6 +436,7 @@ pub async fn sync_once(
             &mut session,
             progress.clone(),
             &mut skipped_keys,
+            &mut pq_support,
             tor,
         )
         .await;
@@ -492,22 +511,25 @@ pub async fn sync_once(
     // on a wallet with few remaining requests (typically zero after per-range runs).
     // Stats are merged into the report's `enhance` field so the stage-split log
     // reports total enhancement time (per-range runs + this final run) correctly.
+    //
+    // It runs over the session's own tracked connection rather than a bare client, in the
+    // scope every call of that connection runs in (`TrackedConnection::in_scope`).
     let enhance_started = Instant::now();
+    let open = client.clone();
+    let mut enhance_client = LazyConnection::new(move || std::future::ready(Ok(open.clone())));
     let final_enhance = grpc::with_ohttp_endpoint(
         &config.ohttp,
         &config.endpoint,
         tor.is_some(),
-        client.call(async |client| {
-            run_enhancement_isolated(
-                &mut session,
-                client,
-                config.network,
-                progress.clone(),
-                &mut skipped_keys,
-                tor.map(|t| (&config.ohttp, t, &config.endpoint)),
-            )
-            .await
-        }),
+        client.in_scope(Box::pin(run_enhancement_lazily_isolated(
+            &mut session,
+            &mut enhance_client,
+            config.network,
+            progress.clone(),
+            &mut skipped_keys,
+            pq_support.for_server(&config.endpoint),
+            tor.map(|t| (&config.ohttp, t, &config.endpoint)),
+        ))),
     )
     .await?;
     let final_enhance_elapsed = enhance_started.elapsed();
