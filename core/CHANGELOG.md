@@ -10,6 +10,8 @@ workspace.
 
 ## [Unreleased]
 
+## [0.9.0] - 2026-12-18
+
 ### Added
 
 - Post-quantum OHTTP (the version 2 envelope and version 2 relay weights stay off until the host
