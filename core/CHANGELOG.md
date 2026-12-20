@@ -10,13 +10,361 @@ workspace.
 
 ## [Unreleased]
 
+## [0.9.0] - 2026-12-18
+
+### Added
+
+- Post-quantum OHTTP (the version 2 envelope and version 2 relay weights stay off until the host
+  turns them on; the hybrid suite and its pool apply whenever a key document offers it):
+  - The hybrid HPKE suite MLKEM1024-P384 (`0x0051`) is used whenever the gateway's key document
+    offers it (the strongest suite offered, never one below the network's
+    `OhttpConfig::pq_floor`); requests are padded for their suite, and every post of one request,
+    across its attempts (the freshness retry included), is sealed under the suite of its first
+    sealing or not at all.
+  - `ohttp::sender_pool`: a per-process pool of prepared HPKE sender contexts per gateway key
+    (hybrid suite only; 16 contexts, filled when a key is loaded and after requests use it, never
+    on a timer, on low-priority background threads, at most 2 on devices of up to 4 cores and 4
+    otherwise, never more than the contexts missing; taken oldest first; dropped unused once 5
+    minutes old by the monotonic or the wall clock, when the pool is next used; discarded with
+    its fill threads stopped on a key change, a classic key or a refused key; zeroized, never
+    persisted; inline sealing when empty), `clear()` for the host (on going to the background:
+    empties every pool and stops its fill threads until the next key load or request), and
+    `seal_stats()` / `reset_seal_stats()`: counts and durations of the sealings for the
+    measurement of a sync burst (no request, host or transaction data); `seal_stats_json()` with
+    the debug-only feature `client-trace`, for an SDK's debug FFI.
+  - `ohttp::envelope_v2`: the version 2 key-configuration envelope (Ed25519 + SLH-DSA-SHA2-256s)
+    with its anti-rollback state in a `RollbackStorage` the host provides
+    (`envelope_v2::install(network, EnvelopeV2Settings, storage)`, or
+    `envelope_v2::install_verifier` with the host's own verifier, one per process). Without an
+    installation a network reads the version 1 envelope exactly as before. With one, its clients
+    read the version 2 envelope only, through the relays and then the version 2 DNS manifest and
+    parts, verified on a blocking thread. `EnvelopeV2Settings::new` reads keys trimmed in either
+    case, names the field of a refused value and refuses a `min_signing_generation` above the
+    highest configured signing generation.
+  - `SlipstreamError::OhttpState`: the version 2 anti-rollback state could not be read or written
+    (an unreadable state, a failing storage); no envelope is used until the host repairs it.
+  - Version 2 relay weights (Ed25519 + ML-DSA-87, per-relay exclusion): with the network's
+    post-quantum relay weights key on its `OhttpConfig` (`envelope_v2::parse_relay_weights_pq_key`)
+    and its state loaded (`envelope_v2::relay_weights_storage_path`, `FileRelayWeightsStorage`),
+    the object every accepted version 2 envelope carries sets the relays' shares and exclusions;
+    an excluded relay gets no request, probe or key fetch while the object is valid. Without the
+    key nothing changes.
+  - CLI: the `--ohttp-config` values `pq_floor` (`pq1` only with the version 2 envelope),
+    `signing_pubkey_v2_ed25519`, `signing_pubkey_pq`, their `_next` successors,
+    `min_signing_generation`, `envelope_v2_state` and `relay_weights_pubkey_pq` (version 2 relay
+    weights, state next to `envelope_v2_state`; a key that cannot be used is reported and left
+    out); `--ohttp-seal-stats`.
+
+- `tls::install_default_crypto_provider()` installs Slipstream's rustls provider (aws-lc-rs,
+  X25519MLKEM768 offered first) as the process-wide default unless a default is installed
+  already, and returns `tls::ProcessDefault`: `Slipstream`, or `Other { post_quantum }` for a
+  provider installed earlier, which stays in place. Every call returns the same answer; the
+  outcome is logged once.
+
+### Changed
+
+- Slipstream now fetches post-quantum transparent history from servers that advertise support
+  (lightwallet-protocol `pqTransparentSupport`) and skips (counted) otherwise. librustzcash
+  requests that history only from NU8 activation to the chain tip, and none on a network without
+  an NU8 height (zcash/librustzcash#3735), so Slipstream neither completes history before NU8
+  locally nor skips the history of a custom network (`SlipstreamNetwork::Custom`), whose NU8
+  height it does not know: no such request reaches it. A sync pass asks its server for the
+  support at most once. The public `enhance::run_enhancement` asks the support
+  over the client it is given, and `enhance::run_enhancement_isolated` over that client with Tor
+  off and over an isolated Tor connection of its own with Tor on, so that with Tor on nothing goes
+  over the client. A post-quantum history request runs to the chain tip, so each fetch asks for its
+  first 121 blocks at most, and records that window; the wallet's next request, in the next round
+  or pass, continues where the window ended. A post-quantum history reply to a window of more
+  than one block that holds more than 12,100 transactions is dropped as soon as the transaction
+  past that count arrives, and the first half of the window is asked for instead, again and again until a reply fits. That reply is
+  stored and the wallet records the half it covers, so a busy receiver's history advances one
+  piece at a time. A window of one block has no transaction count limit. A post-quantum history
+  reply fails the enhancement run with `SlipstreamError::MisbehavingServer`, and nothing of it is
+  stored, when it holds a transaction larger than 2,000,000 bytes (the consensus maximum block
+  size) or more bytes of transactions in all than its blocks can hold (2,000,000 per block, so
+  242,000,000 for the 121 blocks of a full window), where each transaction counts for at least 20
+  bytes, so a reply to a one-block window is cut off at 100,000 transactions. It fails as soon as
+  the transaction past the limit arrives. One sync pass serves up to 500 rounds of post-quantum
+  history (about 60,500 blocks) and continues on the next pass.
+- Slipstream now refreshes the unspent coins of the post-quantum receivers the wallet watches,
+  on servers that support them, as `zcash_client_backend`'s own sync does, except that it never
+  asks for coins mined below NU8 activation and asks nothing on a network where NU8 does not
+  activate. The server's support is read from the standard `LightdInfo` field
+  `pq_transparent_support`, which `zcash_client_backend` now decodes, and a server that does not
+  implement `GetLightdInfo` (gRPC status `Unimplemented`) reads as not supporting it; any other
+  failed `GetLightdInfo` request fails the call as a transport error. A sync pass asks it at most
+  once and its refresh and enhancement share the answer. When the coins stored make the wallet
+  watch more receivers, the refresh asks about those in one more round, up to 32 rounds per
+  account. `transparent::refresh_utxos` takes the sync pass's `enhance::PqSupportAnswer` and the
+  server's `config::Endpoint` after `progress`. A post-quantum answer holding a coin mined below
+  the requested height, a coin with a legacy script, post-quantum data of a format other than 0,
+  a legacy coin, a coin of a receiver that was not requested, an address other than the
+  receiver's lookup address, or a coin with a field out of range (a transaction id, output index,
+  value, height, scheme or commitment that cannot be read, `UtxoRefreshFault::MalformedCoin`)
+  fails the refresh with the new `SlipstreamError::UtxoRefresh(UtxoRefreshFault)`, and nothing of
+  that answer is stored; a refresh that needs a 33rd round fails with
+  `UtxoRefreshFault::WatchWindowKeptGrowing`.
+  `TransparentStats::pq_coins()` counts the post-quantum coins among `utxos`; its field is
+  private, so `TransparentStats` can no longer be built with a struct literal outside the crate.
+- `scan::scan_chunks` and `scheduler::run_to_completion` take the sync pass's
+  `enhance::PqSupportAnswer`, after `skipped_keys`.
+- The wallet facades answer the two new wallet-trait methods for post-quantum spending
+  (`get_pq_receiver_for_index` and `register_pq_spending_key`): the sparse facade forwards both to
+  the wallet database, and the write-behind facade refuses both, as it does the other calls a scan
+  never makes.
+- **Breaking (host action):** Slipstream's TLS moves from the ring to the
+  aws-lc-rs provider of rustls, and `zcash_client_backend`'s Tor support keeps ring compiled
+  in. With both providers in the graph, rustls no longer picks a process-wide default by
+  itself, and every `rustls::ClientConfig::builder()` in the host process panics until one is
+  installed; Arti and `zcash_client_backend`'s Tor HTTP client take that path. Hosts call
+  `tls::install_default_crypto_provider()` once at start-up, before any other TLS use (the
+  Swift and Android SDKs in their library-load init), or install a provider of their own.
+  Slipstream also calls it when a session starts and first thing in `TorConn::bootstrap`; a
+  Tor client handed to `TorConn::from_client` must be created after a default is installed.
+  The build compiles aws-lc-sys from C: a C compiler for the target, no CMake or NASM; iOS
+  builds must set `IPHONEOS_DEPLOYMENT_TARGET`. aws-lc-rs 1.19.0 and aws-lc-sys 0.47.0 are
+  pinned exactly; this is the non-FIPS build.
+- The OHTTP client (relay requests, key configuration fetches, DNS-over-HTTPS) and lightwalletd
+  gRPC over TLS (direct and over Tor) offer the hybrid post-quantum key exchange X25519MLKEM768,
+  whatever the process-wide default provider is: they pass Slipstream's provider explicitly, and
+  gRPC TLS now runs in Slipstream's connector instead of tonic's `ClientTlsConfig`. TLS 1.3
+  handshakes offer X25519MLKEM768 first with an X25519 share alongside, so a server without it
+  completes in one round trip on X25519; TLS 1.2 is unchanged. Trust anchors, hostname checks
+  and the verification policy are unchanged; the cryptographic backend under them changes. The
+  post-quantum key exchange protects the TLS connection only: the OHTTP (HPKE) encapsulation
+  and certificate signatures stay classical. Arti's TLS to Tor relays uses the process-wide
+  default, so it offers X25519MLKEM768 only when Slipstream's provider is the default, which
+  also changes that ClientHello.
+- `zodl-ohttp-client` is updated to 2.7.0 (with the features `unstable-anti-rollback` and
+  `unstable-relay-weights-v2`): the hybrid suite, the version 2 envelope (policy versions 1 and 2)
+  and version 2 relay weights.
+- Direct TLS gRPC connects with hyper-util's `HttpConnector`, as tonic's own connector did: the
+  addresses of a host are tried with IPv6 and IPv4 raced (happy eyeballs), so a host whose IPv6
+  address does not answer is reached over IPv4.
+- Builds against the librustzcash crates published on crates.io: `zcash_client_backend 0.26.0` and
+  `zcash_client_sqlite 0.24.0`, with the point releases of the lower crates they bring
+  (`zcash_keys 0.18.1`, `zcash_primitives 0.32.1`, `zcash_protocol 0.12.1`,
+  `zcash_transparent 0.13.1`, `zcash_address 0.15.1`), `pczt 0.11.0`, `zip321 0.11` and
+  `zcash_pool_migration 0.3.0`. The generation brings the spendability redesign, the NU8 wallet
+  rules, the post-quantum P2SH receivers (ZIP 273), the NU8 Sapling rules (ZIP 219) and Arti 0.44,
+  together with the released `orchard 0.17.0`, `sapling-crypto 0.10.0` and `zcash_script 0.7.1`.
+  The sparse persistence lane follows upstream's `put_blocks` checkpoint planning and anchor
+  retention, so it writes the note commitment tree checkpoints that upstream's `put_blocks` writes.
+- The sparse persistence facade forwards the transaction expiry that
+  `reserve_next_n_ephemeral_addresses` now takes (ZIP 333 address windows; zcash/librustzcash#3578),
+  so librustzcash releases an ephemeral address reservation whose transaction expired unmined.
+- The sparse persistence facade forwards `pq_p2sh_receiver_request` and `store_pq_p2sh_receivers`,
+  which librustzcash now requires of `WalletRead` and `WalletWrite` (ZIP 333 post-quantum receivers;
+  zcash/librustzcash#3586), to the wallet db. The write-behind facade refuses both, as it does the
+  other operations that reach the wallet db outside a scan.
+- The sparse persistence facade forwards `get_pq_spending_key_origins`, which librustzcash now
+  requires of `WalletRead`, to the wallet db; the write-behind facade refuses it.
+- The sparse persistence facade forwards the `SpendPurpose` that `get_received_outputs` now
+  takes (received-output confirmations per spend purpose; zcash/librustzcash#3744) to the wallet
+  db; the write-behind facade still refuses the call.
+- The persistence facades follow librustzcash's `TransparentReceiver`, which replaces the plain
+  transparent address in the wallet APIs (`get_transparent_receivers`,
+  `get_transparent_receiver_accounts`, `get_transparent_address_metadata`, `schedule_next_check`,
+  `mark_transparent_addresses_exposed`) and carries post-quantum P2SH receivers as well.
+  `refresh_utxos` asks lightwalletd for the UTXOs of the P2PKH and P2SH receivers only;
+  upstream's `sync` now also asks for those of the post-quantum receivers. Enhancement serves a
+  post-quantum receiver's history requests as described above.
+- UTXOs that `refresh_utxos` stores through `put_received_transparent_utxo` are now queued by
+  librustzcash for enhancement and spend detection (zcash/librustzcash#3227). Upgrading an existing
+  wallet database runs a one-time backfill of that queue.
+- Queued `ScanPriority::Anchor` work (#2333: the unscanned part of the chain-tip pruning window)
+  counts as pending tip work. At the start of a pass, `Progress::spendable()` is not set while an
+  `Anchor` range is queued. It is set when an `Anchor` range finishes scanning, as for `ChainTip`.
+- A block-hash mismatch between a scanned batch and the blocks the wallet holds is now a
+  continuity error, and so is a note commitment tree conflict while a batch is persisted. Before,
+  both were `SlipstreamError::Wallet`. `scheduler::run_to_completion` recovers from it as from a
+  reorg: it truncates to 10 blocks below the error height and rescans. After five back-to-back
+  recoveries it returns `SlipstreamError::ScanContinuity`.
+- `EngineConfig::anchor_retention` set to `None` (the default) now applies the wallet's own
+  anchor-retention policy (`WalletDb::anchor_retention`), as upstream's `put_blocks` does. Before,
+  `None` turned retention off.
+- **Breaking:** `census::BenchSummary` drops `persist_frontier_s` and `persist_ensure_s`, and
+  `persist::lane_stats::Totals` drops `frontier_ms` and `ensure_ms`. The lane no longer has those
+  stages.
+
+## [0.8.0] - 2026-12-04
+
+### Added
+
+- `SlipstreamError::WalletBusy(error::WalletBusy)`: a wallet database operation failed because
+  another connection to the same database held SQLite's lock (`SQLITE_BUSY`, extended codes such
+  as `SQLITE_BUSY_SNAPSHOT` included, or `SQLITE_LOCKED`). It is told from the typed `rusqlite`
+  error, never from message text, and displays exactly as `SlipstreamError::Wallet` does
+  (`wallet db: <operation>: database is locked`). `error::WalletBusy::lock()` returns which lock
+  it was, as `error::SqliteLock` (`Busy` or `Locked`, the primary result code).
+  `SlipstreamError::wallet(context, &err)` builds `WalletBusy` or `Wallet` from a typed wallet
+  error. `is_transient()` and `counts_as_unreachable()` are unchanged: a busy wallet is neither a
+  transport failure nor a sign the server is unreachable.
+- `events::Progress::note_tx_set_signature` folds a tx-set signature into `tx_set_version`:
+  it bumps the version when the signature differs from the last one noted on the handle.
+
+### Changed
+
+- **Breaking:** `wallet_session::WalletSession::tx_set_signature` returns
+  `(u64, u64, u64, u64)` (was `(u64, u64)`): the transaction count and the unreconciled
+  count are followed by the count of mined transactions and the sum of their mined heights.
+- `zodl-ohttp-client` is updated to 2.6.0 (relay weights from 2.5.0; 2.6.0 refuses a relay weights
+  key of the other network as `ConfigError::RelayWeightsKeyShared`, naming `relay_weights_pubkey`;
+  no breaking change). A caller whose
+  `OhttpConfig` carries a relay weights key (`OhttpConfig::with_relay_weights_key`) gets the
+  signed relay weights block of the gateway's key-configuration envelope applied: envelopes are
+  checked with `verify_signed_config(&networks, ...)`, so a valid block is taken, and every relay
+  draw follows its weights while it is valid. Without a key nothing changes. `RelayWeights`,
+  `RelayWeightsKeyError` and `RelayWeightsStatus` are re-exported from `ohttp`. The CLI's
+  `--ohttp-config` file takes an optional `relay_weights_pubkey` per network.
+- `zodl-ohttp-client` is updated to 2.4.0 (see its changelog, sections "2.2.0" to "2.4.0",
+  among them the one probe at a time after a relay's hold ends). A network's
+  relay URL may now be a relay list (`https://relay-a.example/relay,https://relay-b.example/relay`),
+  and the OHTTP transport uses it:
+  - `ohttp::relay_for` and the caches, client identities and health routes stay on the first
+    relay listed, always the same. The signed key configuration is fetched through it first,
+    then through the other relays in list order (each but the last bounded to 10 s, 20 s over
+    Tor), then from DNS.
+  - Each relay POST goes to a relay drawn for it (`OhttpNetworks::choose_relay_for_where`, which
+    returns the relay with its `RelayProbe`; a request that moves before anything was sent
+    takes the selector's new choice and its probe), and its outcome is reported to the crate's
+    `RelaySelector`: a transport failure, a failing outer
+    status or an answer that does not open holds that relay out of the next draws; a sealed
+    answer that opened ends its hold.
+  - A request moves to another relay of the list only when nothing of it was sent (the relay
+    cannot be reached, or its `Retry-After` pause runs), at most once, sealed afresh. It is
+    never sent again after an outer status or after a failure once it may have been sent.
+  - The relay of each POST is drawn among the relays this client may send to
+    (`choose_relay_for_where`, the criterion being the client's own pause of each relay, kept
+    apart over Tor and outside it): a relay paused for this client is never drawn and never
+    takes the probe after its hold. When no relay can take the request now, it fails locally,
+    nothing sent. The `RelayProbe` each choice gives goes with that request to its report (the
+    `*_of_probe` forms and `note_answered_of`), so that a late report never ends a newer
+    probe; a request that moves before anything was sent takes the probe of its new choice.
+  - An outer `400`, `409`, `413`, `415`, `422` or `426` through a relay of a list is reported as
+    answered (it ends that relay's probe, neither a success nor a failure); the request is still
+    refused and never sent again.
+  - With a relay list, a `429` answered to a key-configuration fetch pauses that relay but does
+    not settle the request's transport health while another key source remains: the outcome
+    published is the request's own (a success through another relay, or the rate limit once
+    every source has refused).
+  - With one relay, nothing changes but the next point.
+- An outer `400`/`422` is no longer answered by fetching the key configuration and sending the
+  request again: the kept key configuration is dropped, the request fails, and the next request
+  fetches the configuration afresh. An outer status, which anything between the client and the
+  gateway can write, does not prove that the request did not run, and a `WRITE` must not run
+  twice. After a key rotation, the requests already sealed to the old key fail once.
+- OHTTP errors and log lines no longer repeat text written by the relay. The error of a
+  non-success outer status shows the size of the answer's body (`relay/gateway HTTP 503
+  Service Unavailable: <120 bytes>`, nothing after the colon for no body) where it quoted its
+  first 160 characters, and the outer `Content-Type` is no longer logged. A caller that
+  matched on the quoted text must match on the status.
+- The body of a non-success outer answer is read for at most 5 s in all (it was 30 s of silence
+  per frame), so that a body that stalls does not delay what the status triggers: the key drop
+  after a `400`/`422` and the report of a failing relay.
+- With a relay list, the rate limit the transport health reports is the pause of the relay
+  that answered `429` or whose pause stopped the request, and the shortest pause when every
+  relay is paused (it was always the first relay's).
+
+### Fixed
+
+- A sync pass no longer fails as soon as the host writes to the wallet database from its own
+  connection while the pass writes (Linear MOB-1874). Upstream opens DEFERRED transactions that
+  read before they write, so a host commit between the two failed the pass at once with
+  `SQLITE_BUSY_SNAPSHOT`, which `busy_timeout` does not wait on; the first pass after a start
+  then surfaced `SyncState::Error(1)` and revived only after 15 s. Such a pass is now run again
+  on the bounded retry ladder a transport failure gets (5 s, then 15 s, three attempts in all)
+  for the initial pass, its revivals and every follow catch-up pass. Once those attempts are
+  spent, it is handled as before. The state stays `Syncing` through those retries: a busy
+  wallet fails before the chain tip refresh while the server is reachable, so it is never
+  reported `Idle` (Disconnected), which stays for transport failures.
+- `tx_set_version` now moves when a stored transaction is mined, or un-mined by a reorg or
+  truncate. Before, scanning the block that mines the wallet's own stored send only set the
+  mined height on the existing row, the version stayed put, and a host that re-reads
+  transactions only when the version moves kept the row unmined and showed it as expired
+  once the tip passed its expiry height. The last signature published is kept for the life
+  of the handle and checked at the start of every sync attempt as well as at each range
+  boundary, so a change committed by an attempt that ended early (a scan or fetch error, a
+  failover, a failed pass, a host or wallet-change stop) is published by the next one.
+- A session that cannot reach the server reports `SyncState::Idle` (hosts show
+  Disconnected) instead of `Syncing` or `Done` (MOB-2182):
+  - Each Tor bootstrap attempt, and each re-bootstrap before a Tor connect, is cut
+    after 60 seconds with a transient `Transport` error. The session's bootstrap
+    loop reports `Idle` while it retries and `Syncing` once Tor is up; it still never
+    falls back to a direct connection.
+  - The initial pass reports `Idle` from the first transient failure of an attempt
+    that never refreshed the chain tip, and `Syncing` again once an attempt refreshes
+    it. An attempt that reached the server keeps `Syncing` through its retry.
+  - The follow phase reports `Idle` from two outstanding tip-probe or catch-up
+    transport failures until the wallet is back at the server tip; `Error(3)` at five
+    is unchanged. While `Idle`, the mempool session is skipped so recovery shows
+    within one poll.
+  - A started session reports `Syncing` at once, so a restart after a host stop does
+    not show the previous `Idle`. `SessionReporter::state()` reads the state. The
+    `SyncState` values and the FFI are unchanged.
+
+## [0.7.1] - 2026-12-15
+
+### Changed
+
+- The librustzcash pins in the workspace `[patch.crates-io]` block move to revision `39f34953b88c54302d71ee3a1aae5140a28f3bdd`, which adds the NU8 network upgrade and the ZIP 219 Sapling pool deposit check to the previous revision, so this crate builds against the same librustzcash as the SDK. No release.
+
+## [0.7.0] - 2026-11-26
+
+### Added
+
+- `ohttp::ThirdPartyHostLists`: the third-party hosts each configured gateway carries, as the
+  gateway publishes them. It holds one `zodl-ohttp-client` 2.1.0 `ThirdPartyHosts` per configured
+  network, each starting from the list the caller compiles in. `hosts(network)` is the list to
+  ask (`carried_authority`, `filter_servers`, `report_unknown_authority`, and `begin_refresh` /
+  `finish_refresh` / `fail_refresh` for a caller with a transport of its own).
+  `refresh(network, dialer)` runs one due refresh over this crate's OHTTP client, through that
+  network's relay and gateway, within `ohttp::HOST_LIST_REFRESH_TIMEOUT` (30 s). Nothing
+  refreshes by itself, a failed refresh keeps the list held, and a host that is not carried is
+  never reached another way. The crate's host-list types are re-exported from `ohttp`.
+
 ### Changed
 
 - Migrated to `arti-client 0.44` and `tor-rtcompat 0.44`, and to `zcash_client_backend 0.25.0`
   built on the same Arti. The Arti types in the public API (the client inside `TorConn`, and
   the Tor transport variant in `ohttp`) are now the 0.44 types, so a caller that builds or
   passes them must depend on `arti-client 0.44` too.
+- **Behaviour change:** `FfiSlipstreamSnapshot::progress_permille` (and `derive_snapshot`)
+  report a catch-up's own progress. When the wallet is not recovering and more than 100 blocks
+  are queued, the value starts at 0 and climbs to 1000 over the catch-up, where it used to stay
+  at the session floor (1000 for a wallet that was synced when it was last closed). It does not
+  regress within one catch-up and continues across passes on the same handle (a resume that
+  finds more than 100 new blocks since the stopped pass began starts a new one), but it is no
+  longer monotonic for the whole life of the handle: a synced wallet reads 1000 after `open()`
+  and drops once the first scheduling round learns the gap. A restore, an import, a catch-up
+  of 100 blocks or fewer and `Done` report what they did before. Hosts that assumed the value
+  never drops must be updated; see HOSTING.md §5.1.
 - MSRV is now 1.91.
+- **Breaking:** `zodl-ohttp-client` is updated to 2.1.0 (see its changelog, sections "2.0.0"
+  to "2.1.0"). The re-exported `ohttp::{OhttpConfig, OhttpConfigParams, OhttpNetworks,
+  ConfigError, ConfigField}` are now the 2.0 types, so `EngineConfig::new` and the other
+  functions that take an `OhttpNetworks` need a configuration built with `zodl-ohttp-client`
+  2.1.0 or later (or through these re-exports). Callers that build the configuration with
+  `zodl-ohttp-client` 1.x must move to 2.1.0 or later with this release.
+- OHTTP configurations are checked more strictly by `OhttpConfig::new` and
+  `OhttpNetworks::new`. Refused: a relay URL on either network's gateway host; a relay URL
+  with non-ASCII text, an encoded `/` or `\`, an empty path segment or a malformed
+  percent-escape; and two networks sharing one relay under different spellings (relay URLs
+  are compared by canonical host, port and path, the path ignoring ASCII case). A gateway
+  host written as a numeric IPv4 alias (`0xc0000201`) is read as the address it names, and a
+  relay on an IPv6 literal embedding an IPv4 address (IPv4-mapped, IPv4-compatible or NAT64
+  `64:ff9b::/96`) as on that address: a relay on a gateway's address in any of these
+  spellings is refused, and so are two networks whose gateway hosts, or whose relays, are
+  spellings of one address. Such a gateway host is still accepted on its own. Requests go to
+  the canonical form of the relay URL (`OhttpConfig::relay_url()`: one trailing `/` removed,
+  host in lower case, no `:443`, dot segments resolved).
+- Every request to an OHTTP relay (the encapsulated post and the key-configuration fetch)
+  and every DNS-over-HTTPS key fetch also sends `Accept-Language: en`, the set of fixed
+  headers all Zodl clients send. Encapsulated request headers are unchanged.
+- Key-configuration errors (from the signed envelope and the DNS-over-HTTPS answer) no longer
+  quote what the relay or resolver sent: a network mismatch reads `signed for another network,
+  not <expected network>`, without the envelope's network or key id. Callers that match on
+  these messages must be updated.
 
 ### Fixed
 

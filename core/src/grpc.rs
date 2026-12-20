@@ -19,7 +19,7 @@
 use std::{sync::Arc, time::Duration};
 
 use futures_util::StreamExt;
-use tonic::transport::{ClientTlsConfig, Endpoint as TonicEndpoint};
+use tonic::transport::Endpoint as TonicEndpoint;
 use zcash_client_backend::{
     data_api::chain::CommitmentTreeRoot,
     proto::service::{
@@ -32,10 +32,17 @@ use zcash_primitives::merkle_tree::HashSer;
 
 use crate::{config::Endpoint, error::SlipstreamError, ohttp::OhttpNetworks};
 
+mod pq_support;
 mod transport;
+pub(crate) use pq_support::{PqTransparentSupport, pq_transparent_support};
 pub use transport::LwdTransport;
 #[cfg(test)]
 pub(crate) use transport::tests::bridge_outcome_status;
+#[cfg(all(test, feature = "zcash_client_sqlite"))]
+pub(crate) use transport::tests::{
+    GET_LIGHTD_INFO, SeenPaths, fixture_transport, fixture_transport_requests, grpc_reply,
+    lightd_info,
+};
 
 /// Client returned by Slipstream connectors, preserving local OHTTP error provenance.
 /// Manual remote channels use `LwdClient::new(channel.into())`. Consumers annotating the
@@ -304,12 +311,15 @@ impl std::ops::DerefMut for TrackedConnection {
     }
 }
 impl TrackedConnection {
-    pub(crate) fn plain(client: LwdClient) -> Self {
+    /// A connection to a server dialled directly over `transport`: plain gRPC, or gRPC over a
+    /// Tor stream.
+    pub(crate) fn plain(transport: LwdTransport) -> Self {
         Self {
-            client,
+            client: LwdClient::new(transport),
             factory: None,
         }
     }
+    /// A connection over a bare `client`, in the OHTTP factory scope it is built in.
     #[cfg(feature = "zcash_client_sqlite")]
     pub(crate) fn in_context(client: LwdClient) -> Self {
         Self {
@@ -332,20 +342,38 @@ impl TrackedConnection {
     pub(crate) fn into_client(self) -> LwdClient {
         self.client
     }
-    pub(crate) async fn call<T>(
-        &self,
-        call: impl AsyncFnOnce(&mut LwdClient) -> Result<T, SlipstreamError>,
-    ) -> Result<T, SlipstreamError> {
-        let mut client = self.client.clone();
+    /// Runs `future` in this connection's scope: its OHTTP factory, and the health route of the
+    /// relay that factory dials. Every [`call`](Self::call) runs in this scope.
+    pub(crate) async fn in_scope<T>(&self, future: impl std::future::Future<Output = T>) -> T {
         let route = self
             .factory
             .as_ref()
             .map(|factory| factory.connector.health_route());
         OHTTP_FACTORY
-            .scope(
-                self.factory.clone(),
-                with_ohttp_health_route(route, Box::pin(call(&mut client))),
-            )
+            .scope(self.factory.clone(), with_ohttp_health_route(route, future))
+            .await
+    }
+    pub(crate) async fn call<T>(
+        &self,
+        call: impl AsyncFnOnce(&mut LwdClient) -> Result<T, SlipstreamError>,
+    ) -> Result<T, SlipstreamError> {
+        let mut client = self.client.clone();
+        self.in_scope(Box::pin(call(&mut client))).await
+    }
+    /// Whether the server serves post-quantum transparent coins and history, as its
+    /// `GetLightdInfo` reply advertises ([`pq_transparent_support`]), asked in this connection's
+    /// scope like every [`call`](Self::call).
+    #[cfg_attr(
+        not(any(test, feature = "zcash_client_sqlite")),
+        expect(
+            dead_code,
+            reason = "only enhancement, which needs the sqlite backend, reads the flag"
+        )
+    )]
+    pub(crate) async fn pq_transparent_support(
+        &self,
+    ) -> Result<PqTransparentSupport, SlipstreamError> {
+        self.call(async |client| pq_transparent_support(client).await)
             .await
     }
 }
@@ -355,18 +383,37 @@ pub(crate) struct RpcClient {
     pub(crate) health: Option<Arc<crate::ohttp::RequestHealth>>,
 }
 
+/// Connect deadline of a request-local pipe to the in-process OHTTP bridge.
+const BRIDGE_PIPE_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// A transport for one request, with the health handle the request reports to.
+struct RpcTransport {
+    transport: LwdTransport,
+    health: Option<Arc<crate::ohttp::RequestHealth>>,
+}
+
+/// A fresh request-local pipe to the in-process OHTTP bridge of `factory`, bound to a new
+/// request health handle.
+async fn bridge_transport(factory: OhttpFactory) -> Result<RpcTransport, SlipstreamError> {
+    let health = factory.connector.request_health();
+    let channel = TonicEndpoint::from_shared(factory.uri)
+        .map_err(|error| transport_err("local OHTTP endpoint", error))?
+        .connect_timeout(BRIDGE_PIPE_CONNECT_TIMEOUT)
+        .connect_with_connector(factory.connector.bound_to(health.clone()))
+        .await
+        .map_err(|error| transport_err("local OHTTP pipe", error))?;
+    Ok(RpcTransport {
+        transport: LwdTransport::local_bridge(channel),
+        health: Some(health),
+    })
+}
+
 pub(crate) async fn request_client(client: &LwdClient) -> Result<RpcClient, SlipstreamError> {
     if let Some(factory) = current_factory() {
-        let health = factory.connector.request_health();
-        let channel = TonicEndpoint::from_shared(factory.uri)
-            .map_err(|error| transport_err("local OHTTP endpoint", error))?
-            .connect_timeout(std::time::Duration::from_secs(10))
-            .connect_with_connector(factory.connector.bound_to(health.clone()))
-            .await
-            .map_err(|error| transport_err("local OHTTP pipe", error))?;
+        let bridge = bridge_transport(factory).await?;
         Ok(RpcClient {
-            client: LwdClient::new(LwdTransport::local_bridge(channel)),
-            health: Some(health),
+            client: LwdClient::new(bridge.transport),
+            health: bridge.health,
         })
     } else {
         Ok(RpcClient {
@@ -391,14 +438,26 @@ async fn with_unary_timeout<T>(
     context: &str,
     fut: impl std::future::Future<Output = Result<tonic::Response<T>, tonic::Status>>,
 ) -> Result<T, SlipstreamError> {
+    match unary_outcome(context, fut).await? {
+        Ok(resp) => Ok(resp.into_inner()),
+        Err(status) => Err(status_err(context, status)),
+    }
+}
+
+/// Awaits a unary gRPC call under [`UNARY_TIMEOUT`] and hands back the server's answer, a reply
+/// or a status, unmapped, for a caller that reads some statuses as answers. Only a timeout is an
+/// error here.
+async fn unary_outcome<T>(
+    context: &str,
+    fut: impl std::future::Future<Output = Result<tonic::Response<T>, tonic::Status>>,
+) -> Result<Result<tonic::Response<T>, tonic::Status>, SlipstreamError> {
     let health = OHTTP_STREAM_REQUEST
         .try_with(Clone::clone)
         .ok()
         .flatten()
         .or_else(unary_health_request);
     match tokio::time::timeout_at(request_deadline(&health, UNARY_TIMEOUT), fut).await {
-        Ok(Ok(resp)) => Ok(resp.into_inner()),
-        Ok(Err(status)) => Err(status_err(context, status)),
+        Ok(outcome) => Ok(outcome),
         Err(_) => {
             record_unary_deadline(&health);
             Err(SlipstreamError::Transport(format!(
@@ -537,27 +596,26 @@ pub(crate) async fn connect_tracked(
         net_stats::record(net_stats::NetEvent::DirectChannel);
         return Ok(TrackedConnection::ohttp(channel, connector, pipe_uri));
     }
-    let mut ep = TonicEndpoint::from_shared(endpoint.uri())
-        .map_err(|e| transport_err("endpoint uri", e))?
-        .connect_timeout(std::time::Duration::from_secs(10));
-    if endpoint.tls {
-        ep = ep
-            .tls_config(ClientTlsConfig::new().with_webpki_roots())
-            .map_err(|e| transport_err("tls config", e))?;
-    }
-    let channel = ep.connect().await.map_err(|e| {
-        transport_err(
-            &format!(
-                "connect {}",
-                crate::ohttp::log_host(networks, &endpoint.host)
-            ),
-            e,
-        )
-    })?;
+    let connect_timeout = std::time::Duration::from_secs(10);
+    let label = format!(
+        "connect {}",
+        crate::ohttp::log_host(networks, &endpoint.host)
+    );
+    let channel = if endpoint.tls {
+        // TLS on Slipstream's provider (X25519MLKEM768 offered), not the process-wide default.
+        crate::tls::connect_tls_channel(endpoint, crate::tls::webpki_root_store(), connect_timeout)
+            .await
+            .map_err(|e| transport_err(&label, e))?
+    } else {
+        TonicEndpoint::from_shared(endpoint.uri())
+            .map_err(|e| transport_err("endpoint uri", e))?
+            .connect_timeout(connect_timeout)
+            .connect()
+            .await
+            .map_err(|e| transport_err(&label, e))?
+    };
     net_stats::record(net_stats::NetEvent::DirectChannel);
-    Ok(TrackedConnection::plain(CompactTxStreamerClient::new(
-        channel.into(),
-    )))
+    Ok(TrackedConnection::plain(channel.into()))
 }
 
 pub async fn get_lightd_info(client: &mut LwdClient) -> Result<LightdInfo, SlipstreamError> {
@@ -792,6 +850,29 @@ pub async fn get_taddress_txids(
     filter: TransparentAddressBlockFilter,
     progress: Option<&crate::events::Progress>,
 ) -> Result<Vec<RawTransaction>, SlipstreamError> {
+    taddress_txids(client, filter, progress, Ok).await
+}
+
+/// [`get_taddress_txids`] with each transaction passed through `accept` as it arrives. An error
+/// from `accept` fails the call at once, and no more of the stream is read.
+#[cfg(feature = "zcash_client_sqlite")]
+pub(crate) async fn get_taddress_txids_checked(
+    client: &mut LwdClient,
+    filter: TransparentAddressBlockFilter,
+    progress: Option<&crate::events::Progress>,
+    accept: impl FnMut(RawTransaction) -> Result<RawTransaction, SlipstreamError>,
+) -> Result<Vec<RawTransaction>, SlipstreamError> {
+    taddress_txids(client, filter, progress, accept).await
+}
+
+/// `GetTaddressTxids` with each transaction received passed through `accept`, whose error ends
+/// the call.
+async fn taddress_txids(
+    client: &mut LwdClient,
+    filter: TransparentAddressBlockFilter,
+    progress: Option<&crate::events::Progress>,
+    accept: impl FnMut(RawTransaction) -> Result<RawTransaction, SlipstreamError>,
+) -> Result<Vec<RawTransaction>, SlipstreamError> {
     with_rpc_client(client, async |client| {
         net_stats::record(net_stats::NetEvent::GetTaddressTxids);
         let health = unary_health_request();
@@ -803,7 +884,7 @@ pub async fn get_taddress_txids(
                 "get_taddress_txids",
                 "taddress txid stream",
                 progress,
-                Ok,
+                accept,
             )
             .await
         })
@@ -1022,6 +1103,7 @@ mod tests {
                 crate::ohttp::OUTCOME_POLICY_DENIED,
                 crate::ohttp::OUTCOME_RATE_LIMITED,
                 crate::ohttp::OUTCOME_TOO_LARGE,
+                crate::ohttp::OUTCOME_ENVELOPE_STATE,
             ] {
                 let mut status = tonic::Status::unavailable("remote failure");
                 status
@@ -1047,6 +1129,7 @@ mod tests {
             (crate::ohttp::OUTCOME_POLICY_DENIED, "policy"),
             (crate::ohttp::OUTCOME_RATE_LIMITED, "rate"),
             (crate::ohttp::OUTCOME_TOO_LARGE, "size"),
+            (crate::ohttp::OUTCOME_ENVELOPE_STATE, "state"),
         ] {
             let status = crate::ohttp::tests::bridge_outcome_status(outcome);
             let result = super::status_err("local", status);
@@ -1055,6 +1138,7 @@ mod tests {
                 ("policy", SlipstreamError::PolicyDenied(_))
                     | ("rate", SlipstreamError::RateLimited(_))
                     | ("size", SlipstreamError::RequestTooLarge(_))
+                    | ("state", SlipstreamError::OhttpState(_))
             ));
         }
     }
@@ -1069,11 +1153,11 @@ mod tests {
         let local = connect_tracked(&crate::ohttp::tests::example_networks(), &endpoint, false)
             .await
             .unwrap();
-        let remote = TrackedConnection::plain(LwdClient::new(
+        let remote = TrackedConnection::plain(
             TonicEndpoint::from_static("http://remote.invalid")
                 .connect_lazy()
                 .into(),
-        ));
+        );
         let result = local
             .call(async |_client| {
                 remote

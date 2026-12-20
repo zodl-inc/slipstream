@@ -131,9 +131,9 @@ impl Parameters for SlipstreamNetwork {
                     NetworkUpgrade::Nu6_2 => heights.nu6_2,
                     NetworkUpgrade::Nu6_3 => heights.nu6_3,
                     NetworkUpgrade::Nu7 => heights.nu7,
-                    // NuTachyon (cfg-gated behind `zcash_unstable = "nutachyon"` in
-                    // zcash_protocol): never active on a custom chain until this crate
-                    // learns a field for it.
+                    // Nu8, and NuTachyon (cfg-gated behind `zcash_unstable = "nutachyon"`
+                    // in zcash_protocol): never active on a custom chain until this crate
+                    // learns a field for them.
                     #[allow(unreachable_patterns)]
                     _ => None,
                 };
