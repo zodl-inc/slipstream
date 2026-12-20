@@ -51,7 +51,7 @@ use crate::{
     chunk::ChunkQueueReceiver,
     config::{Endpoint, EngineConfig},
     connector::TorConn,
-    enhance::{enhancement_connection, run_enhancement_lazily_isolated},
+    enhance::{PqSupportAnswer, enhancement_connection, run_enhancement_lazily_isolated},
     error::SlipstreamError,
     events::Progress,
     grpc,
@@ -337,7 +337,7 @@ pub(crate) async fn rayon_fifo_fence(pool: Option<&rayon::ThreadPool>) {
 /// Mirrors the discriminant from upstream sync.rs:404:
 ///   `Err(ChainError::Scan(err)) if err.is_continuity_error()`
 ///   (zcash_client_backend-0.22.0/src/sync.rs:404-413)
-fn map_scan_error<WE: std::fmt::Display>(
+fn map_scan_error<WE: std::error::Error + 'static>(
     e: ChainError<WE, StoppedForWalletChange>,
 ) -> SlipstreamError {
     if let ChainError::BlockSource(StoppedForWalletChange) = e {
@@ -351,7 +351,13 @@ fn map_scan_error<WE: std::fmt::Display>(
         let at = u32::from(scan_err.at_height());
         return SlipstreamError::ScanContinuity { at };
     }
-    SlipstreamError::Wallet(format!("scan_cached_blocks: {e}"))
+    let message = format!("scan_cached_blocks: {e}");
+    match &e {
+        // The wallet's own error, typed: a lock held by another connection is
+        // `WalletBusy` (`SlipstreamError::wallet`).
+        ChainError::Wallet(wallet) => SlipstreamError::wallet_message(message, wallet),
+        _ => SlipstreamError::Wallet(message),
+    }
 }
 
 /// The scan call's persistence target. Deferred scans only fill their facade;
@@ -608,6 +614,7 @@ pub async fn scan_chunks(
     progress: Option<Arc<Progress>>,
     config: &EngineConfig,
     skipped_keys: &mut HashSet<String>,
+    pq_support: &mut PqSupportAnswer,
     tor: Option<&TorConn>,
     historic_range: bool,
 ) -> Result<ScanStats, SlipstreamError> {
@@ -628,9 +635,11 @@ pub async fn scan_chunks(
     // connection to the wallet file. `None` = today's serialized path.
     let mut wb: Option<WriteBehind> = if config.write_behind {
         let mut facade = crate::persist::WriteBehindFacade::seed(&*session.db_mut(), range_start)
-            .map_err(|e| SlipstreamError::Wallet(format!("write-behind seed: {e}")))?;
+            .map_err(|e| SlipstreamError::wallet("write-behind seed", &e))?;
         // Commit size decoupled from the scan call (the OHTTP window, sub-chunks).
         facade.set_commit_limits(config.persist_commit_limits);
+        let anchor_retention =
+            crate::persist::anchor_retention(&*session.db_mut(), config.anchor_retention.as_ref())?;
         let mut lane = crate::persist::PersistLane::open(
             &config.wallet_db_path,
             config.network,
@@ -638,7 +647,7 @@ pub async fn scan_chunks(
             graft_buffering,
             config.graft_verify_sample,
             config.batch_combine,
-            config.anchor_retention.clone(),
+            anchor_retention,
         )?;
         // [B4-16 drain] Every deferred commit holds the writer gate so the FFI
         // stop()/start() drain can wait out an orphan commit abort() can't cancel.
@@ -662,6 +671,7 @@ pub async fn scan_chunks(
         progress.clone(),
         config,
         skipped_keys,
+        pq_support,
         &mut wb,
         tor,
         graft_buffering,
@@ -786,6 +796,7 @@ async fn scan_chunks_inner(
     progress: Option<Arc<Progress>>,
     config: &EngineConfig,
     skipped_keys: &mut HashSet<String>,
+    pq_support: &mut PqSupportAnswer,
     wb: &mut Option<WriteBehind>,
     tor: Option<&TorConn>,
     graft_buffering: bool,
@@ -794,7 +805,8 @@ async fn scan_chunks_inner(
     sparse_state.gpu_subtree = config.gpu_subtree; // B0: route Orchard build to GPU when set
     sparse_state.graft_buffering = graft_buffering; // v0.4: only used on the inline path (wb's lane carries its own)
     sparse_state.batch_combine = config.batch_combine; // v0.4 Plan B (inline path)
-    sparse_state.anchor_retention = config.anchor_retention.clone(); // [B6]
+    sparse_state.anchor_retention =
+        crate::persist::anchor_retention(&*session.db_mut(), config.anchor_retention.as_ref())?; // [B6]
     // Read config fields once.
     let batch_target_ms = config.scan_batch_target_ms;
     let network = config.network;
@@ -1339,6 +1351,7 @@ async fn scan_chunks_inner(
                     network,
                     progress.clone(),
                     skipped_keys,
+                    pq_support.for_server(&config.endpoint),
                     tor.map(|t| (&config.ohttp, t, &endpoint)),
                 ),
             )
@@ -1485,7 +1498,7 @@ pub async fn scan_chunks_from_treestate(
     }
     let mut wb: Option<WriteBehind> = if write_behind {
         let facade = crate::persist::WriteBehindFacade::seed(&*session.db_mut(), range_start)
-            .map_err(|e| SlipstreamError::Wallet(format!("write-behind seed: {e}")))?;
+            .map_err(|e| SlipstreamError::wallet("write-behind seed", &e))?;
         let lane = crate::persist::PersistLane::open(
             session.db_path(),
             session.network,
@@ -1666,6 +1679,7 @@ mod tests {
     use super::*;
     use futures_util::FutureExt;
     use std::sync::atomic::AtomicBool;
+    use zcash_client_sqlite::error::SqliteClientError;
 
     /// Chunk `index` of blocks `from..=to`, each with `outputs` Sapling outputs.
     fn dense_chunk(index: u64, from: u64, to: u64, outputs: usize) -> crate::chunk::Chunk {
@@ -1768,17 +1782,49 @@ mod tests {
     /// else does: a wallet error still maps to `Wallet`, exactly as before.
     #[test]
     fn only_the_block_source_stop_maps_to_the_wallet_change_stop() {
-        let stop = map_scan_error(ChainError::<String, StoppedForWalletChange>::BlockSource(
-            StoppedForWalletChange,
-        ));
+        let stop = map_scan_error(
+            ChainError::<SqliteClientError, StoppedForWalletChange>::BlockSource(
+                StoppedForWalletChange,
+            ),
+        );
         assert!(stop.is_stop_for_wallet_change(), "got: {stop}");
 
-        let wallet = map_scan_error(ChainError::<String, StoppedForWalletChange>::Wallet(
-            "database is locked".into(),
-        ));
+        let wallet = map_scan_error(
+            ChainError::<SqliteClientError, StoppedForWalletChange>::Wallet(
+                SqliteClientError::CorruptedData("database is locked".into()),
+            ),
+        );
         assert!(
             matches!(wallet, SlipstreamError::Wallet(_)),
-            "got: {wallet}"
+            "a message that only reads like a lock is not one: {wallet}"
+        );
+    }
+
+    /// The scanner's wallet error is classified from its type: SQLite's busy result code becomes
+    /// `WalletBusy`, with the message `Wallet` would have carried.
+    #[test]
+    fn a_busy_wallet_during_the_scan_maps_to_wallet_busy() {
+        let busy = rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY_SNAPSHOT),
+            Some("database is locked".into()),
+        );
+        let error = map_scan_error(
+            ChainError::<SqliteClientError, StoppedForWalletChange>::Wallet(
+                SqliteClientError::DbError(busy),
+            ),
+        );
+        assert!(
+            matches!(
+                &error,
+                SlipstreamError::WalletBusy(busy) if busy.lock() == crate::error::SqliteLock::Busy
+            ),
+            "got: {error:?}"
+        );
+        assert!(
+            error
+                .to_string()
+                .starts_with("wallet db: scan_cached_blocks: "),
+            "got: {error}"
         );
     }
 

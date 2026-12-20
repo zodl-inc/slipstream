@@ -33,7 +33,7 @@ use std::sync::Arc;
 use incrementalmerkletree::{Hashable, Level, Position, Retention};
 use orchard::tree::MerkleHashOrchard;
 use rayon::iter::{IndexedParallelIterator as _, ParallelIterator as _};
-use rayon::slice::ParallelSliceMut as _;
+use rayon::slice::ParallelSlice as _;
 use shardtree::{LocatedPrunableTree, LocatedTree, Node, PrunableTree, Tree};
 use zcash_protocol::consensus::BlockHeight;
 
@@ -142,31 +142,25 @@ fn convert_tree(t: &PrunableTree<LookupHashOrchard>) -> PrunableTree<MerkleHashO
 pub(crate) fn build_subtrees_lookup<const SHARD_HEIGHT: u8>(
     batch: BatchCombineFn,
     start_position: Position,
-    commitments: &mut [Option<(MerkleHashOrchard, Retention<BlockHeight>)>],
+    commitments: &[(MerkleHashOrchard, Retention<BlockHeight>)],
 ) -> Vec<(
     LocatedPrunableTree<MerkleHashOrchard>,
     BTreeMap<BlockHeight, Position>,
 )> {
     commitments
-        .par_chunks_mut(BUILD_CHUNK_SIZE)
+        .par_chunks(BUILD_CHUNK_SIZE)
         .enumerate()
         .filter_map(|(i, chunk)| {
             let start = start_position + (i * BUILD_CHUNK_SIZE) as u64;
             let end = start + chunk.len() as u64;
-            let leaves: Vec<MerkleHashOrchard> = chunk
-                .iter()
-                .map(|n| n.as_ref().expect("always Some").0)
-                .collect();
+            let leaves: Vec<MerkleHashOrchard> = chunk.iter().map(|(h, _)| *h).collect();
             let map = precompute_shard_map(batch, &leaves);
 
             PRECOMP.with(|p| *p.borrow_mut() = Some(map));
             let res = LocatedTree::from_iter(
                 start..end,
                 Level::from(SHARD_HEIGHT),
-                chunk.iter_mut().map(|n| {
-                    let (h, r) = n.take().expect("always Some");
-                    (LookupHashOrchard(h), r)
-                }),
+                chunk.iter().map(|(h, r)| (LookupHashOrchard(*h), *r)),
             );
             PRECOMP.with(|p| *p.borrow_mut() = None);
 
@@ -189,7 +183,7 @@ pub(crate) mod tests {
     use zcash_client_backend::data_api::ORCHARD_SHARD_HEIGHT;
 
     /// Deterministic valid Orchard nodes; the last leaf carries a `Checkpoint` retention.
-    pub(crate) fn synth(n: usize) -> Vec<Option<(MerkleHashOrchard, Retention<BlockHeight>)>> {
+    pub(crate) fn synth(n: usize) -> Vec<(MerkleHashOrchard, Retention<BlockHeight>)> {
         let mut out = Vec::with_capacity(n);
         let mut a = MerkleHashOrchard::empty_leaf();
         let mut b = MerkleHashOrchard::empty_root(Level::from(0));
@@ -205,7 +199,7 @@ pub(crate) mod tests {
             } else {
                 Retention::Ephemeral
             };
-            out.push(Some((c, r)));
+            out.push((c, r));
         }
         out
     }
@@ -215,17 +209,16 @@ pub(crate) mod tests {
     fn lookup_build_matches_scalar() {
         for n in [1usize, 7, 1000, 1024, 2000, 5000] {
             let start = Position::from(0);
-            let mut a = synth(n);
-            let mut b = synth(n);
+            let leaves = synth(n);
             let scalar = crate::persist::build_subtrees::<MerkleHashOrchard, ORCHARD_SHARD_HEIGHT>(
                 start,
-                &mut a,
+                &leaves,
                 crate::persist::BUILD_CHUNK_SIZE,
             );
             let batched = build_subtrees_lookup::<ORCHARD_SHARD_HEIGHT>(
                 crate::batch_sinsemilla::orchard_combine_batch_cpu,
                 start,
-                &mut b,
+                &leaves,
             );
             assert_eq!(
                 scalar, batched,

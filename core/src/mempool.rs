@@ -175,11 +175,11 @@ pub async fn run_session(
             continue; // replayed on reconnect — already processed
         }
         decrypt_and_store_transaction(&config.network, session.db_mut(), &tx, None)
-            .map_err(|e| SlipstreamError::Wallet(format!("mempool decrypt_and_store: {e}")))?;
+            .map_err(|e| SlipstreamError::wallet("mempool decrypt_and_store", &e))?;
         let stored = session
             .db_mut()
             .get_transaction(tx.txid())
-            .map_err(|e| SlipstreamError::Wallet(format!("mempool hit check: {e}")))?
+            .map_err(|e| SlipstreamError::wallet("mempool hit check", &e))?
             .is_some();
         if stored {
             stats.stored_hits += 1;

@@ -46,8 +46,7 @@ use arti_client::{
     DataStream, StreamPrefs, TorClient,
     config::{BoolOrAuto, TorClientConfigBuilder},
 };
-use hyper_util::rt::TokioIo;
-use tonic::transport::{ClientTlsConfig, Endpoint as TonicEndpoint, Uri};
+use tonic::transport::{Endpoint as TonicEndpoint, Uri};
 use tor_rtcompat::PreferredRuntime;
 use tower_service::Service;
 
@@ -140,6 +139,31 @@ const TOR_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(
 /// ~58s-then-fail, and ~0 overhead in the healthy case (attempt 1 connects fast).
 const TOR_CONNECT_ATTEMPTS: u32 = 3;
 
+/// Deadline for one Tor bootstrap attempt. Connect timeouts only cover connections made AFTER
+/// bootstrap; arti's directory bootstrap itself retries (128 attempts, growing jittered
+/// backoff) for hours when the Tor network is blocked and the cache holds no usable directory, so
+/// an unbounded attempt left the session reporting Syncing forever behind a firewall. 60s covers a
+/// cold bootstrap on a slow mobile link (arti persists each downloaded document, so a retry
+/// resumes from the cache rather than from scratch) while surfacing a blocked network within a
+/// minute. An overrun is a transient `Transport` error: the session's bootstrap loop reports
+/// Disconnected and retries with backoff, and never falls back to direct.
+///
+/// Dropping the timed-out attempt is clean: arti releases the state-dir lock on cancellation (its
+/// unlock guard in `TorClient::bootstrap`), and its directory task holds the manager weakly, so it
+/// exits once the dropped client is gone. A retry that overlaps a still-finishing download opens
+/// the cache read-only and takes ownership when the old task lets go — a delay, not a failure.
+pub(crate) const TOR_BOOTSTRAP_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Runs `fut` within [`TOR_BOOTSTRAP_TIMEOUT`]; an overrun drops it and is a transient
+/// [`SlipstreamError::Transport`].
+pub(crate) async fn with_deadline<T>(
+    fut: impl std::future::Future<Output = T>,
+) -> Result<T, SlipstreamError> {
+    tokio::time::timeout(TOR_BOOTSTRAP_TIMEOUT, fut)
+        .await
+        .map_err(|_| SlipstreamError::Transport("tor bootstrap: deadline exceeded".into()))
+}
+
 /// Per-attempt timeout for an OHTTP-over-Tor connect. It has to build TWO circuits (gateway key
 /// fetch + relay) and complete two TLS handshakes over them before the first RPC can go out, so it
 /// gets more room than the single-stream direct-over-Tor case.
@@ -171,12 +195,16 @@ impl TorConn {
     /// Bootstrap a Tor client on the CURRENT (engine's) runtime, from `tor_dir` — the same
     /// `arti-data` / `arti-cache` layout (and permission policy) `zcash_client_backend::tor::Client`
     /// uses, so the directory is shared with / warm from the SDK's own Tor client.
-    /// Performs the one-time Tor bootstrap; call once at sync start when Tor is enabled.
+    /// Performs the one-time Tor bootstrap, bounded by `TOR_BOOTSTRAP_TIMEOUT`; call once at
+    /// sync start when Tor is enabled.
     pub async fn bootstrap(
         tor_dir: &Path,
         dangerously_trust_everyone: bool,
         client_trace_prefix: Option<String>,
     ) -> Result<Self, SlipstreamError> {
+        // First: Arti builds its TLS to Tor relays from the process-wide default provider when
+        // its runtime is created.
+        crate::tls::install_default_crypto_provider();
         let boot =
             |e: &dyn std::fmt::Display| SlipstreamError::Transport(format!("tor bootstrap: {e}"));
         let runtime = PreferredRuntime::current().map_err(|e| boot(&e))?;
@@ -198,11 +226,13 @@ impl TorConn {
         }
         let config = config_builder.build().map_err(|e| boot(&e))?;
         tracing::debug!(dir = %tor_dir.display(), "bootstrapping arti Tor client (engine-owned)");
-        let client = TorClient::with_runtime(runtime)
-            .config(config)
-            .create_bootstrapped()
-            .await
-            .map_err(|e| boot(&e))?;
+        let client = with_deadline(
+            TorClient::with_runtime(runtime)
+                .config(config)
+                .create_bootstrapped(),
+        )
+        .await?
+        .map_err(|e| boot(&e))?;
         tracing::debug!("arti Tor client bootstrapped");
         Ok(Self {
             client,
@@ -212,6 +242,11 @@ impl TorConn {
     }
 
     /// Wrap an already-bootstrapped arti client (e.g. one shared with another component).
+    ///
+    /// Arti built that client's TLS from the process-wide default rustls provider when its
+    /// runtime was created, so the host installs a default before it creates the client:
+    /// [`crate::tls::install_default_crypto_provider`], or a provider of its own. Without one it
+    /// panics in Arti. Which provider the client uses is the one installed then.
     pub fn from_client(
         client: Arc<TorClient<PreferredRuntime>>,
         client_trace_prefix: Option<String>,
@@ -229,13 +264,14 @@ impl TorConn {
     }
 
     /// Tor clients can become less bootstrapped over time (lost connectivity, expired directory);
-    /// re-bootstrap before opening streams, as `zcash_client_backend` does.
+    /// re-bootstrap before opening streams, as `zcash_client_backend` does. Bounded by
+    /// `TOR_BOOTSTRAP_TIMEOUT` like the first bootstrap, so a blocked network fails the connect
+    /// with a transient error instead of hanging it.
     async fn ensure_bootstrapped(&self) -> Result<(), SlipstreamError> {
         if !self.client.bootstrap_status().ready_for_traffic() {
             tracing::debug!("re-bootstrapping Tor");
-            self.client
-                .bootstrap()
-                .await
+            with_deadline(self.client.bootstrap())
+                .await?
                 .map_err(|e| SlipstreamError::Transport(format!("tor re-bootstrap: {e}")))?;
         }
         Ok(())
@@ -436,30 +472,41 @@ impl TorConn {
         if endpoint.host.ends_with(".onion") {
             prefs.connect_to_onion_services(BoolOrAuto::Explicit(true));
         }
-        let mut ep = TonicEndpoint::from(uri)
+        // TLS, when the endpoint has it, runs in the connector on Slipstream's provider
+        // (X25519MLKEM768 offered), not the process-wide default (crate::tls::GrpcConnector).
+        let (ep, connector) = if endpoint.tls {
+            let ep = crate::tls::tls_endpoint(endpoint).map_err(SlipstreamError::Config)?;
+            let config = crate::tls::grpc_client_config(crate::tls::webpki_root_store())
+                .map_err(SlipstreamError::Transport)?;
+            let connector = crate::tls::GrpcConnector::tls(
+                TorTcpConnector { client, prefs },
+                &endpoint.host,
+                config,
+            )
+            .map_err(SlipstreamError::Config)?;
+            (ep, connector)
+        } else {
+            (
+                TonicEndpoint::from(uri),
+                crate::tls::GrpcConnector::plain(TorTcpConnector { client, prefs }),
+            )
+        };
+        let ep = ep
             .connect_timeout(TOR_GRPC_CONNECT_TIMEOUT)
             .timeout(TOR_GRPC_REQUEST_TIMEOUT)
             .http2_keep_alive_interval(TOR_GRPC_KEEPALIVE_INTERVAL)
             .keep_alive_timeout(TOR_GRPC_KEEPALIVE_TIMEOUT)
             .keep_alive_while_idle(false);
-        if endpoint.tls {
-            ep = ep
-                .tls_config(ClientTlsConfig::new().with_webpki_roots())
-                .map_err(|e| SlipstreamError::Transport(format!("tls config: {e}")))?;
-        }
-        let channel = ep
-            .connect_with_connector(TorTcpConnector { client, prefs })
-            .await
-            .map_err(|e| {
-                let source = std::error::Error::source(&e)
-                    .map(|s| format!(" ({s})"))
-                    .unwrap_or_default();
-                SlipstreamError::Transport(format!(
-                    "tor connect {}: {e}{source}",
-                    crate::ohttp::log_host(networks, &endpoint.host)
-                ))
-            })?;
-        Ok(TrackedConnection::plain(LwdClient::new(channel.into())))
+        let channel = ep.connect_with_connector(connector).await.map_err(|e| {
+            let source = std::error::Error::source(&e)
+                .map(|s| format!(" ({s})"))
+                .unwrap_or_default();
+            SlipstreamError::Transport(format!(
+                "tor connect {}: {e}{source}",
+                crate::ohttp::log_host(networks, &endpoint.host)
+            ))
+        })?;
+        Ok(TrackedConnection::plain(channel.into()))
     }
 }
 
@@ -471,7 +518,7 @@ struct TorTcpConnector {
 }
 
 impl Service<Uri> for TorTcpConnector {
-    type Response = TokioIo<DataStream>;
+    type Response = DataStream;
     type Error = Box<dyn std::error::Error + Send + Sync>;
     type Future = Pin<Box<dyn Future<Output = Result<Self::Response, Self::Error>> + Send>>;
 
@@ -495,7 +542,7 @@ impl Service<Uri> for TorTcpConnector {
             let stream = client
                 .connect_with_prefs((host.as_str(), port), &prefs)
                 .await?;
-            Ok(TokioIo::new(stream))
+            Ok(stream)
         })
     }
 }
@@ -587,11 +634,6 @@ pub(crate) async fn connect_via_tracked(
     tor: Option<&TorConn>,
     purpose: ConnPurpose,
 ) -> Result<TrackedConnection, SlipstreamError> {
-    if crate::ohttp::relay_for(networks, &endpoint.host).is_none() {
-        return connect_via(networks, endpoint, tor, purpose)
-            .await
-            .map(TrackedConnection::plain);
-    }
     if let Some(tor) = tor {
         return tor
             .connect(
@@ -810,8 +852,8 @@ mod tests {
         assert!(matches!(result, Err(SlipstreamError::RateLimited(_))));
         assert_eq!(
             attempts.load(std::sync::atomic::Ordering::SeqCst),
-            2,
-            "original timeout then already-paused retry behavior"
+            1,
+            "the 429 is returned within the error-body bound, before the attempt's timeout"
         );
         assert_eq!(dispatches.load(std::sync::atomic::Ordering::SeqCst), 1);
         let snapshot = subscription.snapshot();
@@ -953,22 +995,17 @@ mod tests {
     #[tokio::test]
     async fn shared_connection_is_not_reused_under_another_configuration() {
         use crate::ohttp::tests::{example_networks, example_testnet_with_another_signer};
-        let tor = TorConn::from_client(
-            arti_client::TorClient::builder()
-                .create_unbootstrapped()
-                .expect("unbootstrapped tor client"),
-            None,
-        );
+        let tor = TorConn::from_client(crate::ohttp::tests::unbootstrapped_tor_client(), None);
         let endpoint = ohttp_endpoint();
         let opens = std::cell::Cell::new(0);
         // Opens a connection without any network: a lazy channel, counted.
         let open = || {
             opens.set(opens.get() + 1);
-            std::future::ready(Ok(TrackedConnection::plain(LwdClient::new(
+            std::future::ready(Ok(TrackedConnection::plain(
                 TonicEndpoint::from_static("http://shared-connection.invalid")
                     .connect_lazy()
                     .into(),
-            ))))
+            )))
         };
 
         // An earlier session opened the endpoint's shared connection under the example
@@ -1199,6 +1236,31 @@ mod tests {
             (5..=30).contains(&secs),
             "per-attempt timeout must be 5..=30s (room for a healthy circuit, cut a stuck one), got {secs}s"
         );
+    }
+
+    /// The bootstrap deadline gives a cold bootstrap on a slow link room, surfaces a blocked
+    /// network within at most two minutes, and is longer than a single circuit connect.
+    #[test]
+    fn tor_bootstrap_timeout_is_sane() {
+        let secs = TOR_BOOTSTRAP_TIMEOUT.as_secs();
+        assert!(
+            (30..=120).contains(&secs),
+            "bootstrap deadline must be 30..=120s, got {secs}s"
+        );
+        assert!(TOR_BOOTSTRAP_TIMEOUT > TOR_CONNECT_TIMEOUT);
+    }
+
+    /// A bootstrap that never completes (arti retrying against a blocked Tor network) is cut at
+    /// the deadline with a TRANSIENT error, so the session's retry loop keeps going.
+    #[tokio::test(start_paused = true)]
+    async fn with_deadline_cuts_a_stuck_bootstrap_with_a_transient_error() {
+        let started = tokio::time::Instant::now();
+        let err = with_deadline(std::future::pending::<()>())
+            .await
+            .expect_err("a stuck bootstrap must time out");
+        assert_eq!(started.elapsed(), TOR_BOOTSTRAP_TIMEOUT);
+        assert!(matches!(err, SlipstreamError::Transport(_)), "got: {err}");
+        assert!(err.is_transient());
     }
 
     #[tokio::test]
