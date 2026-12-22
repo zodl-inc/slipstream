@@ -20,9 +20,9 @@ workspace.
   the tip, instead of one request per window of the default expiry delta (41 blocks). A reply of
   more than 10,000 transactions or 32 MiB is dropped and the address is asked window by window
   for the rest of the sync pass, as it is after a wide request that failed.
-- `EngineConfig::SPEND_SEARCH_TOR_CONNECT_TIMEOUT` (10 s): the per-attempt timeout of the Tor
-  connect of an address history request to an OHTTP gateway. The other OHTTP-over-Tor connects
-  keep 30 s per attempt.
+- `EngineConfig::TOR_ISOLATED_CONNECT_TIMEOUT` (10 s): the per-attempt timeout of the Tor
+  connect of an isolated enhancement request (a transaction fetch or an address history request)
+  to an OHTTP gateway. The other OHTTP-over-Tor connects keep 30 s per attempt.
 - `enhance::EnhanceStats`: counters of the transaction fetches and the address history requests
   (requests, duplicates, fetches, retries, failures, distinct addresses, connections opened and
   reused) with `enhance::Latency` (count, total, shortest, longest) of the transaction fetches,
@@ -45,6 +45,9 @@ workspace.
     fails too, the address is left for a later run and the run goes on with the other addresses;
     before, the first failure ended the run. A run that gives up 3 addresses ends with the last
     failure. A rate limit still ends the run at once.
+- Enhancement, transaction fetches (`GetTransaction`) with Tor on: the connect of each fetch to
+  an OHTTP gateway is cut after 10 s per attempt instead of 30 s. Their concurrency (8) and
+  their retries (3 per transaction, each on a fresh circuit) are unchanged.
 - `enhance::EnhanceStats` has new public fields: code that builds one with a struct literal needs
   `..Default::default()`.
 

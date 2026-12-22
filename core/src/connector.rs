@@ -175,6 +175,16 @@ const TOR_GRPC_REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 const TOR_GRPC_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(30);
 const TOR_GRPC_KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(20);
 
+/// The per-attempt timeout of a Tor connect: `ohttp_per_attempt` to an OHTTP gateway,
+/// [`TOR_CONNECT_TIMEOUT`] to any other host.
+fn per_attempt_timeout(is_ohttp_gateway: bool, ohttp_per_attempt: Duration) -> Duration {
+    if is_ohttp_gateway {
+        ohttp_per_attempt
+    } else {
+        TOR_CONNECT_TIMEOUT
+    }
+}
+
 /// One [`TorConn`] shared connection: the connection, the OHTTP configuration of its host it was
 /// opened under ([`ConfigurationKey`]; `None` for a host that was a plain server) and when it was
 /// opened.
@@ -388,9 +398,7 @@ impl TorConn {
     /// The isolated connection that carries the history requests of `address`, and whether it
     /// was open already: one connection (circuit, OHTTP client and channel) per address, reused
     /// by the address's later requests ([`AddressConnections`]) and never by anything else. A
-    /// new one is opened with the shorter per-attempt timeout
-    /// [`EngineConfig::SPEND_SEARCH_TOR_CONNECT_TIMEOUT`](crate::config::EngineConfig::SPEND_SEARCH_TOR_CONNECT_TIMEOUT)
-    /// when the endpoint is an OHTTP gateway.
+    /// new one is opened as [`Self::connect_isolated_for_request`] opens one.
     #[cfg(feature = "zcash_client_sqlite")]
     pub(crate) async fn connect_for_address(
         &self,
@@ -400,14 +408,29 @@ impl TorConn {
     ) -> Result<(TrackedConnection, bool), SlipstreamError> {
         self.address_connections
             .get_or_open(networks, endpoint, address, || {
-                self.connect_within(
-                    networks,
-                    TorMode::Isolated,
-                    endpoint,
-                    crate::config::EngineConfig::SPEND_SEARCH_TOR_CONNECT_TIMEOUT,
-                )
+                self.connect_isolated_for_request(networks, endpoint)
             })
             .await
+    }
+
+    /// An isolated connection for one enhancement request (a transaction fetch, or the history
+    /// requests of one address): [`Self::connect_isolated_tracked`] with the shorter per-attempt
+    /// timeout
+    /// [`EngineConfig::TOR_ISOLATED_CONNECT_TIMEOUT`](crate::config::EngineConfig::TOR_ISOLATED_CONNECT_TIMEOUT)
+    /// when the endpoint is an OHTTP gateway, so that a stuck circuit is replaced sooner.
+    #[cfg(feature = "zcash_client_sqlite")]
+    pub(crate) async fn connect_isolated_for_request(
+        &self,
+        networks: &OhttpNetworks,
+        endpoint: &Endpoint,
+    ) -> Result<TrackedConnection, SlipstreamError> {
+        self.connect_within(
+            networks,
+            TorMode::Isolated,
+            endpoint,
+            crate::config::EngineConfig::TOR_ISOLATED_CONNECT_TIMEOUT,
+        )
+        .await
     }
 
     /// Drops the connection kept for `address` ([`Self::connect_for_address`]) after a request
@@ -441,11 +464,7 @@ impl TorConn {
     ) -> Result<TrackedConnection, SlipstreamError> {
         self.ensure_bootstrapped().await?;
         let is_ohttp_gateway = crate::ohttp::relay_for(networks, &endpoint.host).is_some();
-        let per_attempt = if is_ohttp_gateway {
-            ohttp_per_attempt
-        } else {
-            TOR_CONNECT_TIMEOUT
-        };
+        let per_attempt = per_attempt_timeout(is_ohttp_gateway, ohttp_per_attempt);
 
         // Bounded circuit build + retry on a FRESH circuit (see TOR_CONNECT_* docs). A stuck
         // circuit is cut at the per-attempt timeout and the next attempt draws a new isolated
@@ -1345,6 +1364,35 @@ mod tests {
         assert!(error.counts_as_unreachable());
         assert_eq!(attempts.get(), TOR_CONNECT_ATTEMPTS);
         assert_eq!(start.elapsed(), TOR_CONNECT_TIMEOUT * TOR_CONNECT_ATTEMPTS);
+    }
+
+    /// The connect of an isolated enhancement request (a transaction fetch or an address
+    /// history request) to an OHTTP gateway is cut after 10 s per attempt, not 30 s: a stuck
+    /// circuit is given up after three fresh ones, in the time one attempt took before. Other
+    /// gateway connects and other hosts keep their timeouts.
+    #[tokio::test(start_paused = true)]
+    async fn an_isolated_request_connect_fails_over_sooner() {
+        let isolated = crate::config::EngineConfig::TOR_ISOLATED_CONNECT_TIMEOUT;
+        assert_eq!(isolated, Duration::from_secs(10));
+        assert_eq!(per_attempt_timeout(true, isolated), isolated);
+        assert_eq!(
+            per_attempt_timeout(true, TOR_OHTTP_CONNECT_TIMEOUT),
+            TOR_OHTTP_CONNECT_TIMEOUT
+        );
+        assert_eq!(per_attempt_timeout(false, isolated), TOR_CONNECT_TIMEOUT);
+
+        let attempts = std::cell::Cell::new(0);
+        let start = tokio::time::Instant::now();
+        let error = retry_tor_connect::<(), _, _>(per_attempt_timeout(true, isolated), |_| {
+            attempts.set(attempts.get() + 1);
+            std::future::pending()
+        })
+        .await
+        .expect_err("all circuit attempts timed out");
+        assert!(error.is_transient(), "{error:?}");
+        assert_eq!(attempts.get(), TOR_CONNECT_ATTEMPTS);
+        assert_eq!(start.elapsed(), isolated * TOR_CONNECT_ATTEMPTS);
+        assert!(start.elapsed() <= TOR_OHTTP_CONNECT_TIMEOUT);
     }
 
     #[test]

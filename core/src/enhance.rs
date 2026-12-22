@@ -119,7 +119,11 @@ fn fetch_transaction(
                     let _permit = permits.acquire_owned().await.map_err(|e| {
                         SlipstreamError::Transport(format!("isolated fetch permits: {e}"))
                     })?;
-                    let c = tor.connect_isolated_tracked(&networks, &endpoint).await?;
+                    // A stuck circuit is cut after 10 s per attempt
+                    // (`EngineConfig::TOR_ISOLATED_CONNECT_TIMEOUT`), like an address request's.
+                    let c = tor
+                        .connect_isolated_for_request(&networks, &endpoint)
+                        .await?;
                     grpc::with_ohttp_endpoint(
                         &networks,
                         &endpoint,

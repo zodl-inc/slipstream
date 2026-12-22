@@ -310,15 +310,16 @@ impl EngineConfig {
     pub const SMALL_DEVICE_SCAN_MERGE_OUTPUTS: u64 = 105_000;
     /// Run an interleaved enhancement pass every 3 completed chunks by default (T6.1).
     pub const DEFAULT_ENHANCE_EVERY_CHUNKS: u32 = 3;
-    /// Per-attempt timeout of the Tor connect of an address history request to an OHTTP
-    /// gateway (the other OHTTP-over-Tor connects keep 30 s per attempt).
+    /// Per-attempt timeout of the Tor connect of an isolated enhancement request to an OHTTP
+    /// gateway: a transaction fetch (`GetTransaction`) or an address history request
+    /// (`GetTaddressTxids`). The other OHTTP-over-Tor connects keep 30 s per attempt.
     ///
     /// By the time enhancement runs, the gateway's key configuration is cached, so this connect
     /// builds one circuit and completes one TLS handshake to the relay. A whole isolated request
     /// (circuit, handshake and call) has been measured at about 5 s on a device, so 10 s leaves
     /// a healthy circuit twice that, and a stuck one is cut after 10 s instead of 30 s and
     /// replaced by a fresh one. With 3 attempts a connect takes 30 s at most.
-    pub const SPEND_SEARCH_TOR_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+    pub const TOR_ISOLATED_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
     /// A configuration with the default tunables. `ohttp` is the application's OHTTP
     /// configuration ([`Self::ohttp`]); `OhttpNetworks::default()` has OHTTP off.
