@@ -353,6 +353,15 @@ pub struct EngineConfig {
     /// requests and address history requests are never deferred. The session runs the deferred
     /// requests after each pass (`engine::enhance_deferred`).
     pub defer_display_enhancement: DeferDisplayEnhancement,
+    /// With Tor on: as soon as the Tor client is up, the session opens in the background the
+    /// connections of the transaction fetch pool and one for a block download worker, so that
+    /// the first requests do not wait for a circuit and a TLS session. Default `true`; `false`
+    /// opens each connection when its first request needs it, as before.
+    ///
+    /// Each connection opened ahead is used as the one its user would have opened: nothing is
+    /// shared that was not shared before. A session that then fetches no transaction has built
+    /// the pool's circuits for nothing.
+    pub tor_prewarm: bool,
 }
 
 impl EngineConfig {
@@ -433,6 +442,7 @@ impl EngineConfig {
             tor_tx_fetch_circuits: TxFetchCircuits::Pool(Self::DEFAULT_TOR_TX_FETCH_POOL_SIZE),
             enhance_fetch_concurrency: Self::DEFAULT_ENHANCE_FETCH_CONCURRENCY,
             defer_display_enhancement: DeferDisplayEnhancement::default(),
+            tor_prewarm: true,
         }
     }
 
@@ -878,6 +888,7 @@ mod tests {
             c.defer_display_enhancement,
             DeferDisplayEnhancement::FollowTor
         );
+        assert!(c.tor_prewarm);
         assert!(c.defer_display_enhancement_enabled(true));
         assert!(!c.defer_display_enhancement_enabled(false));
         c.defer_display_enhancement = DeferDisplayEnhancement::Never;

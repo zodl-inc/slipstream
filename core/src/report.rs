@@ -204,6 +204,9 @@ pub fn log_pass_summary(outcome: &SyncOutcome, config: &EngineConfig) {
         txid_pool_connects = enhance.txid_pool_connects,
         enhancements_deferred = enhance.enhancements_deferred,
         enhancements_pending = enhance.enhancements_pending,
+        outputs_locked = enhance.outputs_locked,
+        outputs_released = enhance.outputs_released,
+        outputs_unverified = enhance.outputs_unverified,
         "enhance requests"
     );
 }

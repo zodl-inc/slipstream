@@ -76,6 +76,30 @@ workspace.
   the time they took, and the time to the end of the scan against the time to the end of the
   enhancement.
 
+- The deferral of enhancement is decided by transaction, not by wallet. While the wallet holds
+  transparent outputs that no mined transaction spends, the details of a transaction are
+  deferred when it is mined at or below the height through which every one of those outputs is
+  known unspent (`WalletSession::transparent_unspent_through`: the lowest height the server last
+  showed one unspent at, or the block before its own for one never checked): it cannot spend
+  any of them. A transaction mined later, or not known as mined, is fetched during the pass as
+  before. With no such output everything is deferred, as before.
+- Outputs under verification. A transparent output that a run after the pass stores with an
+  unknown spend status is locked (`OutputLockStore::lock_outputs`, under an owner of the
+  engine's, for 100 blocks, renewed at the end of every enhancement run), so the wallet leaves
+  it out of input selection and reports it as locked, not spendable. It is released at the end
+  of the run that finds a spend of it or sees its address checked through the chain tip.
+  `EnhanceStats::outputs_locked`, `outputs_released` and `outputs_unverified` count them.
+- Tor start. `connector::tor_state_dirs` and `connector::tor_state_at_start`: the Tor client
+  keeps its state and its cache under the directory the host passes and nowhere else, and a
+  start is `Warm` when it finds the cache of an earlier run there. `TorConn::start_stats`
+  (`TorStartStats`): what the start found, the bootstrap time, the time to the first connection
+  and the connections opened ahead. The session logs `tor client ready`, `tor connections
+  opened ahead` and `tor start summary`.
+- `EngineConfig::tor_prewarm` (default `true`): with Tor on, the session opens in the
+  background, as soon as the Tor client is up, the connections of the transaction fetch pool
+  and one for a block download worker, which the first worker that connects takes. Each is
+  used as the one its user would have opened.
+
 ### Changed
 
 - Enhancement, address history requests (`GetTaddressTxids`):

@@ -909,6 +909,38 @@ async fn run_session_body(
             Err(_) => return,
         };
 
+    // With Tor on, open the connections the first fetches will need while the pass starts.
+    let _prewarm = tor_conn.as_ref().and_then(|tc| {
+        let stats = tc.start_stats();
+        tracing::info!(
+            state = ?stats.state,
+            bootstrap_ms = stats.bootstrap.as_millis(),
+            "tor client ready"
+        );
+        config.engine.tor_prewarm.then(|| {
+            let (tc, networks, endpoint) = (
+                tc.clone(),
+                Arc::clone(&config.engine.ohttp),
+                config.engine.endpoint.clone(),
+            );
+            let pool_size = crate::enhance::pooled_size(
+                &networks,
+                &endpoint,
+                config.engine.tor_tx_fetch_pool_size(),
+            );
+            AbortOnDrop(tokio::spawn(async move {
+                let warmed = tc.prewarm(&networks, &endpoint, pool_size).await;
+                let stats = tc.start_stats();
+                tracing::info!(
+                    pool = warmed.pool,
+                    block_download = warmed.bulk,
+                    prewarm_ms = stats.prewarm.map(|took| took.as_millis()),
+                    "tor connections opened ahead"
+                );
+            }))
+        })
+    });
+
     // ── Initial pass: RESILIENT retry loop (T8.7) ────────────────────────────
     // A foreground wallet must NEVER surface a hard sync error for a recoverable
     // (transient/transport) failure. On a transient error we retry with a capped backoff,
@@ -990,6 +1022,19 @@ async fn run_session_body(
         value: outcome.enhance.txs_stored,
     });
 
+    if let Some(tc) = tor_conn.as_ref() {
+        let stats = tc.start_stats();
+        tracing::info!(
+            state = ?stats.state,
+            bootstrap_ms = stats.bootstrap.as_millis(),
+            first_connection_ms = stats.first_connection.map(|took| took.as_millis()),
+            prewarmed = stats.prewarmed,
+            prewarm_ms = stats.prewarm.map(|took| took.as_millis()),
+            pass_s = outcome.elapsed.as_secs_f64(),
+            "tor start summary"
+        );
+    }
+
     // The sync is reported complete; what the pass deferred is fetched now.
     let deferred = run_deferred_enhancement(
         &config.engine,
@@ -1010,6 +1055,15 @@ async fn run_session_body(
         deferred,
     )
     .await;
+}
+
+/// Aborts the task when dropped: the background work of a session ends with the session.
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
 }
 
 /// Transactions whose details one slice of the deferred enhancement fetches at most, over all
