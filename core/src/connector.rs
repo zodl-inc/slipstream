@@ -190,6 +190,140 @@ fn per_attempt_timeout(is_ohttp_gateway: bool, ohttp_per_attempt: Duration) -> D
 /// opened.
 type SharedConnection = (TrackedConnection, Option<ConfigurationKey>, Instant);
 
+/// One connection of a [`TxFetchPool`].
+#[cfg(feature = "zcash_client_sqlite")]
+struct PooledConnection {
+    connection: TrackedConnection,
+    opened_under: Option<ConfigurationKey>,
+    opened: Instant,
+    /// Tells this connection from the one that replaces it in its slot.
+    id: u64,
+}
+
+/// The slots of one endpoint's pool: each holds one connection, or none yet.
+#[cfg(feature = "zcash_client_sqlite")]
+type PoolSlots = Arc<Vec<tokio::sync::Mutex<Option<PooledConnection>>>>;
+
+/// A connection handed out by a [`TxFetchPool`].
+#[cfg(feature = "zcash_client_sqlite")]
+pub(crate) struct PoolLease {
+    pub(crate) connection: TrackedConnection,
+    /// The slot it came from and its id there, for [`TxFetchPool::forget`].
+    pub(crate) slot: usize,
+    pub(crate) id: u64,
+    /// Whether an earlier fetch opened it.
+    pub(crate) reused: bool,
+}
+
+/// A small pool of isolated connections that the transaction fetches of enhancement share: each
+/// slot has a circuit of its own and keeps its OHTTP client and channel, so a fetch reuses them
+/// instead of building a circuit and a TLS session for one request.
+///
+/// A connection is reused under the OHTTP configuration it was opened under and while it is
+/// younger than [`SHARED_CONN_MAX_AGE`]; it is replaced after that, or once a fetch on it failed
+/// ([`Self::forget`]). The pool is separate from the per-address connections
+/// ([`AddressConnections`]): no connection ever carries both a transaction fetch and an address
+/// history request.
+#[cfg(feature = "zcash_client_sqlite")]
+#[derive(Clone, Default)]
+pub(crate) struct TxFetchPool {
+    /// By endpoint (`host:port`).
+    endpoints: Arc<std::sync::Mutex<HashMap<String, PoolSlots>>>,
+    next_id: Arc<std::sync::atomic::AtomicU64>,
+}
+
+#[cfg(feature = "zcash_client_sqlite")]
+impl TxFetchPool {
+    /// The slots of `endpoint`'s pool of `size` connections. A pool of another size is replaced
+    /// by an empty one.
+    fn slots(&self, endpoint: &Endpoint, size: usize) -> PoolSlots {
+        let key = format!("{}:{}", endpoint.host, endpoint.port);
+        let mut endpoints = self.endpoints.lock().unwrap_or_else(|e| e.into_inner());
+        match endpoints.get(&key) {
+            Some(slots) if slots.len() == size => Arc::clone(slots),
+            _ => {
+                let slots: PoolSlots =
+                    Arc::new((0..size).map(|_| tokio::sync::Mutex::new(None)).collect());
+                endpoints.insert(key, Arc::clone(&slots));
+                slots
+            }
+        }
+    }
+
+    /// The connection in slot `pick % size` of `endpoint`'s pool of `size` connections, or the
+    /// one `open` opens for that slot. Fetches that pick an empty slot at the same time wait
+    /// for one connect instead of each opening a connection.
+    pub(crate) async fn get_or_open<F, Fut>(
+        &self,
+        networks: &OhttpNetworks,
+        endpoint: &Endpoint,
+        size: usize,
+        pick: usize,
+        open: F,
+    ) -> Result<PoolLease, SlipstreamError>
+    where
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = Result<TrackedConnection, SlipstreamError>>,
+    {
+        let slots = self.slots(endpoint, size.max(1));
+        let slot = pick % slots.len();
+        let Some(entry) = slots.get(slot) else {
+            return Err(SlipstreamError::Transport(
+                "transaction fetch pool: no slot".into(),
+            ));
+        };
+        let configuration = ConfigurationKey::of(networks, &endpoint.host);
+        let mut entry = entry.lock().await;
+        if let Some(pooled) = entry.as_ref()
+            && pooled.opened_under == configuration
+            && pooled.opened.elapsed() < SHARED_CONN_MAX_AGE
+        {
+            return Ok(PoolLease {
+                connection: pooled.connection.clone(),
+                slot,
+                id: pooled.id,
+                reused: true,
+            });
+        }
+        *entry = None;
+        let connection = open().await?;
+        let id = self
+            .next_id
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        *entry = Some(PooledConnection {
+            connection: connection.clone(),
+            opened_under: configuration,
+            opened: Instant::now(),
+            id,
+        });
+        Ok(PoolLease {
+            connection,
+            slot,
+            id,
+            reused: false,
+        })
+    }
+
+    /// Drops the connection `lease` came from, after a fetch on it failed, unless its slot
+    /// holds a newer one already: the next fetch that picks the slot opens a fresh connection,
+    /// on a fresh circuit.
+    pub(crate) async fn forget(&self, endpoint: &Endpoint, lease: &PoolLease) {
+        let key = format!("{}:{}", endpoint.host, endpoint.port);
+        let slots = self
+            .endpoints
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&key)
+            .cloned();
+        if let Some(entry) = slots.as_ref().and_then(|slots| slots.get(lease.slot)) {
+            let mut entry = entry.lock().await;
+            if entry.as_ref().is_some_and(|pooled| pooled.id == lease.id) {
+                *entry = None;
+            }
+        }
+    }
+}
+
 /// Most per-address connections a [`TorConn`] keeps at once; the oldest goes first.
 #[cfg(feature = "zcash_client_sqlite")]
 const ADDRESS_CONNECTIONS_MAX: usize = 16;
@@ -293,6 +427,9 @@ pub struct TorConn {
     /// them, like `shared`.
     #[cfg(feature = "zcash_client_sqlite")]
     address_connections: AddressConnections,
+    /// The isolated connections the transaction fetches share. Clones share them too.
+    #[cfg(feature = "zcash_client_sqlite")]
+    tx_fetch_pool: TxFetchPool,
 }
 
 impl TorConn {
@@ -344,6 +481,8 @@ impl TorConn {
             shared: Arc::default(),
             #[cfg(feature = "zcash_client_sqlite")]
             address_connections: AddressConnections::default(),
+            #[cfg(feature = "zcash_client_sqlite")]
+            tx_fetch_pool: TxFetchPool::default(),
         })
     }
 
@@ -363,6 +502,8 @@ impl TorConn {
             shared: Arc::default(),
             #[cfg(feature = "zcash_client_sqlite")]
             address_connections: AddressConnections::default(),
+            #[cfg(feature = "zcash_client_sqlite")]
+            tx_fetch_pool: TxFetchPool::default(),
         }
     }
 
@@ -445,6 +586,34 @@ impl TorConn {
             crate::config::EngineConfig::TOR_ISOLATED_CONNECT_TIMEOUT,
         )
         .await
+    }
+
+    /// A connection for one transaction fetch from the pool of `size` isolated connections to
+    /// `endpoint` ([`TxFetchPool`]), from a slot picked at random. A slot's connection is opened
+    /// as [`Self::connect_isolated_for_request`] opens one.
+    #[cfg(feature = "zcash_client_sqlite")]
+    pub(crate) async fn connect_from_tx_pool(
+        &self,
+        networks: &OhttpNetworks,
+        endpoint: &Endpoint,
+        size: usize,
+    ) -> Result<PoolLease, SlipstreamError> {
+        self.tx_fetch_pool
+            .get_or_open(
+                networks,
+                endpoint,
+                size,
+                rand::random::<u32>() as usize,
+                || self.connect_isolated_for_request(networks, endpoint),
+            )
+            .await
+    }
+
+    /// Drops the pool connection `lease` came from ([`Self::connect_from_tx_pool`]) after a
+    /// fetch on it failed.
+    #[cfg(feature = "zcash_client_sqlite")]
+    pub(crate) async fn forget_tx_pool_connection(&self, endpoint: &Endpoint, lease: &PoolLease) {
+        self.tx_fetch_pool.forget(endpoint, lease).await;
     }
 
     /// Drops the connection kept for `address` ([`Self::connect_for_address`]) after a request
@@ -1359,6 +1528,127 @@ mod tests {
             .await
             .expect("a connection");
         assert_eq!(connections.open.lock().expect("the map").len(), 1);
+    }
+
+    /// A pool slot keeps its connection for the fetches that pick it; another slot, another
+    /// configuration, or a connection forgotten after a failure opens its own. Forgetting a
+    /// connection that was replaced already leaves the new one in place.
+    #[cfg(feature = "zcash_client_sqlite")]
+    #[tokio::test]
+    async fn a_pool_slot_is_reused_until_it_fails() {
+        use crate::ohttp::tests::{example_networks, example_testnet_with_another_signer};
+        let pool = TxFetchPool::default();
+        let endpoint = ohttp_endpoint();
+        let opens = std::cell::Cell::new(0);
+        let open = || {
+            opens.set(opens.get() + 1);
+            std::future::ready(Ok(TrackedConnection::plain(
+                TonicEndpoint::from_static("http://tx-pool.invalid")
+                    .connect_lazy()
+                    .into(),
+            )))
+        };
+        let networks = example_networks();
+
+        let first = pool
+            .get_or_open(&networks, &endpoint, 4, 1, open)
+            .await
+            .expect("a connection");
+        assert!(!first.reused);
+        // 5 % 4 picks the same slot.
+        for pick in [1, 5, 1] {
+            let again = pool
+                .get_or_open(&networks, &endpoint, 4, pick, open)
+                .await
+                .expect("a connection");
+            assert!(again.reused);
+            assert_eq!((again.slot, again.id), (first.slot, first.id));
+        }
+        assert_eq!(opens.get(), 1, "one connect for the slot's fetches");
+
+        let other = pool
+            .get_or_open(&networks, &endpoint, 4, 2, open)
+            .await
+            .expect("a connection");
+        assert!(!other.reused, "another slot has a connection of its own");
+        assert_ne!(other.id, first.id);
+        assert_eq!(opens.get(), 2);
+
+        pool.forget(&endpoint, &first).await;
+        let replaced = pool
+            .get_or_open(&networks, &endpoint, 4, 1, open)
+            .await
+            .expect("a connection");
+        assert!(!replaced.reused, "a failed connection is replaced");
+        assert_eq!(opens.get(), 3);
+        // A second fetch that failed on the old connection must not drop its replacement.
+        pool.forget(&endpoint, &first).await;
+        let kept = pool
+            .get_or_open(&networks, &endpoint, 4, 1, open)
+            .await
+            .expect("a connection");
+        assert!(kept.reused);
+        assert_eq!(kept.id, replaced.id);
+        // The other slot was not touched.
+        let untouched = pool
+            .get_or_open(&networks, &endpoint, 4, 2, open)
+            .await
+            .expect("a connection");
+        assert!(untouched.reused);
+
+        let reconfigured = pool
+            .get_or_open(
+                &example_testnet_with_another_signer(),
+                &endpoint,
+                4,
+                2,
+                open,
+            )
+            .await
+            .expect("a connection");
+        assert!(!reconfigured.reused, "another configuration opens its own");
+        assert_eq!(opens.get(), 4);
+    }
+
+    /// A pool never holds more connections than its size, whatever the picks; a failed connect
+    /// leaves its slot empty and the error goes to the fetch.
+    #[cfg(feature = "zcash_client_sqlite")]
+    #[tokio::test]
+    async fn a_pool_opens_at_most_its_size() {
+        let pool = TxFetchPool::default();
+        let endpoint = ohttp_endpoint();
+        let networks = crate::ohttp::tests::example_networks();
+        let opens = std::cell::Cell::new(0);
+        let open = || {
+            opens.set(opens.get() + 1);
+            std::future::ready(Ok(TrackedConnection::plain(
+                TonicEndpoint::from_static("http://tx-pool.invalid")
+                    .connect_lazy()
+                    .into(),
+            )))
+        };
+        let mut slots = std::collections::HashSet::new();
+        for pick in 0..100 {
+            let lease = pool
+                .get_or_open(&networks, &endpoint, 4, pick * 7 + 3, open)
+                .await
+                .expect("a connection");
+            slots.insert(lease.slot);
+        }
+        assert_eq!(slots.len(), 4, "every slot is used");
+        assert_eq!(opens.get(), 4, "one connect per slot");
+
+        let failed = pool
+            .get_or_open(&networks, &endpoint, 2, 0, || {
+                std::future::ready(Err(SlipstreamError::Transport("no circuit".into())))
+            })
+            .await;
+        assert!(matches!(failed, Err(SlipstreamError::Transport(_))));
+        let lease = pool
+            .get_or_open(&networks, &endpoint, 2, 0, open)
+            .await
+            .expect("a connection");
+        assert!(!lease.reused, "the failed connect left the slot empty");
     }
 
     /// The connections kept are bounded: past the limit the oldest is dropped.

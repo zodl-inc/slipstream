@@ -26,7 +26,10 @@ use zcash_protocol::consensus::BlockHeight;
 use crate::{
     config::{Endpoint, EngineConfig},
     connector::{ConnPurpose, LazyConnection, TorConn, connect_via_tracked as connect_via},
-    enhance::{EnhanceStats, PqSupportAnswer, run_enhancement_lazily_isolated},
+    enhance::{
+        EnhanceOptions, EnhanceStats, PqSupportAnswer, enhancement_connection,
+        run_enhancement_lazily_isolated,
+    },
     error::SlipstreamError,
     events::Progress,
     grpc,
@@ -96,6 +99,44 @@ fn format_utc(unix_secs: u64) -> String {
     let month = if mp < 10 { mp + 3 } else { mp - 9 };
     let y = yoe + era * 400 + i64::from(month <= 2);
     format!("{y:04}-{month:02}-{d:02} {h:02}:{m:02}:{s:02}Z")
+}
+
+/// One slice of the enhancement a pass deferred (`EngineConfig::defer_display_enhancement`):
+/// an enhancement run of its own, after the pass, that fetches the transaction details the
+/// scan left queued, `max_txids` transactions per round at most, and serves whatever else the
+/// wallet asks for meanwhile. Nothing is deferred here. With Tor on the fetches go over the
+/// transaction fetch pool, and its first request opens the run's connections.
+///
+/// The returned stats carry the `Enhancement` requests still queued
+/// ([`EnhanceStats::enhancements_pending`]): the caller runs slices until there are none, and
+/// may run a sync pass between two of them. A caller runs this only between passes: like a
+/// pass, it writes to the wallet.
+pub async fn enhance_deferred(
+    config: &EngineConfig,
+    progress: Option<Arc<Progress>>,
+    tor: Option<&TorConn>,
+    max_txids: usize,
+) -> Result<EnhanceStats, SlipstreamError> {
+    let mut session = WalletSession::open(config.network, &config.wallet_db_path)?;
+    let mut skipped_keys = std::collections::HashSet::new();
+    let mut pq_support = PqSupportAnswer::default();
+    let mut client = enhancement_connection(&config.ohttp, &config.endpoint, tor);
+    grpc::with_ohttp_endpoint(
+        &config.ohttp,
+        &config.endpoint,
+        tor.is_some(),
+        run_enhancement_lazily_isolated(
+            &mut session,
+            &mut client,
+            config.network,
+            progress,
+            &mut skipped_keys,
+            pq_support.for_server(&config.endpoint),
+            tor.map(|t| (&config.ohttp, t, &config.endpoint)),
+            EnhanceOptions::for_deferred(config, tor.is_some(), max_txids),
+        ),
+    )
+    .await
 }
 
 #[derive(Debug)]
@@ -537,9 +578,7 @@ pub async fn sync_once(
             &mut skipped_keys,
             pq_support.for_server(&config.endpoint),
             tor.map(|t| (&config.ohttp, t, &config.endpoint)),
-            crate::enhance::EnhanceOptions {
-                wide_spend_search: config.wide_spend_search_enabled(tor.is_some()),
-            },
+            crate::enhance::EnhanceOptions::for_pass(&config, tor.is_some()),
         ))),
     )
     .await?;

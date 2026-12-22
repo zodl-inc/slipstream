@@ -38,6 +38,32 @@ workspace.
   the new fields of `pass network split`), and every enhancement run logs its own at debug level
   (`enhancement run`). The lines carry counts and durations only.
 
+- Transaction fetch pool. `EngineConfig::tor_tx_fetch_pool_size` (default 4, 1 to 16): with Tor
+  on and an OHTTP gateway, the transaction fetches of enhancement (`GetTransaction`, for a
+  transaction's details or its status) share a pool of that many isolated connections. Each has
+  a circuit of its own and keeps its OHTTP client and channel; a fetch goes over one picked at
+  random, and a connection is replaced after a failed fetch or after 10 minutes. Address
+  history requests never use the pool. `EngineConfig::tor_tx_fetch_isolated` (default `false`)
+  gives every fetch a circuit of its own, as before; a server reached directly over Tor always
+  gets that. `EngineConfig::enhance_fetch_concurrency` (default 8, 1 to 16) sets how many
+  fetches are in flight at once.
+- Deferred enhancement. `EngineConfig::defer_display_enhancement` (`None` by default: on with
+  Tor on, off with Tor off) and `EngineConfig::defer_display_enhancement_enabled`. When it is
+  on, the enhancement runs of a pass leave the `Enhancement` requests queued, so the pass ends
+  when the scan does, and the session fetches them after it has reported the pass complete
+  (`engine::enhance_deferred`, 256 transactions per round, yielding to a new block between
+  slices). They are deferred only while the wallet holds no transparent output that a mined
+  transaction has not spent (`WalletSession::has_unspent_transparent_outputs`): with one, a
+  transaction's details can record its spend, and are fetched during the pass as before.
+  `GetStatus` requests and address history requests are never deferred.
+  `Progress::deferred_enhancements` is the number of requests still queued and
+  `Progress::deferred_enhancing` whether they are being fetched.
+- `enhance::EnhanceStats`: `txid_pool_hits`, `txid_pool_connects`, `enhancements_deferred` and
+  `enhancements_pending`, in the `enhance requests` line of the pass summary. The session logs
+  `deferred enhancement` when the fetches after a pass end: slices, transactions, pool use,
+  the time they took, and the time to the end of the scan against the time to the end of the
+  enhancement.
+
 ### Changed
 
 - Enhancement, address history requests (`GetTaddressTxids`):

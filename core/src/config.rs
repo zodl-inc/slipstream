@@ -303,6 +303,38 @@ pub struct EngineConfig {
     /// Derated to [`Self::SMALL_DEVICE_SCAN_MERGE_OUTPUTS`] on small devices. 0 = one
     /// scan call per queued chunk.
     pub scan_merge_outputs: u64,
+
+    /// With Tor on and an OHTTP gateway: how many isolated connections the transaction fetches
+    /// of enhancement (`GetTransaction`, for a transaction's details or its status) share. Each
+    /// has a circuit of its own and keeps its OHTTP client and its channel; a fetch goes over
+    /// one of them picked at random, and a connection is replaced after a failure or after 10
+    /// minutes. 1 to 16; default [`Self::DEFAULT_TOR_TX_FETCH_POOL_SIZE`].
+    ///
+    /// Address history requests never use these connections.
+    pub tor_tx_fetch_pool_size: usize,
+    /// With Tor on: `true` gives every transaction fetch an isolated circuit of its own, as
+    /// before the pool. Default `false`.
+    ///
+    /// The pool is used only for an OHTTP gateway, where the relay sees the circuit but not
+    /// the request and the gateway sees the request but not the circuit. A server reached
+    /// directly over Tor sees both, so its fetches keep a circuit each whatever this is.
+    pub tor_tx_fetch_isolated: bool,
+    /// Concurrent transaction fetches of enhancement, with or without Tor. 1 to 16; default
+    /// [`Self::DEFAULT_ENHANCE_FETCH_CONCURRENCY`].
+    pub enhance_fetch_concurrency: usize,
+    /// Whether the scan leaves the enhancement that only completes what is displayed (memos,
+    /// outputs sent, fees) for after the pass, so that the pass ends when the scan does.
+    ///
+    /// `None` (default) follows Tor: deferred with Tor on, where every fetch costs a round
+    /// trip over a circuit, and not with Tor off. `Some(true)` and `Some(false)` set it
+    /// whatever Tor is.
+    ///
+    /// Only `Enhancement` requests are deferred, and only while the wallet holds no transparent
+    /// output that is not spent by a mined transaction: with one, a transaction's details can
+    /// record its spend, so they are fetched during the scan as before. Transaction status
+    /// requests and address history requests are never deferred. The session runs the deferred
+    /// requests after each pass (`engine::enhance_deferred`).
+    pub defer_display_enhancement: Option<bool>,
 }
 
 impl EngineConfig {
@@ -321,6 +353,13 @@ impl EngineConfig {
     pub const SMALL_DEVICE_SCAN_MERGE_OUTPUTS: u64 = 105_000;
     /// Run an interleaved enhancement pass every 3 completed chunks by default (T6.1).
     pub const DEFAULT_ENHANCE_EVERY_CHUNKS: u32 = 3;
+    /// `tor_tx_fetch_pool_size`: 4 circuits. A wallet's fetches fall into 4 groups that the
+    /// relay could tell apart by circuit, and one stuck circuit holds back a quarter of them.
+    pub const DEFAULT_TOR_TX_FETCH_POOL_SIZE: usize = 4;
+    /// The most `tor_tx_fetch_pool_size` and `enhance_fetch_concurrency` may be.
+    pub const MAX_ENHANCE_FETCH_CONCURRENCY: usize = 16;
+    /// `enhance_fetch_concurrency`: 8, the value the gateway's per-host limit was tested at.
+    pub const DEFAULT_ENHANCE_FETCH_CONCURRENCY: usize = 8;
     /// Per-attempt timeout of the Tor connect of an isolated enhancement request to an OHTTP
     /// gateway: a transaction fetch (`GetTransaction`) or an address history request
     /// (`GetTaddressTxids`). The other OHTTP-over-Tor connects keep 30 s per attempt.
@@ -372,7 +411,17 @@ impl EngineConfig {
             }),
             fetch_boost: true,
             scan_merge_outputs: Self::DEFAULT_SCAN_MERGE_OUTPUTS,
+            tor_tx_fetch_pool_size: Self::DEFAULT_TOR_TX_FETCH_POOL_SIZE,
+            tor_tx_fetch_isolated: false,
+            enhance_fetch_concurrency: Self::DEFAULT_ENHANCE_FETCH_CONCURRENCY,
+            defer_display_enhancement: None,
         }
+    }
+
+    /// Whether the scan defers display-only enhancement
+    /// ([`Self::defer_display_enhancement`]), for a sync with Tor on (`tor_on`) or off.
+    pub fn defer_display_enhancement_enabled(&self, tor_on: bool) -> bool {
+        self.defer_display_enhancement.unwrap_or(tor_on)
     }
 
     /// Whether the spend search asks through the chain tip in one request
@@ -430,6 +479,17 @@ impl EngineConfig {
         if self.enhance_every_chunks == 0 {
             return Err(SlipstreamError::Config(
                 "enhance_every_chunks must be >= 1".into(),
+            ));
+        }
+        let fetch_range = 1..=Self::MAX_ENHANCE_FETCH_CONCURRENCY;
+        if !fetch_range.contains(&self.tor_tx_fetch_pool_size) {
+            return Err(SlipstreamError::Config(
+                "tor_tx_fetch_pool_size must be in 1..=16".into(),
+            ));
+        }
+        if !fetch_range.contains(&self.enhance_fetch_concurrency) {
+            return Err(SlipstreamError::Config(
+                "enhance_fetch_concurrency must be in 1..=16".into(),
             ));
         }
         if self.write_behind && !self.sparse_persistence {
@@ -771,6 +831,38 @@ mod tests {
             configured.validate(),
             Err(SlipstreamError::Config(_))
         ));
+    }
+
+    /// The transaction fetch pool and the fetch concurrency have their defaults and bounds, and
+    /// deferring display-only enhancement follows Tor unless the host sets it.
+    #[test]
+    fn transaction_fetch_and_deferral_defaults() {
+        let mut c = config();
+        assert_eq!(c.tor_tx_fetch_pool_size, 4);
+        assert!(!c.tor_tx_fetch_isolated);
+        assert_eq!(c.enhance_fetch_concurrency, 8);
+        assert_eq!(c.defer_display_enhancement, None);
+        assert!(c.defer_display_enhancement_enabled(true));
+        assert!(!c.defer_display_enhancement_enabled(false));
+        c.defer_display_enhancement = Some(false);
+        assert!(!c.defer_display_enhancement_enabled(true));
+        c.defer_display_enhancement = Some(true);
+        assert!(c.defer_display_enhancement_enabled(false));
+
+        c.enhance_fetch_concurrency = 16;
+        c.tor_tx_fetch_pool_size = 16;
+        assert!(c.validate().is_ok());
+        for bad in [0, 17] {
+            let mut pool = c.clone();
+            pool.tor_tx_fetch_pool_size = bad;
+            assert!(matches!(pool.validate(), Err(SlipstreamError::Config(_))));
+            let mut fetches = c.clone();
+            fetches.enhance_fetch_concurrency = bad;
+            assert!(matches!(
+                fetches.validate(),
+                Err(SlipstreamError::Config(_))
+            ));
+        }
     }
 
     /// The wide spend search follows Tor unless the host sets it.

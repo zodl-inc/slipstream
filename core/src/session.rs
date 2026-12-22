@@ -36,7 +36,10 @@ use zcash_protocol::consensus::BlockHeight;
 
 use crate::config::EngineConfig;
 use crate::connector::TorConn;
-use crate::engine::{SyncOutcome, probe_tip, should_resync, sync_once, wall_clock_utc};
+use crate::engine::{
+    SyncOutcome, enhance_deferred, probe_tip, should_resync, sync_once, wall_clock_utc,
+};
+use crate::enhance::EnhanceStats;
 use crate::error::SlipstreamError;
 use crate::events::Progress;
 #[cfg(test)]
@@ -987,8 +990,165 @@ async fn run_session_body(
         value: outcome.enhance.txs_stored,
     });
 
+    // The sync is reported complete; what the pass deferred is fetched now.
+    run_deferred_enhancement(
+        &config.engine,
+        &reporter.progress,
+        tor_conn.as_ref(),
+        outcome.chain_tip,
+        outcome.enhance.enhancements_pending,
+        Some(outcome.elapsed),
+    )
+    .await;
+
     // Returns only when a catch-up pass is stopped for a wallet change; the session ends with it.
     follow_loop(&config, &reporter, tor_conn.as_ref(), outcome.chain_tip).await;
+}
+
+/// Transactions one slice of the deferred enhancement fetches per round at most: at the
+/// default concurrency of 8 a round of a slice is some tens of seconds over Tor, after which
+/// the session looks for a new block.
+const DEFERRED_SLICE_TXIDS: usize = 256;
+
+/// How the deferred enhancement after a pass ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DeferredEnd {
+    /// Nothing is left queued.
+    Complete,
+    /// A new block arrived, or the host is stopping the session: the catch-up pass goes first,
+    /// and the rest follows it.
+    NewBlock,
+    /// A slice fetched nothing that the wallet stored: the rest waits for the next pass.
+    NoProgress,
+    /// A slice failed: the rest waits for the next pass.
+    Failed,
+}
+
+/// What the deferred enhancement after a pass did.
+#[derive(Debug)]
+pub(crate) struct DeferredRun {
+    pub(crate) end: DeferredEnd,
+    pub(crate) slices: u32,
+    /// The slices' stats, summed.
+    pub(crate) stats: EnhanceStats,
+    /// `Enhancement` requests still queued.
+    pub(crate) pending: u64,
+}
+
+/// Runs slices of the deferred enhancement until none of the `pending` requests is left, a
+/// slice fails or stores nothing, or `new_block` reports one after a slice. `pending_now` is
+/// told the queue length after every slice.
+pub(crate) async fn drain_deferred<S, SFut, B, BFut>(
+    pending: u64,
+    mut slice: S,
+    mut new_block: B,
+    mut pending_now: impl FnMut(u64),
+) -> DeferredRun
+where
+    S: FnMut() -> SFut,
+    SFut: std::future::Future<Output = Result<EnhanceStats, SlipstreamError>>,
+    B: FnMut() -> BFut,
+    BFut: std::future::Future<Output = bool>,
+{
+    let mut run = DeferredRun {
+        end: DeferredEnd::Complete,
+        slices: 0,
+        stats: EnhanceStats::default(),
+        pending,
+    };
+    while run.pending > 0 {
+        let stats = match slice().await {
+            Ok(stats) => stats,
+            Err(err) => {
+                tracing::warn!(%err, "deferred enhancement failed — the rest waits for the next pass");
+                run.end = DeferredEnd::Failed;
+                break;
+            }
+        };
+        run.slices += 1;
+        run.stats.merge(&stats);
+        let progressed =
+            stats.txs_stored + stats.statuses_set > 0 || stats.enhancements_pending < run.pending;
+        run.pending = stats.enhancements_pending;
+        pending_now(run.pending);
+        if run.pending == 0 {
+            break;
+        }
+        if !progressed {
+            run.end = DeferredEnd::NoProgress;
+            break;
+        }
+        if new_block().await {
+            run.end = DeferredEnd::NewBlock;
+            break;
+        }
+    }
+    run
+}
+
+/// Fetches the enhancement the last pass deferred (`EngineConfig::defer_display_enhancement`),
+/// after the pass was reported complete: `pending` requests, in slices
+/// ([`drain_deferred`]), until the queue is empty or the chain moves past `tip`. The state stays
+/// as the pass left it; `Progress::deferred_enhancements` counts down, and
+/// `Progress::deferred_enhancing` is set meanwhile. A failure is logged and never surfaces: the
+/// next pass leaves the same requests queued, and they are fetched after it.
+///
+/// `scan_complete` is how long the pass took, when this follows it directly, for the log.
+async fn run_deferred_enhancement(
+    cfg: &EngineConfig,
+    progress: &Arc<Progress>,
+    tor: Option<&TorConn>,
+    tip: u64,
+    pending: u64,
+    scan_complete: Option<Duration>,
+) {
+    progress.set_deferred_enhancements(pending);
+    if pending == 0 || !cfg.defer_display_enhancement_enabled(tor.is_some()) {
+        return;
+    }
+    // Cleared when this returns, and when the host aborts the session in the middle of it.
+    struct Enhancing<'a>(&'a Progress);
+    impl Drop for Enhancing<'_> {
+        fn drop(&mut self) {
+            self.0.set_deferred_enhancing(false);
+        }
+    }
+    let started = Instant::now();
+    progress.set_deferred_enhancing(true);
+    let enhancing = Enhancing(progress);
+    let run = drain_deferred(
+        pending,
+        || enhance_deferred(cfg, Some(progress.clone()), tor, DEFERRED_SLICE_TXIDS),
+        || async {
+            // A host that is stopping the session is not kept waiting for the rest either. An
+            // unreachable server ends the run through the slice that fails on it.
+            progress.stop_requested()
+                || matches!(probe_tip(cfg, tor).await, Ok(observed) if should_resync(tip, observed))
+        },
+        |pending| progress.set_deferred_enhancements(pending),
+    )
+    .await;
+    drop(enhancing);
+    let background = started.elapsed();
+    tracing::info!(
+        end = ?run.end,
+        slices = run.slices,
+        deferred = pending,
+        pending = run.pending,
+        stored = run.stats.txs_stored,
+        txid_requests = run.stats.txid_requests,
+        txid_retries = run.stats.txid_retries,
+        txid_failures = run.stats.txid_failures,
+        txid_ms = %run.stats.txid_latency,
+        txid_pool_hits = run.stats.txid_pool_hits,
+        txid_pool_connects = run.stats.txid_pool_connects,
+        background_s = background.as_secs_f64(),
+        scan_complete_s = scan_complete.map(|pass| pass.as_secs_f64()),
+        fully_enhanced_s = scan_complete
+            .filter(|_| run.end == DeferredEnd::Complete)
+            .map(|pass| (pass + background).as_secs_f64()),
+        "deferred enhancement"
+    );
 }
 
 /// Follow-loop failure counts, kept apart so a good tip probe cannot clear failing catch-ups.
@@ -1245,6 +1405,16 @@ async fn follow_loop(
             tracing::debug!(last_tip, observed, "follow: tip unchanged, no pass needed");
             // The wallet is at the server tip: synced, whatever an earlier outage reported.
             reporter.set_state(SyncState::Done);
+            // What a new block interrupted, or an earlier failure left, goes on here.
+            run_deferred_enhancement(
+                &config.engine,
+                &reporter.progress,
+                tor_conn,
+                last_tip,
+                reporter.progress.deferred_enhancements(),
+                None,
+            )
+            .await;
             continue;
         }
 
@@ -1267,6 +1437,15 @@ async fn follow_loop(
                     tag: 3,
                     value: o.enhance.txs_stored,
                 });
+                run_deferred_enhancement(
+                    &config.engine,
+                    &reporter.progress,
+                    tor_conn,
+                    last_tip,
+                    o.enhance.enhancements_pending,
+                    Some(o.elapsed),
+                )
+                .await;
             }
             Err(err) => match catch_up_failure(&err) {
                 // The host stopped the catch-up pass for a wallet change: end the session,
@@ -1300,6 +1479,97 @@ mod tests {
     use crate::error::{SqliteLock, WalletBusy};
 
     /// A busy wallet error, as `SlipstreamError::wallet` builds it from `SQLITE_BUSY_SNAPSHOT`.
+    /// The stats of a slice that stored `stored` transactions and left `pending` queued.
+    fn slice_stats(stored: u64, pending: u64) -> EnhanceStats {
+        EnhanceStats {
+            runs: 1,
+            txs_stored: stored,
+            enhancements_pending: pending,
+            ..Default::default()
+        }
+    }
+
+    /// Drains `pending` requests with the slices answering `slices` in turn and a new block
+    /// after the slices numbered in `blocks`; returns the run and the queue lengths reported.
+    async fn drained(
+        pending: u64,
+        slices: Vec<Result<EnhanceStats, SlipstreamError>>,
+        blocks: &[u32],
+    ) -> (DeferredRun, Vec<u64>) {
+        let slices = std::cell::RefCell::new(std::collections::VecDeque::from(slices));
+        let probes = std::cell::Cell::new(0u32);
+        let reported = std::cell::RefCell::new(Vec::new());
+        let run = drain_deferred(
+            pending,
+            || std::future::ready(slices.borrow_mut().pop_front().expect("a slice")),
+            || {
+                probes.set(probes.get() + 1);
+                std::future::ready(blocks.contains(&probes.get()))
+            },
+            |pending| reported.borrow_mut().push(pending),
+        )
+        .await;
+        assert!(slices.borrow().is_empty(), "every slice was run");
+        (run, reported.into_inner())
+    }
+
+    /// The deferred enhancement runs slice after slice until the queue is empty, reports the
+    /// queue after each, and sums the slices.
+    #[tokio::test]
+    async fn deferred_enhancement_drains_in_slices() {
+        let (run, reported) = drained(
+            600,
+            vec![
+                Ok(slice_stats(256, 344)),
+                Ok(slice_stats(256, 88)),
+                Ok(slice_stats(88, 0)),
+            ],
+            &[],
+        )
+        .await;
+        assert_eq!(run.end, DeferredEnd::Complete);
+        assert_eq!(run.slices, 3);
+        assert_eq!(run.pending, 0);
+        assert_eq!(run.stats.txs_stored, 600);
+        assert_eq!(reported, [344, 88, 0]);
+
+        let (run, reported) = drained(0, vec![], &[]).await;
+        assert_eq!((run.end, run.slices), (DeferredEnd::Complete, 0));
+        assert!(reported.is_empty(), "nothing deferred, nothing run");
+    }
+
+    /// A new block interrupts the deferred enhancement after the slice in flight: the pass
+    /// goes first. A slice that fails, or that stores nothing and shortens nothing, ends it
+    /// too, with the rest left queued.
+    #[tokio::test]
+    async fn deferred_enhancement_yields_to_a_new_block_and_stops_when_stuck() {
+        let (run, reported) = drained(
+            600,
+            vec![Ok(slice_stats(256, 344)), Ok(slice_stats(256, 88))],
+            &[2],
+        )
+        .await;
+        assert_eq!(run.end, DeferredEnd::NewBlock);
+        assert_eq!((run.slices, run.pending), (2, 88));
+        assert_eq!(reported, [344, 88]);
+
+        let (run, _) = drained(
+            600,
+            vec![
+                Ok(slice_stats(256, 344)),
+                Err(SlipstreamError::Transport("no server in this test".into())),
+            ],
+            &[],
+        )
+        .await;
+        assert_eq!(run.end, DeferredEnd::Failed);
+        assert_eq!((run.slices, run.pending), (1, 344));
+
+        let (run, _) = drained(600, vec![Ok(slice_stats(0, 600))], &[]).await;
+        assert_eq!(run.end, DeferredEnd::NoProgress);
+        assert_eq!((run.slices, run.pending), (1, 600));
+    }
+
     fn wallet_busy(message: &str) -> SlipstreamError {
         SlipstreamError::WalletBusy(WalletBusy::new(SqliteLock::Busy, message.into()))
     }

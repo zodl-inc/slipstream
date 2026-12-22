@@ -40,8 +40,8 @@ pub use transport::LwdTransport;
 pub(crate) use transport::tests::bridge_outcome_status;
 #[cfg(all(test, feature = "zcash_client_sqlite"))]
 pub(crate) use transport::tests::{
-    GET_LIGHTD_INFO, SeenPaths, fixture_transport, fixture_transport_requests, grpc_reply,
-    grpc_status_reply, lightd_info,
+    GET_LIGHTD_INFO, SeenPaths, fixture_transport, fixture_transport_answering,
+    fixture_transport_requests, grpc_reply, grpc_status_reply, lightd_info,
 };
 
 /// Client returned by Slipstream connectors, preserving local OHTTP error provenance.

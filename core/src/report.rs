@@ -200,6 +200,10 @@ pub fn log_pass_summary(outcome: &SyncOutcome, config: &EngineConfig) {
         address_connection_reuses = enhance.address_connection_reuses,
         address_connect_ms = %enhance.address_connect_latency,
         address_fetch_ms = %enhance.address_latency,
+        txid_pool_hits = enhance.txid_pool_hits,
+        txid_pool_connects = enhance.txid_pool_connects,
+        enhancements_deferred = enhance.enhancements_deferred,
+        enhancements_pending = enhance.enhancements_pending,
         "enhance requests"
     );
 }
