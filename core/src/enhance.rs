@@ -52,8 +52,8 @@ use zcash_client_backend::proto::service::{
 use zcash_client_backend::util::{Clock, SystemClock};
 use zcash_keys::address::TransparentReceiver;
 use zcash_keys::encoding::AddressCodec;
-use zcash_primitives::transaction::{Transaction, TxId};
-use zcash_protocol::consensus::{BlockHeight, NU7_DEFAULT_TX_EXPIRY_DELTA};
+use zcash_primitives::transaction::{Transaction, TxId, builder::NU7_DEFAULT_TX_EXPIRY_DELTA};
+use zcash_protocol::consensus::BlockHeight;
 use zcash_protocol::constants::MAX_BLOCK_BYTES;
 
 use crate::{
