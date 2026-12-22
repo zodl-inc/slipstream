@@ -1353,19 +1353,14 @@ async fn scan_chunks_inner(
                     skipped_keys,
                     pq_support.for_server(&config.endpoint),
                     tor.map(|t| (&config.ohttp, t, &endpoint)),
+                    crate::enhance::EnhanceOptions {
+                        wide_spend_search: config.wide_spend_search_enabled(tor.is_some()),
+                    },
                 ),
             )
             .await
             {
-                Ok(es) => {
-                    stats.interleaved_enhance.requests += es.requests;
-                    stats.interleaved_enhance.txs_stored += es.txs_stored;
-                    stats.interleaved_enhance.statuses_set += es.statuses_set;
-                    stats.interleaved_enhance.skipped += es.skipped;
-                    stats.interleaved_enhance.fetch_wait += es.fetch_wait;
-                    stats.interleaved_enhance.store += es.store;
-                    stats.interleaved_enhance.address += es.address;
-                }
+                Ok(es) => stats.interleaved_enhance.merge(&es),
                 Err(err) => {
                     warn!(%err, chunk_end, "interleaved enhancement failed — continuing scan");
                 }

@@ -529,6 +529,9 @@ pub async fn sync_once(
             &mut skipped_keys,
             pq_support.for_server(&config.endpoint),
             tor.map(|t| (&config.ohttp, t, &config.endpoint)),
+            crate::enhance::EnhanceOptions {
+                wide_spend_search: config.wide_spend_search_enabled(tor.is_some()),
+            },
         ))),
     )
     .await?;
@@ -536,13 +539,7 @@ pub async fn sync_once(
 
     // F3: merge final enhancement stats into report so the total is correct.
     let mut report = report;
-    report.enhance.requests += final_enhance.requests;
-    report.enhance.txs_stored += final_enhance.txs_stored;
-    report.enhance.statuses_set += final_enhance.statuses_set;
-    report.enhance.skipped += final_enhance.skipped;
-    report.enhance.fetch_wait += final_enhance.fetch_wait;
-    report.enhance.store += final_enhance.store;
-    report.enhance.address += final_enhance.address;
+    report.enhance.merge(&final_enhance);
     // Total enhance_elapsed = per-range elapsed (in report) + final run elapsed.
     let total_enhance_elapsed = report.enhance_elapsed + final_enhance_elapsed;
 

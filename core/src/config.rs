@@ -153,6 +153,17 @@ pub struct EngineConfig {
     /// only at range boundaries (T6.1). Must be >= 1; the per-range and final
     /// post-loop enhancement runs are unaffected backstops.
     pub enhance_every_chunks: u32,
+    /// Whether the search for the spend of a transparent output asks for an address's history
+    /// from the wallet's request start through the chain tip in one request, instead of one
+    /// request per window of the default expiry delta (41 blocks), window after window.
+    ///
+    /// `None` (default) follows Tor: wide with Tor on, where every request costs a round trip
+    /// over a circuit, and window by window with Tor off. `Some(true)` and `Some(false)` set it
+    /// whatever Tor is.
+    ///
+    /// Either way the server is asked about the same address over the same blocks: the wide
+    /// request asks once, the windows ask over many requests.
+    pub wide_spend_search: Option<bool>,
     /// Persist scan results via the sparse in-memory commitment-tree path
     /// (P6): upstream scan kernel unchanged; put_blocks tree work runs against
     /// an in-memory ShardTree flushed once per chunk. Default **true** as of
@@ -299,6 +310,15 @@ impl EngineConfig {
     pub const SMALL_DEVICE_SCAN_MERGE_OUTPUTS: u64 = 105_000;
     /// Run an interleaved enhancement pass every 3 completed chunks by default (T6.1).
     pub const DEFAULT_ENHANCE_EVERY_CHUNKS: u32 = 3;
+    /// Per-attempt timeout of the Tor connect of an address history request to an OHTTP
+    /// gateway (the other OHTTP-over-Tor connects keep 30 s per attempt).
+    ///
+    /// By the time enhancement runs, the gateway's key configuration is cached, so this connect
+    /// builds one circuit and completes one TLS handshake to the relay. A whole isolated request
+    /// (circuit, handshake and call) has been measured at about 5 s on a device, so 10 s leaves
+    /// a healthy circuit twice that, and a stuck one is cut after 10 s instead of 30 s and
+    /// replaced by a fresh one. With 3 attempts a connect takes 30 s at most.
+    pub const SPEND_SEARCH_TOR_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
     /// A configuration with the default tunables. `ohttp` is the application's OHTTP
     /// configuration ([`Self::ohttp`]); `OhttpNetworks::default()` has OHTTP off.
@@ -322,6 +342,7 @@ impl EngineConfig {
             chunk_split_bytes: Self::DEFAULT_CHUNK_SPLIT_BYTES,
             scan_batch_target_ms: None,
             enhance_every_chunks: Self::DEFAULT_ENHANCE_EVERY_CHUNKS,
+            wide_spend_search: None,
             sparse_persistence: true,
             write_behind: true,
             gpu_subtree: false,
@@ -340,6 +361,12 @@ impl EngineConfig {
             fetch_boost: true,
             scan_merge_outputs: Self::DEFAULT_SCAN_MERGE_OUTPUTS,
         }
+    }
+
+    /// Whether the spend search asks through the chain tip in one request
+    /// ([`Self::wide_spend_search`]), for a sync with Tor on (`tor_on`) or off.
+    pub fn wide_spend_search_enabled(&self, tor_on: bool) -> bool {
+        self.wide_spend_search.unwrap_or(tor_on)
     }
 
     pub fn validate(&self) -> Result<(), SlipstreamError> {
@@ -728,6 +755,19 @@ mod tests {
             configured.validate(),
             Err(SlipstreamError::Config(_))
         ));
+    }
+
+    /// The wide spend search follows Tor unless the host sets it.
+    #[test]
+    fn wide_spend_search_follows_tor_by_default() {
+        let mut c = config();
+        assert_eq!(c.wide_spend_search, None);
+        assert!(c.wide_spend_search_enabled(true));
+        assert!(!c.wide_spend_search_enabled(false));
+        c.wide_spend_search = Some(false);
+        assert!(!c.wide_spend_search_enabled(true));
+        c.wide_spend_search = Some(true);
+        assert!(c.wide_spend_search_enabled(false));
     }
 
     #[test]

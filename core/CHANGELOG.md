@@ -10,6 +10,50 @@ workspace.
 
 ## [Unreleased]
 
+### Added
+
+- `EngineConfig::wide_spend_search` (`None` by default: on with Tor on, off with Tor off;
+  `Some(true)` / `Some(false)` set it whatever Tor is) and
+  `EngineConfig::wide_spend_search_enabled`. When it is on, the search for the spend of a
+  transparent output asks for the address's history from the start of the wallet's request
+  through the chain tip in one `GetTaddressTxids`, and records the address as checked through
+  the tip, instead of one request per window of the default expiry delta (41 blocks). A reply of
+  more than 10,000 transactions or 32 MiB is dropped and the address is asked window by window
+  for the rest of the sync pass, as it is after a wide request that failed.
+- `EngineConfig::SPEND_SEARCH_TOR_CONNECT_TIMEOUT` (10 s): the per-attempt timeout of the Tor
+  connect of an address history request to an OHTTP gateway. The other OHTTP-over-Tor connects
+  keep 30 s per attempt.
+- `enhance::EnhanceStats`: counters of the transaction fetches and the address history requests
+  (requests, duplicates, fetches, retries, failures, distinct addresses, connections opened and
+  reused) with `enhance::Latency` (count, total, shortest, longest) of the transaction fetches,
+  the address connects and the address fetches, and `EnhanceStats::merge`.
+  `grpc::net_stats::Totals`: `tor_connect_attempts`, `tor_connect_timeouts`,
+  `tor_connect_failures` and `rpc_timeouts`. The pass summary logs them (`enhance requests`, and
+  the new fields of `pass network split`), and every enhancement run logs its own at debug level
+  (`enhancement run`). The lines carry counts and durations only.
+
+### Changed
+
+- Enhancement, address history requests (`GetTaddressTxids`):
+  - The requests of one round that are equal (the wallet issues one per output, so several
+    outputs of one address with the same unchecked range give equal requests) are fetched once.
+  - With Tor on, the requests of one address go over one isolated connection (circuit, OHTTP
+    client and channel), which is kept for the address's later requests for up to 10 minutes and
+    dropped when a request on it fails. No other address and no other call uses it. Before, each
+    request opened a connection of its own. At most 16 are kept.
+  - A request that fails with a transport error is retried once on a fresh connection. If that
+    fails too, the address is left for a later run and the run goes on with the other addresses;
+    before, the first failure ended the run. A run that gives up 3 addresses ends with the last
+    failure. A rate limit still ends the run at once.
+- `enhance::EnhanceStats` has new public fields: code that builds one with a struct literal needs
+  `..Default::default()`.
+
+### Fixed
+
+- `EnhanceStats::fetch_wait` (`enhance split` in the pass summary) measured nothing: it now
+  measures the wait for the answers of the transaction fetches. The per-range enhancement runs
+  now add their `fetch_wait`, `store` and `address` times to the pass summary.
+
 ## [0.9.0] - 2026-12-18
 
 ### Added

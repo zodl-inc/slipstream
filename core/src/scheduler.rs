@@ -1099,13 +1099,7 @@ pub async fn run_to_completion(
         report.scan_pass2 += scan_stats.scan_pass2;
         report.census_sapling.merge(&scan_stats.census_sapling);
         report.census_orchard.merge(&scan_stats.census_orchard);
-        report.enhance.requests += scan_stats.interleaved_enhance.requests;
-        report.enhance.txs_stored += scan_stats.interleaved_enhance.txs_stored;
-        report.enhance.statuses_set += scan_stats.interleaved_enhance.statuses_set;
-        report.enhance.skipped += scan_stats.interleaved_enhance.skipped;
-        report.enhance.fetch_wait += scan_stats.interleaved_enhance.fetch_wait;
-        report.enhance.store += scan_stats.interleaved_enhance.store;
-        report.enhance.address += scan_stats.interleaved_enhance.address;
+        report.enhance.merge(&scan_stats.interleaved_enhance);
 
         // F1: accumulate scanned blocks for next iteration's whole-pass denominator.
         scanned_so_far_in_pass += scan_stats.blocks;
@@ -1154,16 +1148,17 @@ pub async fn run_to_completion(
                     skipped_keys,
                     pq_support.for_server(&config.endpoint),
                     tor.map(|t| (&config.ohttp, t, &config.endpoint)),
+                    crate::enhance::EnhanceOptions {
+                        wide_spend_search: config.wide_spend_search_enabled(tor.is_some()),
+                    },
                 ),
             )
             .await;
             match enhance_result {
                 Ok(enhance_stats) => {
-                    // Accumulate into report so stage-split in engine.rs sums all runs.
-                    report.enhance.requests += enhance_stats.requests;
-                    report.enhance.txs_stored += enhance_stats.txs_stored;
-                    report.enhance.statuses_set += enhance_stats.statuses_set;
-                    report.enhance.skipped += enhance_stats.skipped;
+                    // Accumulate into report so stage-split in engine.rs sums all runs,
+                    // their fetch, store and address times included.
+                    report.enhance.merge(&enhance_stats);
                 }
                 Err(err) => {
                     warn!(

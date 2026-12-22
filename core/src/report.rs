@@ -164,6 +164,10 @@ pub fn log_pass_summary(outcome: &SyncOutcome, config: &EngineConfig) {
         get_taddress_txids = net.get_taddress_txids,
         get_transaction = net.get_transaction,
         get_mempool_stream = net.get_mempool_stream,
+        tor_connect_attempts = net.tor_connect_attempts,
+        tor_connect_timeouts = net.tor_connect_timeouts,
+        tor_connect_failures = net.tor_connect_failures,
+        rpc_timeouts = net.rpc_timeouts,
         "pass network split"
     );
     info!(
@@ -172,6 +176,30 @@ pub fn log_pass_summary(outcome: &SyncOutcome, config: &EngineConfig) {
         address_s = outcome.enhance.address.as_secs_f64(),
         requests = outcome.enhance.requests,
         "enhance split"
+    );
+    // The enhancement runs of the pass, summed: what the transaction fetches and the address
+    // history requests cost. Counts, heights and durations only.
+    let enhance = &outcome.enhance;
+    info!(
+        runs = enhance.runs,
+        rounds = enhance.rounds,
+        txid_requests = enhance.txid_requests,
+        txid_retries = enhance.txid_retries,
+        txid_failures = enhance.txid_failures,
+        txid_ms = %enhance.txid_latency,
+        address_requests = enhance.address_requests,
+        address_duplicates = enhance.address_duplicates,
+        address_fetches = enhance.address_fetches,
+        wide_fetches = enhance.wide_fetches,
+        wide_fallbacks = enhance.wide_fallbacks,
+        address_retries = enhance.address_retries,
+        address_failures = enhance.address_failures,
+        addresses_max_per_run = enhance.addresses,
+        address_connects = enhance.address_connects,
+        address_connection_reuses = enhance.address_connection_reuses,
+        address_connect_ms = %enhance.address_connect_latency,
+        address_fetch_ms = %enhance.address_latency,
+        "enhance requests"
     );
 }
 

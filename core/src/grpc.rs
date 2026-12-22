@@ -41,7 +41,7 @@ pub(crate) use transport::tests::bridge_outcome_status;
 #[cfg(all(test, feature = "zcash_client_sqlite"))]
 pub(crate) use transport::tests::{
     GET_LIGHTD_INFO, SeenPaths, fixture_transport, fixture_transport_requests, grpc_reply,
-    lightd_info,
+    grpc_status_reply, lightd_info,
 };
 
 /// Client returned by Slipstream connectors, preserving local OHTTP error provenance.
@@ -460,6 +460,7 @@ async fn unary_outcome<T>(
         Ok(outcome) => Ok(outcome),
         Err(_) => {
             record_unary_deadline(&health);
+            net_stats::record(net_stats::NetEvent::RpcTimeout);
             Err(SlipstreamError::Transport(format!(
                 "{context}: timed out after {}s",
                 UNARY_TIMEOUT.as_secs()
@@ -815,6 +816,7 @@ pub async fn get_transaction(
         .await
         .map_err(|_| {
             record_unary_deadline(&health);
+            net_stats::record(net_stats::NetEvent::RpcTimeout);
             SlipstreamError::Transport(format!(
                 "get_transaction: timed out after {}s",
                 UNARY_TIMEOUT.as_secs()
@@ -993,6 +995,15 @@ pub mod net_stats {
         GetTransaction,
         /// `GetMempoolStream`.
         GetMempoolStream,
+        /// One attempt to connect over a Tor circuit: every attempt builds a circuit of its
+        /// own unless it goes over the default one.
+        TorConnectAttempt,
+        /// A Tor connect attempt cut at its per-attempt timeout.
+        TorConnectTimeout,
+        /// A Tor connect attempt that failed before its timeout.
+        TorConnectFailure,
+        /// A unary call, or the open of a stream, that ran into its deadline.
+        RpcTimeout,
     }
 
     static DIRECT_CHANNELS: AtomicU64 = AtomicU64::new(0);
@@ -1005,6 +1016,10 @@ pub mod net_stats {
     static GET_TADDRESS_TXIDS: AtomicU64 = AtomicU64::new(0);
     static GET_TRANSACTION: AtomicU64 = AtomicU64::new(0);
     static GET_MEMPOOL_STREAM: AtomicU64 = AtomicU64::new(0);
+    static TOR_CONNECT_ATTEMPTS: AtomicU64 = AtomicU64::new(0);
+    static TOR_CONNECT_TIMEOUTS: AtomicU64 = AtomicU64::new(0);
+    static TOR_CONNECT_FAILURES: AtomicU64 = AtomicU64::new(0);
+    static RPC_TIMEOUTS: AtomicU64 = AtomicU64::new(0);
 
     fn counter(event: NetEvent) -> &'static AtomicU64 {
         match event {
@@ -1018,6 +1033,10 @@ pub mod net_stats {
             NetEvent::GetTaddressTxids => &GET_TADDRESS_TXIDS,
             NetEvent::GetTransaction => &GET_TRANSACTION,
             NetEvent::GetMempoolStream => &GET_MEMPOOL_STREAM,
+            NetEvent::TorConnectAttempt => &TOR_CONNECT_ATTEMPTS,
+            NetEvent::TorConnectTimeout => &TOR_CONNECT_TIMEOUTS,
+            NetEvent::TorConnectFailure => &TOR_CONNECT_FAILURES,
+            NetEvent::RpcTimeout => &RPC_TIMEOUTS,
         }
     }
 
@@ -1043,6 +1062,15 @@ pub mod net_stats {
         pub get_taddress_txids: u64,
         pub get_transaction: u64,
         pub get_mempool_stream: u64,
+        /// Attempts to connect over a Tor circuit, failed ones included
+        /// (`tor_channels` counts the ones that connected).
+        pub tor_connect_attempts: u64,
+        /// Tor connect attempts cut at their per-attempt timeout.
+        pub tor_connect_timeouts: u64,
+        /// Tor connect attempts that failed before their timeout.
+        pub tor_connect_failures: u64,
+        /// Unary calls and stream opens that ran into their deadline.
+        pub rpc_timeouts: u64,
     }
 
     impl Totals {
@@ -1072,6 +1100,16 @@ pub mod net_stats {
                 get_mempool_stream: self
                     .get_mempool_stream
                     .saturating_sub(start.get_mempool_stream),
+                tor_connect_attempts: self
+                    .tor_connect_attempts
+                    .saturating_sub(start.tor_connect_attempts),
+                tor_connect_timeouts: self
+                    .tor_connect_timeouts
+                    .saturating_sub(start.tor_connect_timeouts),
+                tor_connect_failures: self
+                    .tor_connect_failures
+                    .saturating_sub(start.tor_connect_failures),
+                rpc_timeouts: self.rpc_timeouts.saturating_sub(start.rpc_timeouts),
             }
         }
     }
@@ -1089,6 +1127,10 @@ pub mod net_stats {
             get_taddress_txids: GET_TADDRESS_TXIDS.load(Ordering::Relaxed),
             get_transaction: GET_TRANSACTION.load(Ordering::Relaxed),
             get_mempool_stream: GET_MEMPOOL_STREAM.load(Ordering::Relaxed),
+            tor_connect_attempts: TOR_CONNECT_ATTEMPTS.load(Ordering::Relaxed),
+            tor_connect_timeouts: TOR_CONNECT_TIMEOUTS.load(Ordering::Relaxed),
+            tor_connect_failures: TOR_CONNECT_FAILURES.load(Ordering::Relaxed),
+            rpc_timeouts: RPC_TIMEOUTS.load(Ordering::Relaxed),
         }
     }
 }
