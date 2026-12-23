@@ -1148,9 +1148,7 @@ pub async fn run_to_completion(
                     skipped_keys,
                     pq_support.for_server(&config.endpoint),
                     tor.map(|t| (&config.ohttp, t, &config.endpoint)),
-                    crate::enhance::EnhanceOptions {
-                        wide_spend_search: config.wide_spend_search_enabled(tor.is_some()),
-                    },
+                    crate::enhance::EnhanceOptions::for_pass(config, tor.is_some()),
                 ),
             )
             .await;

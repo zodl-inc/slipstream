@@ -100,6 +100,13 @@ pub struct Progress {
     pub current_range_end: AtomicU64,
     /// Number of reorg recoveries (truncate + re-suggest) performed.
     pub reorgs_recovered: AtomicU64,
+    /// `Enhancement` requests the last enhancement run left for after the pass
+    /// (`EngineConfig::defer_display_enhancement`): the transactions whose details (memos,
+    /// outputs sent, fees) are still to be fetched. 0 when nothing is deferred. Set by the
+    /// session after each pass and after each slice of the deferred enhancement.
+    pub deferred_enhancements: AtomicU64,
+    /// 1 while the session is fetching deferred enhancement after a pass; 0 otherwise.
+    pub deferred_enhancing: AtomicU64,
     /// Total blocks in the current pass. Set (not accumulated) by the scheduler each
     /// time it calls `suggest_scan_ranges`: the new value is `scanned_so_far_in_pass +
     /// sum(block-lengths of ALL returned ranges)`. Because all ranges for a pass are
@@ -277,6 +284,8 @@ impl Default for Progress {
             enhanced_txs: AtomicU64::new(0),
             current_range_end: AtomicU64::new(0),
             reorgs_recovered: AtomicU64::new(0),
+            deferred_enhancements: AtomicU64::new(0),
+            deferred_enhancing: AtomicU64::new(0),
             pass_total_blocks: AtomicU64::new(0),
             pass_total_work: AtomicU64::new(0),
             spendable_hint: AtomicU64::new(0),
@@ -1045,6 +1054,29 @@ impl Progress {
     pub fn add_scanned_work(&self, n: u64) {
         self.scanned_work.fetch_add(n, Ordering::Relaxed);
         self.touch();
+    }
+
+    /// Set `deferred_enhancements` (Relaxed store).
+    pub fn set_deferred_enhancements(&self, pending: u64) {
+        self.deferred_enhancements.store(pending, Ordering::Relaxed);
+    }
+
+    /// Read `deferred_enhancements` (Relaxed load).
+    #[inline]
+    pub fn deferred_enhancements(&self) -> u64 {
+        self.deferred_enhancements.load(Ordering::Relaxed)
+    }
+
+    /// Set `deferred_enhancing` (Relaxed store).
+    pub fn set_deferred_enhancing(&self, running: bool) {
+        self.deferred_enhancing
+            .store(u64::from(running), Ordering::Relaxed);
+    }
+
+    /// Whether the session is fetching deferred enhancement (Relaxed load).
+    #[inline]
+    pub fn deferred_enhancing(&self) -> bool {
+        self.deferred_enhancing.load(Ordering::Relaxed) != 0
     }
 
     /// Read `enhanced_txs` (Relaxed load).

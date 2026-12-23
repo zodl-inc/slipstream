@@ -301,8 +301,27 @@ pub(crate) mod tests {
         responses: Vec<Response<Body>>,
         local: bool,
     ) -> (LwdTransport, SeenPaths, SeenBodies) {
+        let mut responses = std::collections::VecDeque::from(responses);
+        fixture_transport_answering(
+            move |_| {
+                responses
+                    .pop_front()
+                    .expect("a request beyond the fixture's responses")
+            },
+            local,
+        )
+        .await
+    }
+
+    /// A transport to an in-memory HTTP/2 server that answers each request with what `answer`
+    /// returns for its message (without the 5-byte frame header), and records each request's
+    /// path and message.
+    pub(crate) async fn fixture_transport_answering(
+        answer: impl FnMut(&[u8]) -> Response<Body> + Send + 'static,
+        local: bool,
+    ) -> (LwdTransport, SeenPaths, SeenBodies) {
         let (send, receive) = tokio::io::duplex(64 * 1024);
-        let responses = Arc::new(Mutex::new(std::collections::VecDeque::from(responses)));
+        let answer = Arc::new(Mutex::new(answer));
         let seen = SeenPaths::default();
         let record = Arc::clone(&seen);
         let bodies = SeenBodies::default();
@@ -311,20 +330,14 @@ pub(crate) mod tests {
             let handler =
                 hyper::service::service_fn(move |request: Request<hyper::body::Incoming>| {
                     record.lock().unwrap().push(request.uri().path().to_owned());
-                    let responses = Arc::clone(&responses);
+                    let answer = Arc::clone(&answer);
                     let record_bodies = Arc::clone(&record_bodies);
                     async move {
                         use http_body_util::BodyExt as _;
                         let body = request.into_body().collect().await.unwrap().to_bytes();
-                        record_bodies
-                            .lock()
-                            .unwrap()
-                            .push(body.get(5..).unwrap_or_default().to_vec());
-                        let response = responses
-                            .lock()
-                            .unwrap()
-                            .pop_front()
-                            .expect("a request beyond the fixture's responses");
+                        let message = body.get(5..).unwrap_or_default().to_vec();
+                        let response = (answer.lock().unwrap())(&message);
+                        record_bodies.lock().unwrap().push(message);
                         Ok::<_, Infallible>(response)
                     }
                 });

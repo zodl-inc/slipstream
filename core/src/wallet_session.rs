@@ -569,6 +569,33 @@ impl WalletSession {
         ))
     }
 
+    /// Whether the wallet holds a transparent output that no mined transaction spends: one that
+    /// is unspent, or whose only recorded spends are in transactions that are not mined (and
+    /// may never be). Same short-side-connection pattern as [`Self::tx_set_signature`].
+    ///
+    /// Enhancement defers a transaction's details only while this is `false`: see
+    /// `EngineConfig::defer_display_enhancement`.
+    pub fn has_unspent_transparent_outputs(&self) -> Result<bool, SlipstreamError> {
+        let conn = Connection::open(&self.db_path)
+            .map_err(|e| wallet_err("transparent outputs open", e))?;
+        conn.busy_timeout(std::time::Duration::from_secs(5))
+            .map_err(|e| wallet_err("transparent outputs busy_timeout", e))?;
+        conn.query_row(
+            "SELECT EXISTS (
+                 SELECT 1 FROM transparent_received_outputs tro
+                 WHERE NOT EXISTS (
+                     SELECT 1 FROM transparent_received_output_spends spend
+                     JOIN transactions t ON t.id_tx = spend.transaction_id
+                     WHERE spend.transparent_received_output_id = tro.id
+                     AND t.mined_height IS NOT NULL
+                 )
+             )",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|e| wallet_err("transparent outputs", e))
+    }
+
     /// Exclusive access for the scan driver (scan_cached_blocks needs &mut).
     pub fn db_mut(&mut self) -> &mut Db {
         &mut self.db

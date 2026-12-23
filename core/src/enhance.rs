@@ -19,7 +19,7 @@
 //!
 //! ## Concurrency model
 //! Fetches run concurrently via `futures_util::stream::FuturesUnordered` with an
-//! explicit cap ([`ENHANCE_FETCH_CONCURRENCY`]) on the concurrent GetTransaction
+//! explicit cap ([`ENHANCE_FETCH_CONCURRENCY`] by default) on the concurrent GetTransaction
 //! calls, so the gateway's per-host heavy-call limit is respected. DB applies are
 //! serial (driven by `&mut WalletSession`). Unordered application is correct
 //! because each txid write is independent — there are no cross-txid ordering
@@ -61,7 +61,8 @@ use zcash_protocol::constants::MAX_BLOCK_BYTES;
 use crate::{
     config::Endpoint,
     connector::{
-        ConnPurpose, ConnectionUse, LazyConnection, TorConn, connect_via_tracked as connect_via,
+        ConnPurpose, ConnectionUse, LazyConnection, PoolLease, TorConn,
+        connect_via_tracked as connect_via,
     },
     error::SlipstreamError,
     events::Progress,
@@ -70,15 +71,170 @@ use crate::{
     wallet_session::WalletSession,
 };
 
-/// What each wallet-identifying call needs to open an isolated Tor connection of its own: the
-/// OHTTP configuration, the Tor client, the endpoint, and the permits that bound how many are
-/// open at once.
-type Isolation = (
-    Arc<OhttpNetworks>,
-    TorConn,
-    Endpoint,
-    Arc<tokio::sync::Semaphore>,
-);
+/// Where the transaction fetches of a run get their connections with Tor on.
+#[derive(Clone)]
+enum TxConnections {
+    /// An isolated connection, on a circuit of its own, for every fetch.
+    PerFetch {
+        networks: Arc<OhttpNetworks>,
+        tor: TorConn,
+        endpoint: Endpoint,
+    },
+    /// One of the `size` isolated connections of the Tor client's pool
+    /// ([`TorConn::connect_from_tx_pool`]), picked at random for every fetch.
+    Pool {
+        networks: Arc<OhttpNetworks>,
+        tor: TorConn,
+        endpoint: Endpoint,
+        size: usize,
+    },
+    /// A pool over fixture servers.
+    #[cfg(test)]
+    Fixture(tests::FixtureTxPool),
+}
+
+/// The connection of one transaction fetch.
+enum TxLease {
+    /// Opened for this fetch alone.
+    Own(TrackedConnection),
+    /// From the pool.
+    Pooled(PoolLease),
+}
+
+impl TxLease {
+    fn connection(&self) -> &TrackedConnection {
+        match self {
+            Self::Own(connection) => connection,
+            Self::Pooled(lease) => &lease.connection,
+        }
+    }
+
+    /// What the fetch cost the pool, if it used it.
+    fn pool_use(&self) -> PoolUse {
+        match self {
+            Self::Own(_) => PoolUse::default(),
+            Self::Pooled(lease) if lease.reused => PoolUse {
+                hits: 1,
+                connects: 0,
+            },
+            Self::Pooled(_) => PoolUse {
+                hits: 0,
+                connects: 1,
+            },
+        }
+    }
+}
+
+/// How the fetches of one transaction used the pool: `hits` went over a connection an earlier
+/// fetch had opened, `connects` opened one.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct PoolUse {
+    hits: u64,
+    connects: u64,
+}
+
+impl TxConnections {
+    /// The connections for the transaction fetches of a run to `endpoint` over `tor`: the pool
+    /// of `pool_size` connections when one is asked for and the endpoint is an OHTTP gateway,
+    /// else a connection per fetch.
+    ///
+    /// Behind a gateway the relay sees which circuit a request came over but not the request,
+    /// and the gateway sees the request but not the circuit. A server reached directly over Tor
+    /// sees both, and would learn which transactions share a circuit: its fetches keep a circuit
+    /// each.
+    fn over_tor(
+        networks: &Arc<OhttpNetworks>,
+        tor: &TorConn,
+        endpoint: &Endpoint,
+        pool_size: Option<usize>,
+    ) -> Self {
+        let (networks, tor, endpoint) = (Arc::clone(networks), tor.clone(), endpoint.clone());
+        match pooled_size(&networks, &endpoint, pool_size) {
+            Some(size) => Self::Pool {
+                networks,
+                tor,
+                endpoint,
+                size,
+            },
+            None => Self::PerFetch {
+                networks,
+                tor,
+                endpoint,
+            },
+        }
+    }
+
+    /// The connection for one fetch. A stuck circuit is cut after 10 s per attempt
+    /// (`EngineConfig::TOR_ISOLATED_CONNECT_TIMEOUT`), like an address request's.
+    async fn lease(&self) -> Result<TxLease, SlipstreamError> {
+        match self {
+            Self::PerFetch {
+                networks,
+                tor,
+                endpoint,
+            } => tor
+                .connect_isolated_for_request(networks, endpoint)
+                .await
+                .map(TxLease::Own),
+            Self::Pool {
+                networks,
+                tor,
+                endpoint,
+                size,
+            } => tor
+                .connect_from_tx_pool(networks, endpoint, *size)
+                .await
+                .map(TxLease::Pooled),
+            #[cfg(test)]
+            Self::Fixture(pool) => pool.lease().await.map(TxLease::Pooled),
+        }
+    }
+
+    /// Drops the pool connection of `lease` after the fetch on it failed, so that the pool
+    /// replaces it. A connection of the fetch's own is dropped with it.
+    async fn forget(&self, lease: &TxLease) {
+        let TxLease::Pooled(lease) = lease else {
+            return;
+        };
+        match self {
+            Self::PerFetch { .. } => {}
+            Self::Pool { tor, endpoint, .. } => {
+                tor.forget_tx_pool_connection(endpoint, lease).await;
+            }
+            #[cfg(test)]
+            Self::Fixture(pool) => pool.forget(lease).await,
+        }
+    }
+
+    /// Runs `call` in the OHTTP scope of the endpoint, as a call over Tor.
+    async fn scoped<T>(&self, call: impl std::future::Future<Output = T>) -> T {
+        match self {
+            Self::PerFetch {
+                networks, endpoint, ..
+            }
+            | Self::Pool {
+                networks, endpoint, ..
+            } => grpc::with_ohttp_endpoint(networks, endpoint, true, call).await,
+            #[cfg(test)]
+            Self::Fixture(_) => call.await,
+        }
+    }
+}
+
+/// The size of the pool the transaction fetches to `endpoint` share over Tor, or `None` when
+/// each gets a circuit of its own: when no pool is asked for (`pool_size`), or when the
+/// endpoint is not an OHTTP gateway of `networks`.
+fn pooled_size(
+    networks: &OhttpNetworks,
+    endpoint: &Endpoint,
+    pool_size: Option<usize>,
+) -> Option<usize> {
+    pool_size.filter(|_| crate::ohttp::relay_for(networks, &endpoint.host).is_some())
+}
+
+/// What the transaction fetches of a run need with Tor on: their connections, and the permits
+/// that bound how many fetches are in flight at once.
+type Isolation = (TxConnections, Arc<tokio::sync::Semaphore>);
 
 /// The answer to one txid fetch: the txid, whether it was an enhancement, the result.
 type FetchResult = (
@@ -86,10 +242,12 @@ type FetchResult = (
     bool,
     Result<Option<zcash_client_backend::proto::service::RawTransaction>, SlipstreamError>,
 );
-type FetchFuture = std::pin::Pin<Box<dyn std::future::Future<Output = FetchResult> + Send>>;
+type FetchFuture =
+    std::pin::Pin<Box<dyn std::future::Future<Output = (FetchResult, PoolUse)> + Send>>;
 
-/// One `GetTransaction`: over a clone of `client` (Tor off), or over a fresh isolated Tor
-/// client, at most [`ISOLATED_FETCH_CONCURRENCY`] at a time.
+/// One `GetTransaction`: over a clone of `client` (Tor off), or over a connection of
+/// `isolate` (Tor on: one of the pool, or one of its own), as many at a time as `isolate` has
+/// permits. A pool connection the fetch failed on is dropped from the pool.
 fn fetch_transaction(
     client: Option<TrackedConnection>,
     isolate: Option<&Isolation>,
@@ -106,36 +264,31 @@ fn fetch_transaction(
                     c.call(async |client| grpc::get_transaction(client, *txid.as_ref()).await),
                 )
                 .await;
-                (txid, want_enhance, raw)
+                ((txid, want_enhance, raw), PoolUse::default())
             })
         }
-        Some((networks, tor, endpoint, permits)) => {
-            let (networks, tor, endpoint, permits) = (
-                Arc::clone(networks),
-                tor.clone(),
-                endpoint.clone(),
-                Arc::clone(permits),
-            );
+        Some((connections, permits)) => {
+            let (connections, permits) = (connections.clone(), Arc::clone(permits));
             Box::pin(async move {
+                let mut pool_use = PoolUse::default();
                 let raw = async {
                     let _permit = permits.acquire_owned().await.map_err(|e| {
                         SlipstreamError::Transport(format!("isolated fetch permits: {e}"))
                     })?;
-                    // A stuck circuit is cut after 10 s per attempt
-                    // (`EngineConfig::TOR_ISOLATED_CONNECT_TIMEOUT`), like an address request's.
-                    let c = tor
-                        .connect_isolated_for_request(&networks, &endpoint)
-                        .await?;
-                    grpc::with_ohttp_endpoint(
-                        &networks,
-                        &endpoint,
-                        true,
-                        c.call(async |client| grpc::get_transaction(client, *txid.as_ref()).await),
-                    )
-                    .await
+                    let lease = connections.lease().await?;
+                    pool_use = lease.pool_use();
+                    let raw = connections
+                        .scoped(lease.connection().call(async |client| {
+                            grpc::get_transaction(client, *txid.as_ref()).await
+                        }))
+                        .await;
+                    if raw.is_err() {
+                        connections.forget(&lease).await;
+                    }
+                    raw
                 }
                 .await;
-                (txid, want_enhance, raw)
+                ((txid, want_enhance, raw), pool_use)
             })
         }
     }
@@ -171,14 +324,19 @@ async fn fetch_with_retry(
 ) -> TxidFetch {
     let started = Instant::now();
     let mut attempt = 0;
+    let mut pool = PoolUse::default();
     loop {
-        let (_, _, result) = fetch_transaction(client.clone(), isolate, txid, want_enhance).await;
+        let ((_, _, result), pool_use) =
+            fetch_transaction(client.clone(), isolate, txid, want_enhance).await;
+        pool.hits += pool_use.hits;
+        pool.connects += pool_use.connects;
         match result {
             Ok(raw) => {
                 return TxidFetch {
                     result: (txid, want_enhance, Ok(raw)),
                     elapsed: started.elapsed(),
                     retries: attempt,
+                    pool,
                 };
             }
             Err(e) if e.is_transient() && attempt < MAX_TXID_RETRIES => {
@@ -198,6 +356,7 @@ async fn fetch_with_retry(
                     result: (txid, want_enhance, Err(e)),
                     elapsed: started.elapsed(),
                     retries: attempt,
+                    pool,
                 };
             }
         }
@@ -211,6 +370,8 @@ struct TxidFetch {
     elapsed: Duration,
     /// Attempts after the first.
     retries: u32,
+    /// How its attempts used the pool.
+    pool: PoolUse,
 }
 
 /// How long the requests of one kind took: how many were timed, their total, and the shortest
@@ -292,13 +453,115 @@ impl std::fmt::Display for Latency {
     }
 }
 
-/// How an enhancement run serves the wallet's address history requests.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+/// How an enhancement run serves the wallet's requests.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct EnhanceOptions {
     /// Ask for the history of an address from the start of its spend search through the chain
     /// tip in one request (`EngineConfig::spend_search_range`), instead of the window the wallet
     /// asked for.
     pub(crate) wide_spend_search: bool,
+    /// With Tor on and an OHTTP gateway: the transaction fetches share a pool of this many
+    /// isolated connections (`EngineConfig::tor_tx_fetch_circuits`). `None`: a circuit each.
+    pub(crate) tx_pool_size: Option<usize>,
+    /// Transaction fetches in flight at once (`EngineConfig::enhance_fetch_concurrency`).
+    pub(crate) fetch_concurrency: usize,
+    /// Leave the `Enhancement` requests that only complete what is displayed for a later run
+    /// (`EngineConfig::defer_display_enhancement`): see [`defers_enhancement`].
+    pub(crate) defer_display: bool,
+    /// A run of the deferred enhancement is a slice, so that the session can let a new block
+    /// through between slices: its limits. `None`: a run of a sync pass, with none.
+    pub(crate) slice: Option<SliceLimits>,
+}
+
+/// The limits of one slice of the deferred enhancement.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SliceLimits {
+    /// Most `Enhancement` requests the run fetches, over all its rounds. Once they are spent,
+    /// the run's later rounds serve what those fetches made the wallet ask for (the spend
+    /// searches of the outputs they stored, status requests) and leave the other queued
+    /// `Enhancement` requests for the next slice.
+    pub(crate) max_enhancements: usize,
+    /// Transaction fetches in a row that fail all their retries before the run ends with the
+    /// last failure, so that a server that cannot be reached ends the slice instead of being
+    /// tried for every queued transaction.
+    pub(crate) max_failures_in_a_row: usize,
+}
+
+/// [`SliceLimits::max_failures_in_a_row`] of the deferred enhancement: each failed fetch has
+/// made `1 + MAX_TXID_RETRIES` attempts, so 4 in a row are 16 failed attempts with none
+/// answered in between.
+pub(crate) const DEFERRED_MAX_TXID_FAILURES_IN_A_ROW: usize = 4;
+
+impl EnhanceOptions {
+    /// Every request served during the run, window by window, a circuit per transaction fetch:
+    /// the behaviour without any of the options.
+    pub(crate) const PLAIN: Self = Self {
+        wide_spend_search: false,
+        tx_pool_size: None,
+        fetch_concurrency: ENHANCE_FETCH_CONCURRENCY,
+        defer_display: false,
+        slice: None,
+    };
+
+    /// The options of the enhancement runs of a sync pass under `config`, with Tor on or off.
+    pub(crate) fn for_pass(config: &crate::config::EngineConfig, tor_on: bool) -> Self {
+        Self {
+            wide_spend_search: config.wide_spend_search_enabled(tor_on),
+            tx_pool_size: config.tor_tx_fetch_pool_size(),
+            fetch_concurrency: config.enhance_fetch_concurrency,
+            defer_display: config.defer_display_enhancement_enabled(tor_on),
+            slice: None,
+        }
+    }
+
+    /// The options of one slice of the deferred enhancement after a pass: as
+    /// [`Self::for_pass`], but nothing is deferred, and the run fetches the details of
+    /// `max_txids` transactions at most ([`SliceLimits`]).
+    pub(crate) fn for_deferred(
+        config: &crate::config::EngineConfig,
+        tor_on: bool,
+        max_txids: usize,
+    ) -> Self {
+        Self {
+            defer_display: false,
+            slice: Some(SliceLimits {
+                max_enhancements: max_txids,
+                max_failures_in_a_row: DEFERRED_MAX_TXID_FAILURES_IN_A_ROW,
+            }),
+            ..Self::for_pass(config, tor_on)
+        }
+    }
+}
+
+impl Default for EnhanceOptions {
+    fn default() -> Self {
+        Self::PLAIN
+    }
+}
+
+/// Whether a run defers its `Enhancement` requests: only when it is asked to, and only while
+/// the wallet holds no transparent output that a mined transaction has not spent.
+///
+/// Fetching a transaction's details completes what is displayed (memos, outputs sent, fees),
+/// and one thing more: it records the transaction's transparent inputs as spends of the
+/// wallet's transparent outputs. The compact blocks of the scan carry no transparent data, so
+/// for an output spent in a transaction of the wallet this is how the wallet learns of the
+/// spend. While the wallet holds such an output, deferring would leave it spendable for longer,
+/// so nothing is deferred. With none, a transaction's details cannot change what is spendable:
+/// the notes it spends and the notes it pays the wallet are recorded by the scan.
+///
+/// A wallet whose transparent outputs cannot be read is treated as holding one.
+fn defers_enhancement(session: &WalletSession, options: EnhanceOptions) -> bool {
+    if !options.defer_display {
+        return false;
+    }
+    match session.has_unspent_transparent_outputs() {
+        Ok(at_stake) => !at_stake,
+        Err(err) => {
+            warn!(%err, "transparent outputs unreadable — enhancement is not deferred");
+            false
+        }
+    }
 }
 
 /// Counters from one `run_enhancement` call.
@@ -364,6 +627,17 @@ pub struct EnhanceStats {
     pub address_connect_latency: Latency,
     /// The `GetTaddressTxids` calls, connect not included.
     pub address_latency: Latency,
+    /// Transaction fetches that went over a pool connection an earlier fetch had opened (Tor
+    /// on): each one is a circuit, an OHTTP client and a TLS session that was not set up.
+    pub txid_pool_hits: u64,
+    /// Transaction fetches that opened a pool connection.
+    pub txid_pool_connects: u64,
+    /// `Enhancement` requests a run left for after the pass
+    /// (`EngineConfig::defer_display_enhancement`); summed runs keep the largest.
+    pub enhancements_deferred: u64,
+    /// `Enhancement` requests still queued when the run ended, counted only by a run that
+    /// defers or that serves deferred requests; summed runs keep the last run's.
+    pub enhancements_pending: u64,
 }
 
 impl EnhanceStats {
@@ -396,6 +670,12 @@ impl EnhanceStats {
         self.address_connect_latency
             .merge(&other.address_connect_latency);
         self.address_latency.merge(&other.address_latency);
+        self.txid_pool_hits += other.txid_pool_hits;
+        self.txid_pool_connects += other.txid_pool_connects;
+        self.enhancements_deferred = self.enhancements_deferred.max(other.enhancements_deferred);
+        if other.runs > 0 {
+            self.enhancements_pending = other.enhancements_pending;
+        }
     }
 }
 
@@ -442,26 +722,25 @@ pub async fn run_enhancement(
     .await
 }
 
-/// Concurrent isolated Tor connections opened for wallet-identifying fetches.
-/// Matches [`ENHANCE_FETCH_CONCURRENCY`]: each fetch still gets its own circuit, and a device
-/// resync over Tor spent ~2.5 min on 111 txids at 4.
-const ISOLATED_FETCH_CONCURRENCY: usize = ENHANCE_FETCH_CONCURRENCY;
-
-/// Concurrent GetTransaction fetches (enhancement or status checks). Bounds the
+/// Concurrent GetTransaction fetches (enhancement or status checks) by default
+/// (`EngineConfig::enhance_fetch_concurrency`). Bounds the
 /// concurrent heavy calls to respect the gateway's per-host cap (field evidence:
 /// 4-32, tested at 8). Each fetch that hits the cap gets `grpc-status 14` and is
 /// retried per-txid with backoff, so this bound prevents the all-at-once storm.
+/// A device resync over Tor spent ~2.5 min on 111 txids at 4, each on a circuit of its own.
 pub const ENHANCE_FETCH_CONCURRENCY: usize = 8;
 
 /// [`run_enhancement`], with every wallet-identifying call on an isolated Tor circuit when
 /// `isolate` names the OHTTP configuration, the Tor client and the endpoint, so that the relay
-/// cannot link them to each other or to the sync traffic: each `GetTransaction` on a circuit of
-/// its own, and the `GetTaddressTxids` requests of each address on one circuit of that address,
-/// which no other address and no other call uses (requests that name the same address are
-/// linked by it already). `client` is used only when `isolate` is `None` (Tor off).
+/// cannot link them to the sync traffic: the `GetTransaction` fetches over a pool of
+/// `EngineConfig::DEFAULT_TOR_TX_FETCH_POOL_SIZE` isolated circuits when the endpoint is an
+/// OHTTP gateway (each on a circuit of its own otherwise), and the `GetTaddressTxids` requests
+/// of each address on one circuit of that address, which no other address and no other call
+/// uses (requests that name the same address are linked by it already). `client` is used only
+/// when `isolate` is `None` (Tor off).
 ///
 /// With `isolate`, the search for the spend of a transparent output asks through the chain tip
-/// in one request (the default of `EngineConfig::spend_search_range`).
+/// in one request (the default of `EngineConfig::spend_search_range`). Nothing is deferred.
 ///
 /// The server's post-quantum transparent support is read when a post-quantum history request
 /// first needs it: over `client` with Tor off, as in [`run_enhancement`], and with Tor on over an
@@ -490,9 +769,12 @@ pub async fn run_enhancement_isolated(
         skipped_keys,
         &mut None,
         isolate,
-        // The default of `EngineConfig::spend_search_range`: wide with Tor on.
+        // The defaults of `EngineConfig` with Tor on or off, without the deferral: this is
+        // one run of the host's, with no later run to defer to.
         EnhanceOptions {
             wide_spend_search: isolate.is_some(),
+            tx_pool_size: Some(crate::config::EngineConfig::DEFAULT_TOR_TX_FETCH_POOL_SIZE),
+            ..EnhanceOptions::PLAIN
         },
     )
     .await
@@ -588,9 +870,10 @@ where
 }
 
 /// Lazy enhancement with Tor isolation for its identifying requests when `isolate` is given:
-/// a fresh circuit for each transaction fetch, and one circuit per address for the address
-/// history requests ([`TorConn::connect_for_address`]), which the requests of that address
-/// share and nothing else uses.
+/// the transaction fetches over the pool or a circuit each, as `options` and the endpoint say
+/// ([`TxConnections::over_tor`]), and one circuit per address for the address history requests
+/// ([`TorConn::connect_for_address`]), which the requests of that address share and nothing
+/// else uses.
 #[allow(clippy::too_many_arguments)] // the run's inputs, its isolation and its options
 pub(crate) async fn run_enhancement_lazily_isolated<F, Fut>(
     session: &mut WalletSession,
@@ -611,6 +894,9 @@ where
         tor,
         endpoint,
     });
+    let tx_connections = isolate.map(|(networks, tor, endpoint)| {
+        TxConnections::over_tor(networks, tor, endpoint, options.tx_pool_size)
+    });
     run_enhancement_pass_over(
         session,
         client,
@@ -623,6 +909,7 @@ where
         isolate,
         options,
         address_connections.as_mut(),
+        tx_connections,
     )
     .await
 }
@@ -726,7 +1013,9 @@ where
 /// rest of the run and for the sync pass's later runs. `clock` is read once, at the start of the pass.
 ///
 /// Address history requests are served as `options` says, over `address_connections` when it
-/// is given (Tor on) and over `client` otherwise.
+/// is given (Tor on) and over `client` otherwise. Transaction fetches go over `tx_connections`
+/// when it is given (Tor on) and over `client` otherwise; `Enhancement` requests are left
+/// queued when the run defers them ([`defers_enhancement`]).
 #[allow(clippy::too_many_arguments)] // the pass's inputs, plus its capabilities and options
 async fn run_enhancement_pass_over<F, Fut, S, A>(
     session: &mut WalletSession,
@@ -740,6 +1029,7 @@ async fn run_enhancement_pass_over<F, Fut, S, A>(
     isolate: Option<(&Arc<OhttpNetworks>, &TorConn, &Endpoint)>,
     options: EnhanceOptions,
     mut address_connections: Option<&mut A>,
+    tx_connections: Option<TxConnections>,
 ) -> Result<EnhanceStats, SlipstreamError>
 where
     F: FnMut() -> Fut,
@@ -747,14 +1037,17 @@ where
     S: PqSupportSource<LazyConnection<TrackedConnection, F>>,
     A: AddressConnector,
 {
-    let isolate: Option<Isolation> = isolate.map(|(networks, tor, endpoint)| {
+    let fetch_concurrency = options.fetch_concurrency.max(1);
+    let tx_isolation: Option<Isolation> = tx_connections.map(|connections| {
         (
-            Arc::clone(networks),
-            tor.clone(),
-            endpoint.clone(),
-            Arc::new(tokio::sync::Semaphore::new(ISOLATED_FETCH_CONCURRENCY)),
+            connections,
+            Arc::new(tokio::sync::Semaphore::new(fetch_concurrency)),
         )
     });
+    // Decided once for the run: a transaction this run stores can add a transparent output, and
+    // the next run then decides anew.
+    let defer = defers_enhancement(session, options);
+    let mut deferred: HashSet<TxId> = HashSet::new();
     let mut stats = EnhanceStats {
         runs: 1,
         ..Default::default()
@@ -766,6 +1059,10 @@ where
     // asked again in the run's later rounds.
     let mut addresses_asked: HashSet<String> = HashSet::new();
     let mut addresses_failed: HashSet<String> = HashSet::new();
+    // A slice: the `Enhancement` requests it may still fetch, and the transaction fetches that
+    // failed in a row.
+    let mut enhancements_left = options.slice.map(|slice| slice.max_enhancements);
+    let mut txid_failures_in_a_row: usize = 0;
 
     loop {
         let scope = round_scope(round);
@@ -815,9 +1112,19 @@ where
                 TransactionDataRequest::GetStatus(txid) => {
                     txid_reqs.push((txid, false));
                 }
-                TransactionDataRequest::Enhancement(txid) => {
-                    txid_reqs.push((txid, true));
+                // Deferred: left queued in the wallet, for the run after the pass.
+                TransactionDataRequest::Enhancement(txid) if defer => {
+                    deferred.insert(txid);
                 }
+                TransactionDataRequest::Enhancement(txid) => match enhancements_left.as_mut() {
+                    // The slice has fetched its share: left queued for the next one.
+                    Some(0) => {}
+                    Some(left) => {
+                        *left -= 1;
+                        txid_reqs.push((txid, true));
+                    }
+                    None => txid_reqs.push((txid, true)),
+                },
                 TransactionDataRequest::TransactionsInvolvingAddress(tia) => {
                     address_reqs.push(tia);
                 }
@@ -832,19 +1139,19 @@ where
         // Fetch with retry: each txid is retried up to MAX_TXID_RETRIES times on
         // transient errors. buffer_unordered bounds the concurrency.
         let mut failed_txids = Vec::new();
-        let open = if !txid_reqs.is_empty() && isolate.is_none() {
+        let open = if !txid_reqs.is_empty() && tx_isolation.is_none() {
             Some(client.get().await?.clone())
         } else {
             None
         };
-        let isolate_for_fetches = isolate.clone();
+        let isolate_for_fetches = tx_isolation.clone();
         let txid_fetches =
             futures_util::stream::iter(txid_reqs.into_iter().map(move |(txid, want_enhance)| {
                 let c = open.clone();
                 let iso = isolate_for_fetches.clone();
                 async move { fetch_with_retry(c, iso.as_ref(), txid, want_enhance).await }
             }))
-            .buffer_unordered(ENHANCE_FETCH_CONCURRENCY);
+            .buffer_unordered(fetch_concurrency);
         futures_util::pin_mut!(txid_fetches);
 
         // Collect results as they arrive and apply to DB immediately (serial apply).
@@ -859,9 +1166,12 @@ where
                 result: (txid, want_enhance, fetched),
                 elapsed,
                 retries,
+                pool,
             } = fetch;
             stats.txid_latency.record(elapsed);
             stats.txid_retries += u64::from(retries);
+            stats.txid_pool_hits += pool.hits;
+            stats.txid_pool_connects += pool.connects;
             if fetched.is_ok() {
                 // Liveness: each GetTransaction answer is forward progress — over Tor
                 // these take seconds each and most never store a transaction.
@@ -879,10 +1189,21 @@ where
                 &mut stats,
                 progress.as_deref(),
             ) {
-                Ok(()) => {}
+                Ok(()) => txid_failures_in_a_row = 0,
                 Err(e) if e.is_transient() => {
                     // Transient error after all retries: leave un-enhanced, log it.
                     // The wallet DB keeps the request queued, so the next pass retries.
+                    txid_failures_in_a_row += 1;
+                    if let Some(slice) = options.slice
+                        && txid_failures_in_a_row >= slice.max_failures_in_a_row
+                    {
+                        warn!(
+                            failures_in_a_row = txid_failures_in_a_row,
+                            %e,
+                            "transaction fetches keep failing — ending the run"
+                        );
+                        return Err(e);
+                    }
                     failed_txids.push((txid, want_enhance, e));
                 }
                 Err(e) => {
@@ -1014,9 +1335,7 @@ where
             let fetched = fetch_address_group(
                 client,
                 &mut address_connections,
-                isolate
-                    .as_ref()
-                    .map(|(networks, tor, endpoint, _)| (networks, tor, endpoint)),
+                isolate,
                 &group,
                 progress.as_deref(),
                 &mut stats,
@@ -1070,6 +1389,17 @@ where
     }
 
     stats.addresses = addresses_asked.len() as u64;
+    stats.enhancements_deferred = deferred.len() as u64;
+    if options.defer_display || options.slice.is_some() {
+        // The deferred queue: what the run after the pass, or its next slice, has to fetch.
+        stats.enhancements_pending = session
+            .db_mut()
+            .transaction_data_requests()
+            .map_err(|e| SlipstreamError::wallet("transaction_data_requests", &e))?
+            .iter()
+            .filter(|request| matches!(request, TransactionDataRequest::Enhancement(_)))
+            .count() as u64;
+    }
     info!(
         requests = stats.requests,
         stored = stats.txs_stored,
@@ -1100,6 +1430,10 @@ where
         fetch_wait_ms = stats.fetch_wait.as_millis(),
         store_ms = stats.store.as_millis(),
         address_ms = stats.address.as_millis(),
+        txid_pool_hits = stats.txid_pool_hits,
+        txid_pool_connects = stats.txid_pool_connects,
+        enhancements_deferred = stats.enhancements_deferred,
+        enhancements_pending = stats.enhancements_pending,
         "enhancement run"
     );
     Ok(stats)
@@ -1142,6 +1476,11 @@ where
         isolate,
         EnhanceOptions::default(),
         address_connections.as_mut(),
+        isolate.map(|(networks, tor, endpoint)| TxConnections::PerFetch {
+            networks: Arc::clone(networks),
+            tor: tor.clone(),
+            endpoint: endpoint.clone(),
+        }),
     )
     .await
 }
@@ -3859,7 +4198,8 @@ mod tests {
         db.execute(
             "INSERT INTO transparent_received_outputs
                  (transaction_id, output_index, account_id, address, script, value_zat, address_id)
-             VALUES (?1, 0, ?2, ?3, x'00', 10000, ?4)",
+             VALUES (?1, 0, ?2, ?3,
+                     x'76a914000000000000000000000000000000000000000088ac', 10000, ?4)",
             rusqlite::params![transaction, account_id, address, address_id],
         )
         .expect("an unspent output");
@@ -4024,16 +4364,16 @@ mod tests {
             None,
             options,
             connections,
+            None,
         )
         .await
     }
 
     const WIDE: EnhanceOptions = EnhanceOptions {
         wide_spend_search: true,
+        ..EnhanceOptions::PLAIN
     };
-    const WINDOWS: EnhanceOptions = EnhanceOptions {
-        wide_spend_search: false,
-    };
+    const WINDOWS: EnhanceOptions = EnhanceOptions::PLAIN;
 
     /// The wallet issues one spend search per output. Three outputs of one address with the same
     /// unchecked range give three equal requests per round: each round fetches the range once,
@@ -4949,5 +5289,691 @@ mod tests {
         assert_eq!(pass.fetch_wait, Duration::from_secs(3));
         assert_eq!(pass.store, Duration::from_secs(6));
         assert_eq!(pass.address, Duration::from_secs(9));
+    }
+
+    // ── Transaction fetches: the pool, and deferring what only completes the display ──
+
+    const GET_TRANSACTION: &str = "/cash.z.wallet.sdk.rpc.CompactTxStreamer/GetTransaction";
+
+    /// A pool of transaction fetch connections for tests: each connect takes the next of
+    /// `servers`, each fetch the next of `picks` as its slot (a random one once they run out),
+    /// and the connections are kept as the Tor client keeps them
+    /// ([`crate::connector::TxFetchPool`]).
+    #[derive(Clone)]
+    pub(super) struct FixtureTxPool {
+        pool: crate::connector::TxFetchPool,
+        size: usize,
+        picks: Arc<std::sync::Mutex<std::collections::VecDeque<usize>>>,
+        servers: Arc<
+            std::sync::Mutex<
+                std::collections::VecDeque<Result<grpc::LwdTransport, SlipstreamError>>,
+            >,
+        >,
+        opened: Arc<std::sync::atomic::AtomicUsize>,
+        forgotten: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl FixtureTxPool {
+        fn new(
+            size: usize,
+            picks: &[usize],
+            servers: Vec<Result<grpc::LwdTransport, SlipstreamError>>,
+        ) -> Self {
+            Self {
+                pool: crate::connector::TxFetchPool::default(),
+                size,
+                picks: Arc::new(std::sync::Mutex::new(picks.iter().copied().collect())),
+                servers: Arc::new(std::sync::Mutex::new(servers.into())),
+                opened: Arc::default(),
+                forgotten: Arc::default(),
+            }
+        }
+
+        fn opened(&self) -> usize {
+            self.opened.load(std::sync::atomic::Ordering::SeqCst)
+        }
+
+        fn forgotten(&self) -> usize {
+            self.forgotten.load(std::sync::atomic::Ordering::SeqCst)
+        }
+
+        pub(super) async fn lease(&self) -> Result<PoolLease, SlipstreamError> {
+            let pick = self
+                .picks
+                .lock()
+                .expect("the picks")
+                .pop_front()
+                .unwrap_or_else(|| rand::random::<u32>() as usize);
+            self.pool
+                .get_or_open(
+                    &OhttpNetworks::default(),
+                    &FixtureConnections::endpoint(),
+                    self.size,
+                    pick,
+                    || {
+                        self.opened
+                            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        let server = self
+                            .servers
+                            .lock()
+                            .expect("the servers")
+                            .pop_front()
+                            .expect("a server for every connect");
+                        std::future::ready(server.map(TrackedConnection::plain))
+                    },
+                )
+                .await
+        }
+
+        pub(super) async fn forget(&self, lease: &PoolLease) {
+            self.forgotten
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.pool
+                .forget(&FixtureConnections::endpoint(), lease)
+                .await;
+        }
+    }
+
+    /// A version 5 transaction with one transparent input, spending output 0 of the
+    /// transaction `id` makes the txid of, and nothing else.
+    fn transaction_spending(id: u8) -> Vec<u8> {
+        let mut tx = Vec::new();
+        tx.extend_from_slice(&0x8000_0005u32.to_le_bytes()); // version 5, overwintered
+        tx.extend_from_slice(&0x26A7_270Au32.to_le_bytes()); // version group id
+        tx.extend_from_slice(&u32::from(zcash_protocol::consensus::BranchId::Nu5).to_le_bytes());
+        tx.extend_from_slice(&0u32.to_le_bytes()); // lock time
+        tx.extend_from_slice(&0u32.to_le_bytes()); // expiry height
+        tx.push(1); // transparent inputs
+        tx.extend_from_slice(&[id; 32]);
+        tx.extend_from_slice(&0u32.to_le_bytes()); // output index
+        tx.push(0); // empty script
+        tx.extend_from_slice(&u32::MAX.to_le_bytes()); // sequence
+        tx.push(0); // transparent outputs
+        tx.extend_from_slice(&[0, 0, 0]); // Sapling spends and outputs, Orchard actions
+        tx
+    }
+
+    /// The txid of [`transaction_spending`]`(id)`.
+    fn txid_of_transaction_spending(id: u8) -> TxId {
+        Transaction::read(
+            &transaction_spending(id)[..],
+            zcash_protocol::consensus::BranchId::Nu5,
+        )
+        .expect("the transaction parses")
+        .txid()
+    }
+
+    /// A fixture server that answers a fetch of the transaction [`transaction_spending`] makes
+    /// for one of `ids` with that transaction, mined, and any other fetch with "not found".
+    async fn transactions_server(
+        ids: std::ops::RangeInclusive<u8>,
+    ) -> (grpc::LwdTransport, grpc::SeenPaths) {
+        let known: HashMap<Vec<u8>, Vec<u8>> = ids
+            .map(|id| {
+                (
+                    txid_of_transaction_spending(id).as_ref().to_vec(),
+                    transaction_spending(id),
+                )
+            })
+            .collect();
+        let (transport, seen, _) = grpc::fixture_transport_answering(
+            move |message| {
+                let asked = zcash_client_backend::proto::service::TxFilter::decode(message)
+                    .expect("a transaction filter");
+                match known.get(&asked.hash) {
+                    Some(data) => grpc::grpc_reply(&[RawTransaction {
+                        data: data.clone(),
+                        height: u64::from(SPEND_SEARCH_FIRST),
+                    }
+                    .encode_to_vec()]),
+                    None => grpc::grpc_status_reply("5"),
+                }
+            },
+            false,
+        )
+        .await;
+        (transport, seen)
+    }
+
+    /// Queues a request for the transaction with `txid`: its details (`Enhancement`), or with
+    /// `status` its status (`GetStatus`).
+    fn queue_transaction_request(dir: &tempfile::TempDir, txid: &[u8], status: bool) {
+        rusqlite::Connection::open(dir.path().join("data.db"))
+            .expect("side connection")
+            .execute(
+                "INSERT INTO tx_retrieval_queue (txid, query_type) VALUES (?1, ?2)",
+                rusqlite::params![txid, if status { 0 } else { 1 }],
+            )
+            .expect("a queued request");
+    }
+
+    /// Queues a request for the details of the transaction [`transaction_spending`]`(id)`.
+    fn queue_enhancement(dir: &tempfile::TempDir, id: u8) {
+        queue_transaction_request(dir, txid_of_transaction_spending(id).as_ref(), false);
+    }
+
+    /// A wallet with a chain tip and queued requests for the details of the transactions
+    /// [`transaction_spending`] makes for `1..=enhancements`: none of them is the wallet's, so
+    /// each is answered once and stored as nothing.
+    fn wallet_with_enhancements(dir: &tempfile::TempDir, enhancements: u8) -> WalletSession {
+        let mut session = fresh_wallet(dir);
+        session.update_chain_tip(663_200).expect("chain tip");
+        for id in 1..=enhancements {
+            queue_enhancement(dir, id);
+        }
+        session
+    }
+
+    /// One enhancement pass with the transaction fetches over `pool` and nothing else to
+    /// connect with.
+    async fn pooled_pass(
+        session: &mut WalletSession,
+        pool: &FixtureTxPool,
+        options: EnhanceOptions,
+    ) -> EnhanceStats {
+        let own_connects = std::cell::Cell::new(0u32);
+        let stats = run_enhancement_pass_over(
+            session,
+            &mut no_server(&own_connects),
+            &mut Advertises::new(PqTransparentSupport::Unsupported),
+            &StoppedClock(SystemTime::now()),
+            crate::network::SlipstreamNetwork::MAIN,
+            None,
+            &mut HashSet::new(),
+            &mut None,
+            None,
+            options,
+            None::<&mut FixtureConnections>,
+            Some(TxConnections::Fixture(pool.clone())),
+        )
+        .await
+        .expect("the pool's servers answer");
+        assert_eq!(
+            own_connects.get(),
+            0,
+            "nothing over the run's own connection"
+        );
+        stats
+    }
+
+    /// Transaction fetches share the pool's connections: six fetches over a pool of two open
+    /// two connections, each of which carries three fetches.
+    #[tokio::test]
+    async fn transaction_fetches_reuse_the_pool_connections() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut session = wallet_with_enhancements(&dir, 6);
+        let (first, first_seen) = transactions_server(1..=6).await;
+        let (second, second_seen) = transactions_server(1..=6).await;
+        let pool = FixtureTxPool::new(2, &[0, 1, 0, 1, 0, 1], vec![Ok(first), Ok(second)]);
+        let stats = pooled_pass(
+            &mut session,
+            &pool,
+            // One at a time, so that the picks are taken in order.
+            EnhanceOptions {
+                fetch_concurrency: 1,
+                ..EnhanceOptions::PLAIN
+            },
+        )
+        .await;
+
+        assert_eq!(pool.opened(), 2, "one connect per pool connection");
+        assert_eq!(stats.txid_requests, 6);
+        assert_eq!(stats.txid_pool_connects, 2);
+        assert_eq!(stats.txid_pool_hits, 4, "four connects saved");
+        assert_eq!(stats.txs_stored, 6, "every fetch was answered");
+        assert_eq!(stats.rounds, 1, "an answered request is not asked again");
+        for seen in [first_seen, second_seen] {
+            assert_eq!(
+                *seen.lock().expect("the fixture's record"),
+                [GET_TRANSACTION, GET_TRANSACTION, GET_TRANSACTION]
+            );
+        }
+        assert_eq!(pool.forgotten(), 0);
+    }
+
+    /// Without picks the slot of each fetch is random: forty fetches over a pool of four, eight
+    /// at a time, open no more than four connections and spread over more than one.
+    #[tokio::test]
+    async fn transaction_fetches_are_spread_over_the_pool_at_random() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut session = wallet_with_enhancements(&dir, 40);
+        let mut servers = Vec::new();
+        let mut records = Vec::new();
+        for _ in 0..4 {
+            let (server, seen) = transactions_server(1..=40).await;
+            servers.push(Ok(server));
+            records.push(seen);
+        }
+        let pool = FixtureTxPool::new(4, &[], servers);
+        let stats = pooled_pass(&mut session, &pool, EnhanceOptions::PLAIN).await;
+
+        assert_eq!(stats.txs_stored, 40);
+        assert_eq!(stats.txid_pool_hits + stats.txid_pool_connects, 40);
+        assert_eq!(stats.txid_pool_connects, pool.opened() as u64);
+        assert!(pool.opened() <= 4, "never more connections than the pool");
+        let used = records
+            .iter()
+            .filter(|seen| !seen.lock().expect("the fixture's record").is_empty())
+            .count();
+        assert!(used > 1, "the fetches do not all share one circuit");
+        assert_eq!(used, pool.opened());
+    }
+
+    /// A pool connection a fetch fails on is dropped and replaced: the fetch's retry opens a
+    /// fresh one, which the next fetch reuses.
+    #[tokio::test]
+    async fn a_failed_pool_connection_is_replaced() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut session = wallet_with_enhancements(&dir, 2);
+        // Unavailable (14), as a broken circuit or relay reads.
+        let (failing, failing_seen, _) =
+            grpc::fixture_transport_requests(vec![grpc::grpc_status_reply("14")], false).await;
+        let (healthy, healthy_seen) = transactions_server(1..=2).await;
+        let pool = FixtureTxPool::new(1, &[], vec![Ok(failing), Ok(healthy)]);
+        let stats = pooled_pass(
+            &mut session,
+            &pool,
+            EnhanceOptions {
+                fetch_concurrency: 1,
+                ..EnhanceOptions::PLAIN
+            },
+        )
+        .await;
+
+        assert_eq!(pool.opened(), 2, "the failed connection was replaced");
+        assert_eq!(pool.forgotten(), 1);
+        assert_eq!(stats.txid_retries, 1);
+        assert_eq!(stats.txid_failures, 0);
+        assert_eq!(stats.txid_pool_connects, 2);
+        assert_eq!(stats.txid_pool_hits, 1);
+        assert_eq!(failing_seen.lock().expect("the fixture's record").len(), 1);
+        assert_eq!(healthy_seen.lock().expect("the fixture's record").len(), 2);
+    }
+
+    /// Transaction fetches and address history requests never share a connection: the pool
+    /// carries only `GetTransaction`, the address's connection only `GetTaddressTxids`.
+    #[tokio::test]
+    async fn the_pool_and_the_address_connections_are_kept_apart() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let tip = SPEND_SEARCH_FIRST + 20;
+        let mut session = spend_search_wallet(&dir, tip);
+        let address = queue_spend_search(&dir, 0, 1, SPEND_SEARCH_FIRST);
+        queue_enhancement(&dir, 7);
+        queue_enhancement(&dir, 8);
+
+        let (tx_server, tx_seen) = transactions_server(7..=8).await;
+        let pool = FixtureTxPool::new(1, &[], vec![Ok(tx_server)]);
+        let mut connections = FixtureConnections::default();
+        let (address_server, address_seen, _) = quiet_server(1).await;
+        connections.serve(&address, Ok(address_server));
+        let own_connects = std::cell::Cell::new(0u32);
+        let stats = run_enhancement_pass_over(
+            &mut session,
+            &mut no_server(&own_connects),
+            &mut Advertises::new(PqTransparentSupport::Unsupported),
+            &StoppedClock(SystemTime::now()),
+            crate::network::SlipstreamNetwork::MAIN,
+            None,
+            &mut HashSet::new(),
+            &mut None,
+            None,
+            EnhanceOptions::PLAIN,
+            Some(&mut connections),
+            Some(TxConnections::Fixture(pool.clone())),
+        )
+        .await
+        .expect("the servers answer");
+
+        assert_eq!(
+            *tx_seen.lock().expect("the fixture's record"),
+            [GET_TRANSACTION, GET_TRANSACTION],
+            "the pool carries the transaction fetches only"
+        );
+        assert_eq!(
+            *address_seen.lock().expect("the fixture's record"),
+            [GET_TADDRESS_TXIDS],
+            "the address connection carries the address request only"
+        );
+        assert_eq!(pool.opened(), 1);
+        assert_eq!(connections.opened, [address]);
+        assert_eq!(stats.txid_pool_connects, 1);
+        assert_eq!(stats.address_connects, 1);
+        assert_eq!(own_connects.get(), 0);
+    }
+
+    /// The pool is used only for an OHTTP gateway and only when asked for: a server reached
+    /// directly over Tor, and a run told to isolate, keep a circuit per fetch.
+    #[test]
+    fn the_pool_is_for_gateways_only() {
+        let networks = crate::ohttp::tests::example_networks();
+        let gateway = Endpoint {
+            host: crate::ohttp::tests::testnet_gateway().into(),
+            port: 443,
+            tls: true,
+        };
+        let plain = FixtureConnections::endpoint();
+        assert_eq!(pooled_size(&networks, &gateway, Some(4)), Some(4));
+        assert_eq!(
+            pooled_size(&networks, &gateway, None),
+            None,
+            "isolation asked for"
+        );
+        assert_eq!(
+            pooled_size(&networks, &plain, Some(4)),
+            None,
+            "not a gateway"
+        );
+        assert_eq!(
+            pooled_size(&OhttpNetworks::default(), &gateway, Some(4)),
+            None,
+            "OHTTP off"
+        );
+    }
+
+    /// The options of a pass follow the configuration: the pool unless isolation is asked for,
+    /// the configured concurrency, and the deferral with Tor on. A slice of the deferred
+    /// enhancement defers nothing and bounds its rounds.
+    #[test]
+    fn enhance_options_follow_the_configuration() {
+        let mut config = crate::config::EngineConfig::new(
+            crate::Network::MainNetwork,
+            std::path::PathBuf::from("/tmp/data.db"),
+            FixtureConnections::endpoint(),
+            OhttpNetworks::default(),
+        );
+        let with_tor = EnhanceOptions::for_pass(&config, true);
+        assert_eq!(with_tor.tx_pool_size, Some(4));
+        assert_eq!(with_tor.fetch_concurrency, 8);
+        assert!(with_tor.defer_display && with_tor.wide_spend_search);
+        assert_eq!(with_tor.slice, None);
+        let without_tor = EnhanceOptions::for_pass(&config, false);
+        assert!(!without_tor.defer_display && !without_tor.wide_spend_search);
+
+        config.tor_tx_fetch_circuits = crate::config::TxFetchCircuits::PerFetch;
+        config.enhance_fetch_concurrency = 16;
+        config.defer_display_enhancement = crate::config::DeferDisplayEnhancement::Never;
+        config.spend_search_range = crate::config::SpendSearchRange::Windows;
+        // The flags off: every request served during the run, a circuit per fetch.
+        assert_eq!(
+            EnhanceOptions::for_pass(&config, true),
+            EnhanceOptions {
+                fetch_concurrency: 16,
+                ..EnhanceOptions::PLAIN
+            }
+        );
+
+        config.defer_display_enhancement = crate::config::DeferDisplayEnhancement::FollowTor;
+        let slice = EnhanceOptions::for_deferred(&config, true, 256);
+        assert!(!slice.defer_display);
+        assert_eq!(
+            slice.slice,
+            Some(SliceLimits {
+                max_enhancements: 256,
+                max_failures_in_a_row: DEFERRED_MAX_TXID_FAILURES_IN_A_ROW,
+            })
+        );
+    }
+
+    /// With the deferral, a run of the scan leaves the requests for transaction details queued
+    /// and opens no connection for them, but still asks for a transaction's status. The run
+    /// after the pass then fetches the details, a slice of its round limit at a time.
+    #[tokio::test]
+    async fn display_enhancement_is_deferred_and_fetched_after_the_pass() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut session = wallet_with_enhancements(&dir, 3);
+        queue_transaction_request(&dir, &[9u8; 32], true);
+        let deferring = EnhanceOptions {
+            defer_display: true,
+            ..EnhanceOptions::PLAIN
+        };
+
+        // The scan's run: only the status request reaches the server.
+        let (status_server, status_seen) = transactions_server(1..=3).await;
+        let mut connection = LazyConnection::new(move || {
+            std::future::ready(Ok(TrackedConnection::plain(status_server.clone())))
+        });
+        let scan = spend_search_pass(
+            &mut session,
+            &mut connection,
+            None::<&mut FixtureConnections>,
+            deferring,
+            &mut HashSet::new(),
+        )
+        .await
+        .expect("the status is answered");
+        assert!(
+            !status_seen.lock().expect("the fixture's record").is_empty(),
+            "the status request is not deferred"
+        );
+        assert_eq!(
+            scan.statuses_set, scan.txid_requests,
+            "only the status was asked"
+        );
+        assert_eq!(scan.enhancements_deferred, 3);
+        assert_eq!(scan.enhancements_pending, 3);
+        assert_eq!(scan.txs_stored, 0);
+
+        // A second run of the scan defers the same requests again, without a connection.
+        let connects = std::cell::Cell::new(0u32);
+        let again = spend_search_pass(
+            &mut session,
+            &mut no_server(&connects),
+            None::<&mut FixtureConnections>,
+            deferring,
+            &mut HashSet::new(),
+        )
+        .await
+        .expect("nothing to fetch");
+        assert_eq!(connects.get(), 0, "deferred requests open no connection");
+        assert_eq!(again.enhancements_deferred, 3);
+
+        // After the pass: slices of two transactions. The limit is for the whole run, not for
+        // each of its rounds: the first slice fetches two and leaves one queued.
+        let (server, _) = transactions_server(1..=3).await;
+        let pool = FixtureTxPool::new(1, &[], vec![Ok(server)]);
+        let slice = EnhanceOptions {
+            slice: Some(SliceLimits {
+                max_enhancements: 2,
+                max_failures_in_a_row: DEFERRED_MAX_TXID_FAILURES_IN_A_ROW,
+            }),
+            ..EnhanceOptions::PLAIN
+        };
+        let first = pooled_pass(&mut session, &pool, slice).await;
+        assert_eq!(
+            first.txs_stored, 2,
+            "two transactions in the slice, not per round"
+        );
+        assert_eq!(
+            first.enhancements_pending, 1,
+            "one is left for the next slice"
+        );
+        let second = pooled_pass(&mut session, &pool, slice).await;
+        assert_eq!(second.txs_stored, 1, "the deferred details are fetched");
+        assert_eq!(second.enhancements_deferred, 0);
+        assert_eq!(second.enhancements_pending, 0, "the queue is empty");
+    }
+
+    /// A slice whose transaction fetches keep failing ends with the failure after
+    /// [`SliceLimits::max_failures_in_a_row`] of them, instead of trying every queued
+    /// transaction: the session can then look at the server. A run of a pass has no such limit.
+    #[tokio::test(start_paused = true)]
+    async fn a_slice_ends_when_its_fetches_keep_failing() {
+        let no_circuit = || Err(SlipstreamError::Transport("no circuit in this test".into()));
+        let attempts = 1 + MAX_TXID_RETRIES as usize;
+
+        // Six queued, one at a time: the slice stops after the second, with no connect left
+        // for a third (the fixture has a server for 2 x 4 connects only).
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut session = wallet_with_enhancements(&dir, 6);
+        let pool = FixtureTxPool::new(1, &[], (0..2 * attempts).map(|_| no_circuit()).collect());
+        let own_connects = std::cell::Cell::new(0u32);
+        let ended = run_enhancement_pass_over(
+            &mut session,
+            &mut no_server(&own_connects),
+            &mut Advertises::new(PqTransparentSupport::Unsupported),
+            &StoppedClock(SystemTime::now()),
+            crate::network::SlipstreamNetwork::MAIN,
+            None,
+            &mut HashSet::new(),
+            &mut None,
+            None,
+            EnhanceOptions {
+                fetch_concurrency: 1,
+                slice: Some(SliceLimits {
+                    max_enhancements: 256,
+                    max_failures_in_a_row: 2,
+                }),
+                ..EnhanceOptions::PLAIN
+            },
+            None::<&mut FixtureConnections>,
+            Some(TxConnections::Fixture(pool.clone())),
+        )
+        .await;
+        assert!(
+            matches!(ended, Err(SlipstreamError::Transport(_))),
+            "the slice ends with the failure: {ended:?}"
+        );
+        assert_eq!(pool.opened(), 2 * attempts);
+
+        // The same in a run of a pass: every transaction is tried, and the run succeeds.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut session = wallet_with_enhancements(&dir, 3);
+        // Three rounds over the three transactions.
+        let pool = FixtureTxPool::new(
+            1,
+            &[],
+            (0..3 * 3 * attempts).map(|_| no_circuit()).collect(),
+        );
+        let stats = pooled_pass(
+            &mut session,
+            &pool,
+            EnhanceOptions {
+                fetch_concurrency: 1,
+                ..EnhanceOptions::PLAIN
+            },
+        )
+        .await;
+        assert_eq!(stats.txid_failures, 9);
+    }
+
+    /// Whether the wallet holds a transparent output no mined transaction spends.
+    fn unspent_transparent(session: &WalletSession) -> bool {
+        session
+            .has_unspent_transparent_outputs()
+            .expect("the wallet's transparent outputs")
+    }
+
+    /// While the wallet holds a transparent output, nothing is deferred: the details of a
+    /// transaction that spends the output are fetched by the scan's run, so the output is
+    /// recorded as spent before the pass ends, and cannot be spent again while the deferred
+    /// enhancement is still to run.
+    #[tokio::test]
+    async fn a_transparent_spend_is_recorded_before_the_pass_ends() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let tip = SPEND_SEARCH_FIRST + 20;
+        let mut session = spend_search_wallet(&dir, tip);
+        assert!(!unspent_transparent(&session), "no transparent output yet");
+        // An unspent output of the wallet, mined in the transaction 1 makes the txid of, and
+        // a request for the details of a transaction that spends it.
+        queue_spend_search(&dir, 0, 1, SPEND_SEARCH_FIRST);
+        assert!(unspent_transparent(&session));
+        let spending = transaction_spending(1);
+        queue_enhancement(&dir, 1);
+
+        let reply = RawTransaction {
+            data: spending,
+            height: u64::from(SPEND_SEARCH_FIRST + 5),
+        }
+        .encode_to_vec();
+        // The transaction's details, then the spend search of the output's address.
+        let (transport, seen, _) = grpc::fixture_transport_requests(
+            vec![grpc::grpc_reply(&[reply]), stream_reply(&[])],
+            false,
+        )
+        .await;
+        let mut connection = LazyConnection::new(move || {
+            std::future::ready(Ok(TrackedConnection::plain(transport.clone())))
+        });
+        let stats = spend_search_pass(
+            &mut session,
+            &mut connection,
+            None::<&mut FixtureConnections>,
+            EnhanceOptions {
+                defer_display: true,
+                ..EnhanceOptions::PLAIN
+            },
+            &mut HashSet::new(),
+        )
+        .await
+        .expect("the server answers");
+
+        assert_eq!(
+            seen.lock()
+                .expect("the fixture's record")
+                .first()
+                .map(String::as_str),
+            Some(GET_TRANSACTION),
+            "the details are fetched during the pass"
+        );
+        assert_eq!(stats.enhancements_deferred, 0, "nothing is deferred");
+        assert_eq!(stats.txs_stored, 1);
+        let spends: u32 = rusqlite::Connection::open(dir.path().join("data.db"))
+            .expect("side connection")
+            .query_row(
+                "SELECT COUNT(*) FROM transparent_received_output_spends",
+                [],
+                |row| row.get(0),
+            )
+            .expect("a count");
+        assert_eq!(spends, 1, "the output's spend is recorded");
+        assert!(
+            !unspent_transparent(&session),
+            "the output is not spendable any more when the pass ends"
+        );
+    }
+
+    /// An output counts as at stake until a mined transaction spends it: a spend in a
+    /// transaction that is not mined does not release the deferral.
+    #[test]
+    fn an_output_spent_only_by_an_unmined_transaction_is_at_stake() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let session = spend_search_wallet(&dir, SPEND_SEARCH_FIRST + 20);
+        queue_spend_search(&dir, 0, 1, SPEND_SEARCH_FIRST);
+        let db = rusqlite::Connection::open(dir.path().join("data.db")).expect("side connection");
+        db.execute(
+            "INSERT INTO transactions (txid, min_observed_height) VALUES (?1, ?2)",
+            rusqlite::params![&[2u8; 32][..], SPEND_SEARCH_FIRST],
+        )
+        .expect("an unmined transaction");
+        let spender = db.last_insert_rowid();
+        db.execute(
+            "INSERT INTO transparent_received_output_spends
+                 (transparent_received_output_id, transaction_id)
+             SELECT id, ?1 FROM transparent_received_outputs",
+            [spender],
+        )
+        .expect("a spend");
+        assert!(
+            unspent_transparent(&session),
+            "spent only by an unmined transaction"
+        );
+
+        db.execute(
+            "UPDATE transactions SET mined_height = ?1 WHERE id_tx = ?2",
+            rusqlite::params![SPEND_SEARCH_FIRST + 1, spender],
+        )
+        .expect("mined");
+        assert!(
+            !unspent_transparent(&session),
+            "spent by a mined transaction"
+        );
+        assert!(defers_enhancement(
+            &session,
+            EnhanceOptions {
+                defer_display: true,
+                ..EnhanceOptions::PLAIN
+            }
+        ));
+        assert!(!defers_enhancement(&session, EnhanceOptions::PLAIN));
     }
 }
