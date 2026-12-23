@@ -414,6 +414,240 @@ impl AddressConnections {
     }
 }
 
+/// Where the Tor client keeps its state under the host's Tor directory `tor_dir`: the state
+/// directory (guards, keys) and the cache directory (the directory consensus, descriptors).
+///
+/// Both live under the directory the host passes, so they last as long as that directory does:
+/// a host that passes the same directory on every start gets a client that starts from the
+/// consensus and the guards of the last run instead of downloading and choosing them again.
+pub fn tor_state_dirs(tor_dir: &Path) -> (std::path::PathBuf, std::path::PathBuf) {
+    (tor_dir.join("arti-data"), tor_dir.join("arti-cache"))
+}
+
+/// What a Tor client found under its directory when it started.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TorStateAtStart {
+    /// No cache from an earlier run.
+    Cold,
+    /// A cache directory an earlier run left something in. That is all it says: a run whose
+    /// bootstrap did not finish leaves files too, and the next start still downloads the
+    /// directory consensus. The bootstrap time logged next to it tells the two apart.
+    Warm,
+    /// Not known: the client was handed over already built ([`TorConn::from_client`]).
+    Unknown,
+}
+
+impl TorStateAtStart {
+    /// From a look at the cache directory ([`tor_state_dirs`]): `Some(true)` when it has an
+    /// entry, `Some(false)` when it is empty, `None` when it could not be read (it does not
+    /// exist yet). Only a directory with an entry is [`Self::Warm`].
+    pub(crate) fn from_cache(has_entries: Option<bool>) -> Self {
+        match has_entries {
+            Some(true) => Self::Warm,
+            Some(false) | None => Self::Cold,
+        }
+    }
+}
+
+/// How a Tor client's start went, for the log ([`TorConn::start_stats`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TorStartStats {
+    state: TorStateAtStart,
+    bootstrap: Duration,
+    first_connection: Option<Duration>,
+    prewarmed: u64,
+    prewarm: Option<Duration>,
+}
+
+impl TorStartStats {
+    /// What the client found under its directory.
+    pub fn state(&self) -> TorStateAtStart {
+        self.state
+    }
+
+    /// How long the bootstrap took (zero for a client handed over already built).
+    pub fn bootstrap(&self) -> Duration {
+        self.bootstrap
+    }
+
+    /// From the start of the bootstrap to the first connection to a server: for an OHTTP
+    /// gateway that includes the first request, for its key configuration. `None` until then.
+    pub fn first_connection(&self) -> Option<Duration> {
+        self.first_connection
+    }
+
+    /// Connections opened ahead of the first requests (`EngineConfig::tor_prewarm`), each on a
+    /// circuit of its own.
+    pub fn prewarmed(&self) -> u64 {
+        self.prewarmed
+    }
+
+    /// How long opening them took. `None` until it is done.
+    pub fn prewarm(&self) -> Option<Duration> {
+        self.prewarm
+    }
+}
+
+/// The shared record behind [`TorStartStats`].
+struct TorStart {
+    state: TorStateAtStart,
+    started: Instant,
+    bootstrap: Duration,
+    first_connection: std::sync::OnceLock<Duration>,
+    prewarmed: std::sync::atomic::AtomicU64,
+    prewarm: std::sync::OnceLock<Duration>,
+}
+
+impl TorStart {
+    fn new(state: TorStateAtStart, started: Instant) -> Arc<Self> {
+        Arc::new(Self {
+            state,
+            started,
+            bootstrap: started.elapsed(),
+            first_connection: std::sync::OnceLock::new(),
+            prewarmed: std::sync::atomic::AtomicU64::new(0),
+            prewarm: std::sync::OnceLock::new(),
+        })
+    }
+
+    fn stats(&self) -> TorStartStats {
+        TorStartStats {
+            state: self.state,
+            bootstrap: self.bootstrap,
+            first_connection: self.first_connection.get().copied(),
+            prewarmed: self.prewarmed.load(std::sync::atomic::Ordering::Relaxed),
+            prewarm: self.prewarm.get().copied(),
+        }
+    }
+}
+
+/// How long a connection opened ahead for a block download worker is handed out
+/// ([`BulkWarm`]): a worker that connects later than this opens its own.
+#[cfg(feature = "zcash_client_sqlite")]
+const BULK_WARM_MAX_AGE: Duration = Duration::from_secs(120);
+
+/// One connection opened ahead of the block download, on a circuit of its own, for the first
+/// download worker that connects to its endpoint. It is handed out once, so no two workers and
+/// no other call ever share it: the worker gets what it would have opened itself, sooner.
+#[cfg(feature = "zcash_client_sqlite")]
+#[derive(Clone, Default)]
+pub(crate) struct BulkWarm {
+    /// The endpoint (`host:port`) and the connection, as [`SharedConnection`] keeps one.
+    ready: Arc<std::sync::Mutex<Option<(String, SharedConnection)>>>,
+}
+
+#[cfg(feature = "zcash_client_sqlite")]
+impl BulkWarm {
+    fn key(endpoint: &Endpoint) -> String {
+        format!("{}:{}", endpoint.host, endpoint.port)
+    }
+
+    /// Whether a connection for `endpoint` under the configuration of `networks` is waiting and
+    /// still fresh.
+    fn holds(&self, networks: &OhttpNetworks, endpoint: &Endpoint) -> bool {
+        let configuration = ConfigurationKey::of(networks, &endpoint.host);
+        self.ready
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .is_some_and(|(key, (_, opened_under, opened))| {
+                *key == Self::key(endpoint)
+                    && *opened_under == configuration
+                    && opened.elapsed() < BULK_WARM_MAX_AGE
+            })
+    }
+
+    /// Keeps `connection` for the next worker that connects to `endpoint`.
+    fn put(&self, networks: &OhttpNetworks, endpoint: &Endpoint, connection: TrackedConnection) {
+        *self.ready.lock().unwrap_or_else(|e| e.into_inner()) = Some((
+            Self::key(endpoint),
+            (
+                connection,
+                ConfigurationKey::of(networks, &endpoint.host),
+                Instant::now(),
+            ),
+        ));
+    }
+
+    /// The connection waiting for `endpoint`, if [`Self::holds`] one. It is gone afterwards.
+    pub(crate) fn take(
+        &self,
+        networks: &OhttpNetworks,
+        endpoint: &Endpoint,
+    ) -> Option<TrackedConnection> {
+        if !self.holds(networks, endpoint) {
+            return None;
+        }
+        self.ready
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+            .map(|(_, (connection, _, _))| connection)
+    }
+}
+
+/// The connections [`prewarm_connections`] opened.
+#[cfg(feature = "zcash_client_sqlite")]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Prewarmed {
+    /// Connections opened in the transaction fetch pool.
+    pub(crate) pool: u64,
+    /// Connections opened for a block download worker (0 or 1).
+    pub(crate) bulk: u64,
+}
+
+/// Opens, ahead of the first requests and all at once: every empty slot of the transaction
+/// fetch pool of `pool_size` connections to `endpoint` (none with `pool_size` `None`), with
+/// `open_request` for each, and one connection for a block download worker with `open_bulk`,
+/// unless one is waiting. A connection that fails to open is left for the request that needs
+/// it. Nothing is opened twice: a second call while everything is still open opens nothing.
+#[cfg(feature = "zcash_client_sqlite")]
+pub(crate) async fn prewarm_connections<R, RFut, B, BFut>(
+    pool: &TxFetchPool,
+    bulk: &BulkWarm,
+    networks: &OhttpNetworks,
+    endpoint: &Endpoint,
+    pool_size: Option<usize>,
+    open_request: R,
+    open_bulk: B,
+) -> Prewarmed
+where
+    R: Fn() -> RFut,
+    RFut: Future<Output = Result<TrackedConnection, SlipstreamError>>,
+    B: FnOnce() -> BFut,
+    BFut: Future<Output = Result<TrackedConnection, SlipstreamError>>,
+{
+    let open_request = &open_request;
+    let warm_pool = async {
+        let size = pool_size.unwrap_or(0);
+        let leases = futures_util::future::join_all(
+            (0..size).map(|slot| pool.get_or_open(networks, endpoint, size, slot, open_request)),
+        )
+        .await;
+        leases
+            .iter()
+            .filter(|lease| matches!(lease, Ok(lease) if !lease.reused))
+            .count() as u64
+    };
+    let warm_bulk = async {
+        if bulk.holds(networks, endpoint) {
+            return 0;
+        }
+        match open_bulk().await {
+            Ok(connection) => {
+                bulk.put(networks, endpoint, connection);
+                1
+            }
+            Err(err) => {
+                tracing::debug!(%err, "block download connection not opened ahead");
+                0
+            }
+        }
+    };
+    let (pool, bulk) = futures_util::future::join(warm_pool, warm_bulk).await;
+    Prewarmed { pool, bulk }
+}
+
 /// A bootstrapped arti Tor client, owned by the engine and driven on its own runtime.
 #[derive(Clone)]
 pub struct TorConn {
@@ -430,6 +664,29 @@ pub struct TorConn {
     /// The isolated connections the transaction fetches share. Clones share them too.
     #[cfg(feature = "zcash_client_sqlite")]
     tx_fetch_pool: TxFetchPool,
+    /// A connection opened ahead for a block download worker ([`Self::prewarm`]).
+    #[cfg(feature = "zcash_client_sqlite")]
+    bulk_warm: BulkWarm,
+    /// How the client's start went. Clones share it.
+    start: Arc<TorStart>,
+}
+
+/// The Tor client configuration for the host's Tor directory `tor_dir` ([`tor_state_dirs`]).
+/// Arti checks the permissions of the directories unless the host says it cannot be done
+/// (`dangerously_trust_everyone`, for a sandboxed application directory).
+fn tor_client_config(
+    tor_dir: &Path,
+    dangerously_trust_everyone: bool,
+) -> Result<arti_client::TorClientConfig, String> {
+    let (state, cache) = tor_state_dirs(tor_dir);
+    let mut config_builder = TorClientConfigBuilder::from_directories(state, cache);
+    if dangerously_trust_everyone {
+        config_builder
+            .storage()
+            .permissions()
+            .dangerously_trust_everyone();
+    }
+    config_builder.build().map_err(|e| e.to_string())
 }
 
 impl TorConn {
@@ -438,6 +695,13 @@ impl TorConn {
     /// uses, so the directory is shared with / warm from the SDK's own Tor client.
     /// Performs the one-time Tor bootstrap, bounded by `TOR_BOOTSTRAP_TIMEOUT`; call once at
     /// sync start when Tor is enabled.
+    ///
+    /// The client's state and cache are kept under `tor_dir` ([`tor_state_dirs`]) and nowhere
+    /// else. Pass a directory that lasts across runs, and the same one every time: a start that
+    /// finds the cache of an earlier run ([`TorStateAtStart::Warm`]) skips the download of the
+    /// directory consensus and keeps its guards. Two clients may use one directory at a time
+    /// (the second reads the state the first holds the lock on), but a directory is meant for
+    /// one engine.
     pub async fn bootstrap(
         tor_dir: &Path,
         dangerously_trust_everyone: bool,
@@ -455,18 +719,16 @@ impl TorConn {
                 tor_dir.display()
             )));
         }
-        let mut config_builder = TorClientConfigBuilder::from_directories(
-            tor_dir.join("arti-data"),
-            tor_dir.join("arti-cache"),
-        );
-        if dangerously_trust_everyone {
-            config_builder
-                .storage()
-                .permissions()
-                .dangerously_trust_everyone();
-        }
-        let config = config_builder.build().map_err(|e| boot(&e))?;
-        tracing::debug!(dir = %tor_dir.display(), "bootstrapping arti Tor client (engine-owned)");
+        let config =
+            tor_client_config(tor_dir, dangerously_trust_everyone).map_err(|e| boot(&e))?;
+        // The one look at the host's directory before the client starts, for the log.
+        let (_, cache) = tor_state_dirs(tor_dir);
+        let cache_has_entries = std::fs::read_dir(cache)
+            .map(|mut entries| entries.next().is_some())
+            .ok();
+        let state = TorStateAtStart::from_cache(cache_has_entries);
+        let started = Instant::now();
+        tracing::debug!(dir = %tor_dir.display(), ?state, "bootstrapping arti Tor client (engine-owned)");
         let client = with_deadline(
             TorClient::with_runtime(runtime)
                 .config(config)
@@ -474,7 +736,12 @@ impl TorConn {
         )
         .await?
         .map_err(|e| boot(&e))?;
-        tracing::debug!("arti Tor client bootstrapped");
+        let start = TorStart::new(state, started);
+        tracing::info!(
+            ?state,
+            bootstrap_ms = start.bootstrap.as_millis(),
+            "arti Tor client bootstrapped"
+        );
         Ok(Self {
             client,
             client_trace_prefix,
@@ -483,6 +750,9 @@ impl TorConn {
             address_connections: AddressConnections::default(),
             #[cfg(feature = "zcash_client_sqlite")]
             tx_fetch_pool: TxFetchPool::default(),
+            #[cfg(feature = "zcash_client_sqlite")]
+            bulk_warm: BulkWarm::default(),
+            start,
         })
     }
 
@@ -504,7 +774,57 @@ impl TorConn {
             address_connections: AddressConnections::default(),
             #[cfg(feature = "zcash_client_sqlite")]
             tx_fetch_pool: TxFetchPool::default(),
+            #[cfg(feature = "zcash_client_sqlite")]
+            bulk_warm: BulkWarm::default(),
+            start: TorStart::new(TorStateAtStart::Unknown, Instant::now()),
         }
+    }
+
+    /// How the client's start went so far: its bootstrap, its first connection, and the
+    /// connections opened ahead.
+    pub fn start_stats(&self) -> TorStartStats {
+        self.start.stats()
+    }
+
+    /// Opens ahead of the first requests, on circuits of their own: the connections of the
+    /// transaction fetch pool to `endpoint` (`pool_size` of them; none with `None`) and one
+    /// connection for a block download worker. Meant to run in the background as soon as the
+    /// client is up, so that the first fetches find a circuit, a TLS session and, for an OHTTP
+    /// gateway, its key configuration ready. What is open already is left as it is.
+    ///
+    /// Each connection is used exactly as the one its user would have opened: a pool connection
+    /// by transaction fetches only, the other by one download worker only.
+    #[cfg(feature = "zcash_client_sqlite")]
+    pub(crate) async fn prewarm(
+        &self,
+        networks: &OhttpNetworks,
+        endpoint: &Endpoint,
+        pool_size: Option<usize>,
+    ) -> Prewarmed {
+        let started = Instant::now();
+        let warmed = prewarm_connections(
+            &self.tx_fetch_pool,
+            &self.bulk_warm,
+            networks,
+            endpoint,
+            pool_size,
+            || self.connect_isolated_for_request(networks, endpoint),
+            || {
+                self.connect_within(
+                    networks,
+                    TorMode::OwnCircuit,
+                    endpoint,
+                    TOR_OHTTP_CONNECT_TIMEOUT,
+                )
+            },
+        )
+        .await;
+        self.start.prewarmed.fetch_add(
+            warmed.pool + warmed.bulk,
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        let _ = self.start.prewarm.set(started.elapsed());
+        warmed
     }
 
     /// The underlying arti handle.
@@ -632,6 +952,13 @@ impl TorConn {
         if mode == TorMode::Shared {
             return self.connect_shared(networks, endpoint).await;
         }
+        // A block download worker takes the connection opened ahead for one, if it is there.
+        #[cfg(feature = "zcash_client_sqlite")]
+        if mode == TorMode::OwnCircuit
+            && let Some(connection) = self.bulk_warm.take(networks, endpoint)
+        {
+            return Ok(connection);
+        }
         self.connect_within(networks, mode, endpoint, TOR_OHTTP_CONNECT_TIMEOUT)
             .await
     }
@@ -653,7 +980,7 @@ impl TorConn {
         // circuit is cut at the per-attempt timeout and the next attempt draws a new isolated
         // circuit, instead of blocking on arti's long internal timeout. The healthy case connects
         // on attempt 1 with no added latency.
-        grpc::with_ohttp_endpoint(
+        let connected = grpc::with_ohttp_endpoint(
             networks,
             endpoint,
             true,
@@ -675,7 +1002,13 @@ impl TorConn {
                 }
             }),
         )
-        .await
+        .await;
+        if connected.is_ok() {
+            self.start
+                .first_connection
+                .get_or_init(|| self.start.started.elapsed());
+        }
+        connected
     }
 
     /// Drop the cached shared (`SyncShared`) connection to `endpoint` after a call on it failed, so
@@ -1528,6 +1861,202 @@ mod tests {
             .await
             .expect("a connection");
         assert_eq!(connections.open.lock().expect("the map").len(), 1);
+    }
+
+    /// A lazy connection that opens nothing, for the tests of what is kept and handed out.
+    #[cfg(feature = "zcash_client_sqlite")]
+    fn idle_connection() -> TrackedConnection {
+        TrackedConnection::plain(
+            TonicEndpoint::from_static("http://warm.invalid")
+                .connect_lazy()
+                .into(),
+        )
+    }
+
+    /// The Tor client keeps its state and its cache under the host's directory and nowhere
+    /// else: a first client finds the directory cold and leaves a cache in it, and a second
+    /// client started from the same directory finds it warm and opens the same files.
+    #[tokio::test]
+    async fn the_tor_state_lives_in_the_host_directory_and_is_reused() {
+        crate::tls::install_default_crypto_provider();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (state, cache) = tor_state_dirs(dir.path());
+        assert_eq!(state, dir.path().join("arti-data"));
+        assert_eq!(cache, dir.path().join("arti-cache"));
+        let has_entries = |path: &Path| {
+            std::fs::read_dir(path)
+                .map(|mut entries| entries.next().is_some())
+                .ok()
+        };
+        assert_eq!(has_entries(&cache), None, "no cache directory yet");
+
+        let build = || {
+            TorClient::with_runtime(PreferredRuntime::current().expect("a runtime"))
+                .config(tor_client_config(dir.path(), true).expect("a configuration"))
+                .create_unbootstrapped()
+                .expect("a client")
+        };
+        let entries = |path: &Path| {
+            let mut names: Vec<_> = std::fs::read_dir(path)
+                .expect("the directory")
+                .map(|entry| entry.expect("an entry").file_name())
+                .collect();
+            names.sort();
+            names
+        };
+        drop(build());
+        assert_eq!(
+            has_entries(&cache),
+            Some(true),
+            "the first client left its cache under the host's directory"
+        );
+        let first = entries(&cache);
+        assert!(!first.is_empty());
+
+        drop(build());
+        assert_eq!(
+            entries(&cache),
+            first,
+            "the second client uses the same cache, and adds no other"
+        );
+        assert!(
+            entries(dir.path())
+                .iter()
+                .all(|name| name == "arti-data" || name == "arti-cache"),
+            "nothing is kept outside the two directories"
+        );
+    }
+
+    /// A start is warm only when the cache directory has an entry.
+    #[test]
+    fn a_start_is_warm_with_a_cache_entry_only() {
+        assert_eq!(
+            TorStateAtStart::from_cache(Some(true)),
+            TorStateAtStart::Warm
+        );
+        assert_eq!(
+            TorStateAtStart::from_cache(Some(false)),
+            TorStateAtStart::Cold
+        );
+        assert_eq!(TorStateAtStart::from_cache(None), TorStateAtStart::Cold);
+    }
+
+    /// A start records its bootstrap time and what it found, and its first connection once.
+    #[test]
+    fn a_tor_start_records_its_first_connection_once() {
+        let started = Instant::now() - Duration::from_secs(3);
+        let start = TorStart::new(TorStateAtStart::Cold, started);
+        let stats = start.stats();
+        assert_eq!(stats.state, TorStateAtStart::Cold);
+        assert!(stats.bootstrap >= Duration::from_secs(3));
+        assert_eq!(stats.first_connection, None);
+        assert_eq!((stats.prewarmed, stats.prewarm), (0, None));
+
+        let first = *start.first_connection.get_or_init(|| started.elapsed());
+        std::thread::sleep(Duration::from_millis(5));
+        let again = *start.first_connection.get_or_init(|| started.elapsed());
+        assert_eq!(first, again, "only the first connection counts");
+        assert_eq!(start.stats().first_connection, Some(first));
+    }
+
+    /// A cold start opens every pool connection and one for the block download; a warm one,
+    /// with all of them still open, opens nothing. The download connection is handed out once,
+    /// only for its endpoint and configuration, and the next start opens another.
+    #[cfg(feature = "zcash_client_sqlite")]
+    #[tokio::test]
+    async fn prewarming_opens_what_is_missing_once() {
+        use crate::ohttp::tests::{example_networks, example_testnet_with_another_signer};
+        let pool = TxFetchPool::default();
+        let bulk = BulkWarm::default();
+        let endpoint = ohttp_endpoint();
+        let networks = example_networks();
+        let opened = std::cell::Cell::new((0u32, 0u32));
+        let warm = |pool_size: Option<usize>| {
+            prewarm_connections(
+                &pool,
+                &bulk,
+                &networks,
+                &endpoint,
+                pool_size,
+                || {
+                    opened.set((opened.get().0 + 1, opened.get().1));
+                    std::future::ready(Ok(idle_connection()))
+                },
+                || {
+                    opened.set((opened.get().0, opened.get().1 + 1));
+                    std::future::ready(Ok(idle_connection()))
+                },
+            )
+        };
+
+        assert_eq!(warm(Some(4)).await, Prewarmed { pool: 4, bulk: 1 });
+        assert_eq!(opened.get(), (4, 1), "a cold start opens them all");
+        assert_eq!(warm(Some(4)).await, Prewarmed::default());
+        assert_eq!(opened.get(), (4, 1), "a warm start opens nothing");
+
+        // A fetch finds its pool connection open.
+        let lease = pool
+            .get_or_open(&networks, &endpoint, 4, 2, || {
+                std::future::ready(Err(SlipstreamError::Transport("not opened".into())))
+            })
+            .await
+            .expect("the connection opened ahead");
+        assert!(lease.reused);
+
+        // Another configuration, or another endpoint, is not handed the download connection.
+        assert!(
+            bulk.take(&example_testnet_with_another_signer(), &endpoint)
+                .is_none()
+        );
+        let other = Endpoint {
+            host: "other.invalid".into(),
+            ..endpoint.clone()
+        };
+        assert!(bulk.take(&networks, &other).is_none());
+        assert!(
+            bulk.take(&networks, &endpoint).is_some(),
+            "the first worker"
+        );
+        assert!(bulk.take(&networks, &endpoint).is_none(), "handed out once");
+
+        assert_eq!(warm(Some(4)).await, Prewarmed { pool: 0, bulk: 1 });
+        // Without a pool only the download connection is opened ahead.
+        let _ = bulk.take(&networks, &endpoint);
+        assert_eq!(warm(None).await, Prewarmed { pool: 0, bulk: 1 });
+    }
+
+    /// A connection that cannot be opened ahead is left for the request that needs it.
+    #[cfg(feature = "zcash_client_sqlite")]
+    #[tokio::test]
+    async fn a_failed_prewarm_opens_nothing() {
+        let pool = TxFetchPool::default();
+        let bulk = BulkWarm::default();
+        let endpoint = ohttp_endpoint();
+        let networks = crate::ohttp::tests::example_networks();
+        let failing = || {
+            std::future::ready(Err::<TrackedConnection, _>(SlipstreamError::Transport(
+                "no circuit in this test".into(),
+            )))
+        };
+        let warmed = prewarm_connections(
+            &pool,
+            &bulk,
+            &networks,
+            &endpoint,
+            Some(2),
+            failing,
+            failing,
+        )
+        .await;
+        assert_eq!(warmed, Prewarmed::default());
+        assert!(bulk.take(&networks, &endpoint).is_none());
+        let lease = pool
+            .get_or_open(&networks, &endpoint, 2, 0, || {
+                std::future::ready(Ok(idle_connection()))
+            })
+            .await
+            .expect("a connection");
+        assert!(!lease.reused, "the fetch opens its own");
     }
 
     /// A pool slot keeps its connection for the fetches that pick it; another slot, another

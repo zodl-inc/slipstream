@@ -76,6 +76,36 @@ workspace.
   the time they took, and the time to the end of the scan against the time to the end of the
   enhancement.
 
+- The deferral of enhancement is decided by transaction, not by wallet. While the wallet holds
+  transparent outputs that no mined transaction spends, the details of a transaction are
+  deferred when it is mined at or below the height through which every one of those outputs is
+  known unspent (the lowest height the server last showed one unspent at, or the block before
+  its own for one never checked): it cannot spend any of them. A transaction mined later, or
+  not known as mined, is fetched during the pass as before. So is the transaction that created
+  one of those outputs, while the wallet has neither its data nor its position in its block
+  and it has fewer than 100 confirmations: only its data tells the wallet whether the output is
+  a coinbase output, which cannot be spent before that. With no such output everything is
+  deferred, as before.
+- Outputs under verification. A transparent output of a transaction that a run after the pass
+  stores, with an unknown spend status, is locked (`OutputLockStore::lock_outputs`, under an
+  owner of the engine's, for 100 blocks, not renewed), so the wallet leaves it out of input
+  selection and reports it as locked, not spendable. It is released at the end of the run that
+  finds a spend of it or sees it checked at or after the chain tip it was locked at; a lock
+  that no check releases runs out after its 100 blocks. Outputs of transactions the run did not
+  store itself (the host writes to the same wallet) and outputs at single-use addresses, which
+  no check of the engine covers, are not locked.
+  `EnhanceStats::outputs_locked`, `outputs_released` and `outputs_unverified` count them.
+- Tor start. `connector::tor_state_dirs`: the Tor client keeps its state and its cache under
+  the directory the host passes and nowhere else, and a start is `TorStateAtStart::Warm` when
+  an earlier run left something in the cache directory. `TorConn::start_stats`
+  (`TorStartStats`, read through its methods): what the start found, the bootstrap time, the
+  time to the first connection and the connections opened ahead. The session logs `tor client ready`, `tor connections
+  opened ahead` and `tor start summary`.
+- `EngineConfig::tor_prewarm` (default `true`): with Tor on, the session opens in the
+  background, as soon as the Tor client is up, the connections of the transaction fetch pool
+  and one for a block download worker, which the first worker that connects takes. Each is
+  used as the one its user would have opened.
+
 ### Changed
 
 - Enhancement, address history requests (`GetTaddressTxids`):
