@@ -236,6 +236,10 @@ struct WorkerSample {
     longest_wait: Duration,
 }
 
+/// Stalled streams of one worker cut in a row, with nothing received in between, after which
+/// the stream health leaves the worker to the request and idle timeouts.
+const BARREN_CUTS_BEFORE_TIMEOUT: u32 = 3;
+
 /// Why the stream health cuts a stream.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Cut {
@@ -388,7 +392,7 @@ impl HealthMonitor {
             // A worker whose streams were cut and delivered nothing since is given twice as
             // long each time: where every request is this slow, cutting it again only starts
             // it over, and the request and idle timeouts are still there.
-            let patience = 1u32 << worker.barren_cuts.min(3);
+            let patience = 1u32 << worker.barren_cuts.min(BARREN_CUTS_BEFORE_TIMEOUT);
             let limit = match sample.phase {
                 WorkerPhase::Busy => None,
                 WorkerPhase::Opening => Some(open_limit * patience),
@@ -402,6 +406,14 @@ impl HealthMonitor {
             if !worker.stall_counted {
                 worker.stall_counted = true;
                 self.counters.stalls += 1;
+            }
+            // Cuts that brought nothing are not attempts, so a server that has stopped
+            // answering would be asked again for ever, each request cut before its timeout.
+            // After a few of them the worker is left alone until it receives a block: its
+            // request then runs into the request or idle timeout, which fails the attempt,
+            // and the fetch fails after its attempts as it does without the stream health.
+            if worker.barren_cuts >= BARREN_CUTS_BEFORE_TIMEOUT {
+                continue;
             }
             if self.allow_cut(now) {
                 self.counters.redispatched += 1;
@@ -504,7 +516,10 @@ impl HealthWatch {
                 ?why,
                 "block stream cut; its worker requests the rest on a fresh connection"
             );
-            slot.kick();
+            match why {
+                Cut::Stalled => slot.kick_stalled(),
+                Cut::Slow => slot.kick(),
+            }
         }
     }
 }
@@ -1421,7 +1436,12 @@ where
                 biased;
                 next = grpc::next_with_idle_timeout(stream, &ctx) => next,
                 () = slot.kick.notified() => {
-                    slot.kicked.store(false, Ordering::SeqCst);
+                    // A stream cut for its silence is what the idle timeout would have
+                    // found later: recorded as that, and its relay reported. A restart for
+                    // speed reports nothing.
+                    if slot.take_kick() == Kick::Stalled {
+                        grpc::record_stream_stall();
+                    }
                     slot.enter(WorkerPhase::Busy);
                     debug!(plan_index = cursor.plan_index, "{ctx}: stream cut");
                     return hand_on_then_kicked(splitter.finish(), cursor, gate, out).await;
@@ -1600,7 +1620,10 @@ async fn open_and_pump(
                     biased;
                     opened = open => opened,
                     () = slot.kick.notified() => {
-                        slot.kicked.store(false, Ordering::SeqCst);
+                        // As the request timeout records it, when the cut is for silence.
+                        if slot.take_kick() == Kick::Stalled {
+                            grpc::record_unary_deadline(&health);
+                        }
                         slot.enter(WorkerPhase::Busy);
                         debug!(plan_index = cursor.plan_index, "block range request cut");
                         return Ok(PumpOutcome::Kicked);
@@ -1704,6 +1727,8 @@ struct WorkerSlot {
     /// Bytes received on the worker's streams.
     bytes: AtomicU64,
     kicked: AtomicBool,
+    /// Whether the pending kick is for a stalled stream ([`Kick::Stalled`]).
+    kick_stalled: AtomicBool,
     kick: tokio::sync::Notify,
     /// The whole fetch's receive counters (the dispatcher's density estimate).
     fleet: Arc<FleetStats>,
@@ -1732,6 +1757,7 @@ impl WorkerSlot {
             chunk_end: AtomicU64::new(u64::MAX),
             bytes: AtomicU64::new(0),
             kicked: AtomicBool::new(false),
+            kick_stalled: AtomicBool::new(false),
             kick: tokio::sync::Notify::new(),
             fleet,
             blocks: AtomicU64::new(0),
@@ -1823,18 +1849,46 @@ impl WorkerSlot {
         self.fleet.bytes.fetch_add(bytes, Ordering::Relaxed);
     }
 
-    /// Asks the worker to cut its stream and request the rest again.
+    /// Asks the worker to cut its stream and request the rest again, for speed: nothing is
+    /// held against the stream.
     fn kick(&self) {
         self.kicked.store(true, Ordering::SeqCst);
         self.kick.notify_one();
     }
 
+    /// [`Self::kick`] for a stream that delivers nothing: the cut is recorded as the timeout
+    /// it comes before ([`Kick::Stalled`]).
+    fn kick_stalled(&self) {
+        self.kick_stalled.store(true, Ordering::SeqCst);
+        self.kick();
+    }
+
+    /// The kick the worker is acting on, cleared.
+    fn take_kick(&self) -> Kick {
+        self.kicked.store(false, Ordering::SeqCst);
+        if self.kick_stalled.swap(false, Ordering::SeqCst) {
+            Kick::Stalled
+        } else {
+            Kick::Restart
+        }
+    }
+
     /// Drops a kick that was requested but not acted on (its stream is gone).
     fn clear_kick(&self) {
+        self.kick_stalled.store(false, Ordering::SeqCst);
         if self.kicked.swap(false, Ordering::SeqCst) {
             let _ = futures_util::FutureExt::now_or_never(self.kick.notified());
         }
     }
+}
+
+/// Why a worker was asked to cut its stream ([`WorkerSlot::take_kick`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Kick {
+    /// To request the rest on a fresh connection, for speed.
+    Restart,
+    /// Its stream delivered nothing past its deadline.
+    Stalled,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4106,6 +4160,69 @@ mod tests {
         assert!(observation.route.via_tor);
     }
 
+    /// A stream cut because it stalled is recorded in the transport health as the idle
+    /// timeout records it, not as a cancelled request: a host that watches the transport sees
+    /// the stall. A restart for speed records nothing of the kind.
+    #[tokio::test(start_paused = true)]
+    async fn a_stall_cut_is_recorded_as_the_idle_timeout_is() {
+        use crate::transport_health::{self, HealthOutcome, HealthRoute, HealthScope, HealthStage};
+        for (stalled, expected) in [
+            (true, HealthOutcome::TransportUnavailable),
+            (false, HealthOutcome::Cancelled),
+        ] {
+            let route = HealthRoute {
+                gateway_host: format!("health-cut-{stalled}.invalid"),
+                relay_url: "https://health-cut-relay.invalid/relay".into(),
+                via_tor: true,
+            };
+            let subscription = transport_health::subscribe(route.clone(), 43, Arc::new(|_| {}));
+            let request = Arc::new(crate::ohttp::RequestHealth::for_route(
+                route,
+                HealthScope::Lightwalletd,
+            ));
+            let id = request.ticket.request_id();
+            let (tx, _rx) = mpsc::channel::<SubChunk>(64);
+            let gate = open_gate();
+            let mut cursor = test_cursor(0, 100, 129);
+            let slot = WorkerSlot::new(Arc::default());
+            if stalled {
+                slot.kick_stalled();
+            } else {
+                slot.kick();
+            }
+            let mut refused = false;
+            let mut stream = Box::pin(stream::pending::<Result<CompactBlock, tonic::Status>>());
+            let out = grpc::with_ohttp_stream_request(
+                Some(request),
+                pump_block_window(
+                    &mut stream,
+                    &mut cursor,
+                    129,
+                    usize::MAX >> 8,
+                    Duration::from_secs(5),
+                    &gate,
+                    &tx,
+                    None,
+                    &mut refused,
+                    Some(&slot),
+                    None,
+                ),
+            )
+            .await;
+            assert!(matches!(out, Ok(PumpOutcome::Kicked)), "{out:?}");
+            let snapshot = subscription.snapshot();
+            let observation = snapshot
+                .observations
+                .iter()
+                .find(|o| o.request_id == id)
+                .expect("the cut request keeps its ticket");
+            assert_eq!(observation.outcome, expected, "stalled: {stalled}");
+            if stalled {
+                assert_eq!(observation.stage, HealthStage::ResponseBody);
+            }
+        }
+    }
+
     /// A stream that goes silent still fails the attempt (idle timeout); the
     /// deadline change does not keep a dead stream alive.
     #[tokio::test(start_paused = true)]
@@ -5842,6 +5959,58 @@ mod tests {
         assert!(monitor.observe(secs(5), &[silent(1, 4096)]).is_empty());
         assert_eq!(monitor.observe(secs(6), &[silent(21, 4096)]).len(), 1);
         assert_eq!(monitor.counters.redispatched, 3);
+    }
+
+    /// A server that stops answering: the requests of a worker are cut three times, each
+    /// after a longer wait, and then left to the request timeout, which fails the attempt.
+    /// Without that the cuts, which are not attempts, would go on for ever and the fetch
+    /// would never fail. The first block the worker receives makes it eligible again.
+    #[test]
+    fn a_request_that_is_never_answered_is_left_to_its_timeout() {
+        let mut monitor = HealthMonitor::new(StreamHealth::default());
+        let opening = |waiting: u64, bytes: u64| WorkerSample {
+            phase: WorkerPhase::Opening,
+            waiting: secs(waiting),
+            bytes,
+            waited: Duration::ZERO,
+            // Requests used to begin within 2 s.
+            last_open: Some(secs(2)),
+            longest_wait: Duration::ZERO,
+        };
+        // An hour, a look every second, four workers; a cut request is asked again at once.
+        let mut waiting = [0u64; 4];
+        let mut cuts = [0u32; 4];
+        let mut cut_after: Vec<u64> = Vec::new();
+        for now in 1..=3_600u64 {
+            for wait in &mut waiting {
+                *wait += 1;
+            }
+            let samples: Vec<WorkerSample> = waiting.iter().map(|w| opening(*w, 0)).collect();
+            for (index, why) in monitor.observe(secs(now), &samples) {
+                assert_eq!(why, Cut::Stalled);
+                if index == 0 {
+                    cut_after.push(waiting[index]);
+                }
+                cuts[index] += 1;
+                waiting[index] = 0;
+            }
+        }
+        assert_eq!(
+            cuts, [BARREN_CUTS_BEFORE_TIMEOUT; 4],
+            "three cuts each, then none"
+        );
+        assert_eq!(cut_after, [11, 21, 41], "after 10, 20 and 40 s");
+        assert!(
+            waiting.iter().all(|wait| *wait > 3_000),
+            "the last request of each is left to run into its timeout"
+        );
+
+        // A block arrives on the first worker: its next silent request can be cut again.
+        let mut samples: Vec<WorkerSample> = waiting.iter().map(|w| opening(*w, 0)).collect();
+        samples[0] = opening(1, 4096);
+        assert!(monitor.observe(secs(3_601), &samples).is_empty());
+        samples[0] = opening(11, 4096);
+        assert_eq!(monitor.observe(secs(3_602), &samples), [(0, Cut::Stalled)]);
     }
 
     /// At most six streams are cut in any minute; the rest wait, and are counted.

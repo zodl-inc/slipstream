@@ -274,6 +274,20 @@ pub(crate) fn request_deadline(
     )
 }
 
+/// For a caller that cuts the server stream it is reading because it went silent, before
+/// [`STREAM_IDLE_TIMEOUT`] did: records what that timeout records, and has the relay that
+/// carried the answer reported as failed (`RequestHealth::stalled`). Without it the cut
+/// would read as a cancelled request, and a relay that goes silent would never be held out.
+pub(crate) fn record_stream_stall() {
+    OHTTP_STREAM_REQUEST
+        .try_with(|request| {
+            if let Some(request) = request {
+                request.stalled(crate::transport_health::HealthStage::ResponseBody);
+            }
+        })
+        .ok();
+}
+
 pub(crate) fn record_unary_deadline(request: &Option<Arc<crate::ohttp::RequestHealth>>) {
     if let Some(request) = request {
         request.deadline(crate::transport_health::HealthStage::ResponseHead);

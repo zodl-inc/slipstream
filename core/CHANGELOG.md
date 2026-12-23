@@ -121,7 +121,10 @@ workspace.
   fresh circuit gets it no more. The worker hands on what it received and requests the rest of
   its plan chunk from the next height on a fresh connection (over Tor, a fresh circuit): no
   block is fetched twice or skipped, and the release order is unchanged. At most 6 streams
-  are cut in a minute. A transaction fetch pool connection whose fetches stay slow (two in a
+  are cut in a minute. A cut for silence is recorded in the transport health as the timeout
+  it comes before, and the relay that carried the stream is reported as failed, as after the
+  idle timeout. After 3 cuts in a row that brought a worker nothing, its request is left to
+  the request and idle timeouts, so a server that stops answering still fails the fetch. A transaction fetch pool connection whose fetches stay slow (two in a
   row over four times the pool's median and over 3 s) is replaced, at most 6 a minute.
 - `fetch::FetchStats::health` (`FetchHealth`: stalls, re-dispatched, rotated, capped,
   failures) and `FetchStats::workers` (`WorkerRate`: blocks, bytes and time waited on the
