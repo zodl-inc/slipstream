@@ -1381,7 +1381,8 @@ impl PumpError {
 /// `relay` (a relay of a list) is reported once the outcome is known: a success when the final
 /// chunk has opened, a failure on a read error, the idle timeout, a body that does not open or
 /// ends short. Nothing is reported for an answer past the size bound, nor when the receiver is
-/// gone first.
+/// gone first, unless it left because the answer had gone silent (`stall`,
+/// [`RequestHealth::stalled`]): that is the idle timeout, found sooner.
 async fn pump_chunked_body(
     mut body_stream: BoxBody<Bytes, hyper::Error>,
     mut decoder: ChunkedResponseDecoder,
@@ -1389,6 +1390,7 @@ async fn pump_chunked_body(
     tx: tokio::sync::mpsc::Sender<Result<ResponseEvent, PumpError>>,
     activity: Option<Arc<H2Activity>>,
     mut relay: Option<RelayReport>,
+    stall: Option<Arc<std::sync::atomic::AtomicBool>>,
 ) {
     loop {
         // Before the frame wait (and its timer) starts, so before the body's own wait clock.
@@ -1398,6 +1400,12 @@ async fn pump_chunked_body(
             () = tx.closed() => {
                 // Receiver dropped: stop reading and drop the body promptly
                 drop(body_stream);
+                if stall
+                    .as_ref()
+                    .is_some_and(|stall| stall.load(std::sync::atomic::Ordering::SeqCst))
+                {
+                    RelayReport::fail(&mut relay);
+                }
                 return;
             }
             frame_result = tokio::time::timeout(CHUNK_IDLE_TIMEOUT, body_stream.frame()) => {
@@ -1731,6 +1739,9 @@ pub(crate) struct RequestHealth {
     route: HealthRoute,
     started: tokio::time::Instant,
     state: std::sync::Mutex<(HealthStage, Option<HealthOutcome>, bool)>,
+    /// Set by a caller that gives its stream up because the answer went silent
+    /// ([`Self::stalled`]), for the task that reads the answer ([`pump_chunked_body`]).
+    stall: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl RequestHealth {
@@ -1760,7 +1771,17 @@ impl RequestHealth {
             ticket: transport_health::begin_request(&route, scope),
             route,
             state: std::sync::Mutex::new((HealthStage::Connection, None, false)),
+            stall: Arc::default(),
         }
+    }
+
+    /// The caller gives up the answer because it went silent at `stage`, before a timeout of
+    /// the transport did: recorded as that timeout would be ([`Self::deadline`]), and the
+    /// relay that carried the answer is reported as failed when the answer is dropped, as it
+    /// is after the idle timeout of the body.
+    pub(crate) fn stalled(&self, stage: HealthStage) {
+        self.stall.store(true, std::sync::atomic::Ordering::SeqCst);
+        self.deadline(stage);
     }
 
     fn boundary(&self, stage: HealthStage) {
@@ -4918,6 +4939,7 @@ impl OhttpClient {
             tx,
             answer.activity,
             answer.relay,
+            health.map(|health| Arc::clone(&health.stall)),
         ));
 
         // Wait for first Head event
@@ -11832,6 +11854,7 @@ pub(crate) mod tests {
             tx,
             None,
             None,
+            None,
         ));
 
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
@@ -12324,7 +12347,7 @@ pub(crate) mod tests {
             .map_err(|never: Infallible| match never {})
             .boxed();
         let (tx, mut rx) = tokio::sync::mpsc::channel::<Result<ResponseEvent, PumpError>>(16);
-        pump_chunked_body(body, decoder, SizeGuard::new(None), tx, None, None).await;
+        pump_chunked_body(body, decoder, SizeGuard::new(None), tx, None, None, None).await;
         assert!(matches!(
             rx.recv().await,
             Some(Err(PumpError::Transport(_)))

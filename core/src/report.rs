@@ -177,6 +177,25 @@ pub fn log_pass_summary(outcome: &SyncOutcome, config: &EngineConfig) {
         requests = outcome.enhance.requests,
         "enhance split"
     );
+    // The block download of the pass: what each worker delivered while it waited on the
+    // network, what the stream health did, and whether the scan waited for blocks or the
+    // blocks for the scan.
+    let fetch = &outcome.report.fetch;
+    let download_wait = outcome.report.scan_recv_wait;
+    let scanning = outcome.report.scan_call;
+    info!(
+        worker_blocks_per_s = %crate::fetch::worker_rates(&fetch.workers),
+        stalls = fetch.health.stalls,
+        redispatched = fetch.health.redispatched,
+        rotated = fetch.health.rotated,
+        capped = fetch.health.capped,
+        failures = fetch.health.failures,
+        download_wait_s = download_wait.as_secs_f64(),
+        scanning_s = scanning.as_secs_f64(),
+        bound_by = if download_wait > scanning { "download" } else { "scan" },
+        "block download"
+    );
+
     // The enhancement runs of the pass, summed: what the transaction fetches and the address
     // history requests cost. Counts, heights and durations only.
     let enhance = &outcome.enhance;
@@ -202,6 +221,7 @@ pub fn log_pass_summary(outcome: &SyncOutcome, config: &EngineConfig) {
         address_fetch_ms = %enhance.address_latency,
         txid_pool_hits = enhance.txid_pool_hits,
         txid_pool_connects = enhance.txid_pool_connects,
+        txid_pool_rotations = enhance.txid_pool_rotations,
         enhancements_deferred = enhance.enhancements_deferred,
         enhancements_pending = enhance.enhancements_pending,
         outputs_locked = enhance.outputs_locked,

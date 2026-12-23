@@ -106,6 +106,33 @@ workspace.
   and one for a block download worker, which the first worker that connects takes. Each is
   used as the one its user would have opened.
 
+- Block download over Tor. `EngineConfig::tor_fetch_streams` (default 4, as `fetch_streams`):
+  the download workers with Tor on, each on a circuit of its own; a device with a derated
+  memory budget keeps `fetch_streams`, and a boost adds no stream beyond 6. More streams are
+  not the default because the streams of a fetch were measured to share one bound: six
+  delivered what four did. `EngineConfig::tor_chunk_blocks` (default `None`: unchanged) caps
+  the span of one request over Tor.
+- Stream health (`fetch::StreamHealth`, `EngineConfig::tor_fetch_health`, default on with
+  Tor). The fetch watches every worker's stream once a second. A stream that delivers nothing
+  past an adaptive deadline (5 to 20 s, from what the other streams deliver; 10 to 45 s for a
+  request whose answer has not begun) is cut. With `EngineConfig::tor_fetch_cut_slow` (default
+  off) so is one under 30 % of the median rate for two 10 s windows in a row; it is off
+  because a stream that is slow beside the others competes for the bound they share, and a
+  fresh circuit gets it no more. The worker hands on what it received and requests the rest of
+  its plan chunk from the next height on a fresh connection (over Tor, a fresh circuit): no
+  block is fetched twice or skipped, and the release order is unchanged. At most 6 streams
+  are cut in a minute. A cut for silence is recorded in the transport health as the timeout
+  it comes before, and the relay that carried the stream is reported as failed, as after the
+  idle timeout. After 3 cuts in a row that brought a worker nothing, its request is left to
+  the request and idle timeouts, so a server that stops answering still fails the fetch. A transaction fetch pool connection whose fetches stay slow (two in a
+  row over four times the pool's median and over 3 s) is replaced, at most 6 a minute.
+- `fetch::FetchStats::health` (`FetchHealth`: stalls, re-dispatched, rotated, capped,
+  failures) and `FetchStats::workers` (`WorkerRate`: blocks, bytes and time waited on the
+  network per worker), summed over a pass in `SyncReport::fetch`;
+  `EnhanceStats::txid_pool_rotations`; `FetchPlan::buffer_bound_bytes`. The pass summary logs
+  `block download`: each worker's blocks per second, the health counters, and the time the
+  scan waited for blocks against the time it spent scanning.
+
 ### Changed
 
 - Enhancement, address history requests (`GetTaddressTxids`):
