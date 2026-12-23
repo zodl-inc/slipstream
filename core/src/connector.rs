@@ -194,6 +194,16 @@ type SharedConnection = (TrackedConnection, Option<ConfigurationKey>, Instant);
 #[cfg(feature = "zcash_client_sqlite")]
 const ADDRESS_CONNECTIONS_MAX: usize = 16;
 
+/// Whether a connection handed out for a request was opened for it or was open already.
+#[cfg(feature = "zcash_client_sqlite")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ConnectionUse {
+    /// Opened for this request.
+    Opened,
+    /// Opened by an earlier request and kept.
+    Reused,
+}
+
 /// The isolated connections that carry the history requests of one transparent address each,
 /// kept so that the requests of an address share one circuit instead of building one each.
 ///
@@ -214,15 +224,17 @@ impl AddressConnections {
         format!("{}:{}/{address}", endpoint.host, endpoint.port)
     }
 
-    /// The connection kept for `address` at `endpoint` and `true`, or the one `open` opens, kept
-    /// from now on, and `false`.
+    /// The connection kept for `address` at `endpoint`, or the one `open` opens, kept from
+    /// `now` on. `now` is the caller's reading of the clock: a connection is reused while it is
+    /// younger than [`SHARED_CONN_MAX_AGE`] at `now`.
     pub(crate) async fn get_or_open<F, Fut>(
         &self,
         networks: &OhttpNetworks,
         endpoint: &Endpoint,
         address: &str,
+        now: Instant,
         open: F,
-    ) -> Result<(TrackedConnection, bool), SlipstreamError>
+    ) -> Result<(TrackedConnection, ConnectionUse), SlipstreamError>
     where
         F: FnOnce() -> Fut,
         Fut: Future<Output = Result<TrackedConnection, SlipstreamError>>,
@@ -233,15 +245,17 @@ impl AddressConnections {
             let kept = self.open.lock().unwrap_or_else(|e| e.into_inner());
             if let Some((connection, opened_under, opened)) = kept.get(&key)
                 && *opened_under == configuration
-                && opened.elapsed() < SHARED_CONN_MAX_AGE
+                && now.saturating_duration_since(*opened) < SHARED_CONN_MAX_AGE
             {
-                return Ok((connection.clone(), true));
+                return Ok((connection.clone(), ConnectionUse::Reused));
             }
         }
         let connection = open().await?;
         let mut kept = self.open.lock().unwrap_or_else(|e| e.into_inner());
         kept.remove(&key);
-        kept.retain(|_, (_, _, opened)| opened.elapsed() < SHARED_CONN_MAX_AGE);
+        kept.retain(|_, (_, _, opened)| {
+            now.saturating_duration_since(*opened) < SHARED_CONN_MAX_AGE
+        });
         while kept.len() >= ADDRESS_CONNECTIONS_MAX {
             let Some(oldest) = kept
                 .iter()
@@ -252,8 +266,8 @@ impl AddressConnections {
             };
             kept.remove(&oldest);
         }
-        kept.insert(key, (connection.clone(), configuration, Instant::now()));
-        Ok((connection, false))
+        kept.insert(key, (connection.clone(), configuration, now));
+        Ok((connection, ConnectionUse::Opened))
     }
 
     /// Drops the connection kept for `address` at `endpoint`, after a request on it failed: the
@@ -396,7 +410,7 @@ impl TorConn {
     }
 
     /// The isolated connection that carries the history requests of `address`, and whether it
-    /// was open already: one connection (circuit, OHTTP client and channel) per address, reused
+    /// was opened for this call or open already: one connection (circuit, OHTTP client and channel) per address, reused
     /// by the address's later requests ([`AddressConnections`]) and never by anything else. A
     /// new one is opened as [`Self::connect_isolated_for_request`] opens one.
     #[cfg(feature = "zcash_client_sqlite")]
@@ -405,9 +419,9 @@ impl TorConn {
         networks: &OhttpNetworks,
         endpoint: &Endpoint,
         address: &str,
-    ) -> Result<(TrackedConnection, bool), SlipstreamError> {
+    ) -> Result<(TrackedConnection, ConnectionUse), SlipstreamError> {
         self.address_connections
-            .get_or_open(networks, endpoint, address, || {
+            .get_or_open(networks, endpoint, address, Instant::now(), || {
                 self.connect_isolated_for_request(networks, endpoint)
             })
             .await
@@ -950,7 +964,14 @@ where
         }
     }
 
-    /// The client, connecting first if this is the first use or the last connect failed.
+    /// Drops the connection, so that the next [`get`](Self::get) connects again: for a caller
+    /// whose request failed on it and who retries on a fresh one.
+    pub fn reset(&mut self) {
+        self.client = None;
+    }
+
+    /// The client, connecting first if this is the first use, the last connect failed, or the
+    /// connection was [`reset`](Self::reset).
     pub async fn get(&mut self) -> Result<&mut C, SlipstreamError> {
         let client = match self.client.take() {
             Some(client) => client,
@@ -1206,41 +1227,107 @@ mod tests {
         };
         let networks = example_networks();
 
-        for expect_reused in [false, true, true] {
-            let (_, reused) = connections
-                .get_or_open(&networks, &endpoint, "first", open)
+        let now = Instant::now();
+        for expected in [
+            ConnectionUse::Opened,
+            ConnectionUse::Reused,
+            ConnectionUse::Reused,
+        ] {
+            let (_, used) = connections
+                .get_or_open(&networks, &endpoint, "first", now, open)
                 .await
                 .expect("a connection");
-            assert_eq!(reused, expect_reused);
+            assert_eq!(used, expected);
         }
         assert_eq!(opens.get(), 1, "one connection for the address's requests");
 
-        let (_, reused) = connections
-            .get_or_open(&networks, &endpoint, "second", open)
+        let (_, used) = connections
+            .get_or_open(&networks, &endpoint, "second", now, open)
             .await
             .expect("a connection");
-        assert!(!reused, "another address never shares it");
+        assert_eq!(
+            used,
+            ConnectionUse::Opened,
+            "another address never shares it"
+        );
         assert_eq!(opens.get(), 2);
 
-        let (_, reused) = connections
+        let (_, used) = connections
             .get_or_open(
                 &example_testnet_with_another_signer(),
                 &endpoint,
                 "first",
+                now,
                 open,
             )
             .await
             .expect("a connection");
-        assert!(!reused, "nor does another configuration");
+        assert_eq!(
+            used,
+            ConnectionUse::Opened,
+            "nor does another configuration"
+        );
         assert_eq!(opens.get(), 3);
 
         connections.forget(&endpoint, "second");
-        let (_, reused) = connections
-            .get_or_open(&networks, &endpoint, "second", open)
+        let (_, used) = connections
+            .get_or_open(&networks, &endpoint, "second", now, open)
             .await
             .expect("a connection");
-        assert!(!reused, "a forgotten connection is not reused");
+        assert_eq!(
+            used,
+            ConnectionUse::Opened,
+            "a forgotten connection is not reused"
+        );
         assert_eq!(opens.get(), 4);
+    }
+
+    /// A connection is reused until it is [`SHARED_CONN_MAX_AGE`] old, and replaced from then on.
+    #[cfg(feature = "zcash_client_sqlite")]
+    #[tokio::test]
+    async fn an_address_connection_is_replaced_at_its_age_limit() {
+        let connections = AddressConnections::default();
+        let endpoint = ohttp_endpoint();
+        let networks = crate::ohttp::tests::example_networks();
+        let opens = std::cell::Cell::new(0);
+        let open = || {
+            opens.set(opens.get() + 1);
+            std::future::ready(Ok(TrackedConnection::plain(
+                TonicEndpoint::from_static("http://address-connection.invalid")
+                    .connect_lazy()
+                    .into(),
+            )))
+        };
+        let opened = Instant::now();
+        let just_under = opened + SHARED_CONN_MAX_AGE - Duration::from_millis(1);
+        let at_limit = opened + SHARED_CONN_MAX_AGE;
+        for (now, expected) in [
+            (opened, ConnectionUse::Opened),
+            (just_under, ConnectionUse::Reused),
+            (at_limit, ConnectionUse::Opened),
+            (at_limit, ConnectionUse::Reused),
+        ] {
+            let (_, used) = connections
+                .get_or_open(&networks, &endpoint, "address", now, open)
+                .await
+                .expect("a connection");
+            assert_eq!(used, expected);
+        }
+        assert_eq!(opens.get(), 2);
+        assert_eq!(connections.open.lock().expect("the map").len(), 1);
+
+        // Opening for another address drops the ones past the limit.
+        connections
+            .get_or_open(
+                &networks,
+                &endpoint,
+                "other",
+                at_limit + SHARED_CONN_MAX_AGE,
+                open,
+            )
+            .await
+            .expect("a connection");
+        assert_eq!(connections.open.lock().expect("the map").len(), 1);
     }
 
     /// The connections kept are bounded: past the limit the oldest is dropped.
@@ -1257,9 +1344,12 @@ mod tests {
                     .into(),
             )))
         };
+        let started = Instant::now();
+        let mut now = started;
         for address in 0..=ADDRESS_CONNECTIONS_MAX {
+            now += Duration::from_millis(1);
             connections
-                .get_or_open(&networks, &endpoint, &address.to_string(), open)
+                .get_or_open(&networks, &endpoint, &address.to_string(), now, open)
                 .await
                 .expect("a connection");
         }
@@ -1267,21 +1357,27 @@ mod tests {
             connections.open.lock().expect("the map").len(),
             ADDRESS_CONNECTIONS_MAX
         );
-        let (_, reused) = connections
-            .get_or_open(&networks, &endpoint, "0", open)
+        now += Duration::from_millis(1);
+        let (_, used) = connections
+            .get_or_open(&networks, &endpoint, "0", now, open)
             .await
             .expect("a connection");
-        assert!(!reused, "the oldest connection was dropped");
-        let (_, reused) = connections
+        assert_eq!(
+            used,
+            ConnectionUse::Opened,
+            "the oldest connection was dropped"
+        );
+        let (_, used) = connections
             .get_or_open(
                 &networks,
                 &endpoint,
                 &ADDRESS_CONNECTIONS_MAX.to_string(),
+                now,
                 open,
             )
             .await
             .expect("a connection");
-        assert!(reused, "the newest is kept");
+        assert_eq!(used, ConnectionUse::Reused, "the newest is kept");
     }
 
     #[tokio::test]

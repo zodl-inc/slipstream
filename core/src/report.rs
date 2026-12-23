@@ -192,6 +192,7 @@ pub fn log_pass_summary(outcome: &SyncOutcome, config: &EngineConfig) {
         address_fetches = enhance.address_fetches,
         wide_fetches = enhance.wide_fetches,
         wide_fallbacks = enhance.wide_fallbacks,
+        wide_splits = enhance.wide_splits,
         address_retries = enhance.address_retries,
         address_failures = enhance.address_failures,
         addresses_max_per_run = enhance.addresses,

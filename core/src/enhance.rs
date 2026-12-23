@@ -60,7 +60,9 @@ use zcash_protocol::constants::MAX_BLOCK_BYTES;
 
 use crate::{
     config::Endpoint,
-    connector::{ConnPurpose, LazyConnection, TorConn, connect_via_tracked as connect_via},
+    connector::{
+        ConnPurpose, ConnectionUse, LazyConnection, TorConn, connect_via_tracked as connect_via,
+    },
     error::SlipstreamError,
     events::Progress,
     grpc::{self, LwdClient, PqTransparentSupport, TrackedConnection},
@@ -215,10 +217,11 @@ struct TxidFetch {
 /// and the longest.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct Latency {
-    pub count: u64,
-    pub total: Duration,
-    pub min: Duration,
-    pub max: Duration,
+    count: u64,
+    total: Duration,
+    /// Meaningful only while `count` is not 0.
+    min: Duration,
+    max: Duration,
 }
 
 impl Latency {
@@ -229,6 +232,26 @@ impl Latency {
             min: elapsed,
             max: elapsed,
         });
+    }
+
+    /// How many requests were timed.
+    pub fn count(&self) -> u64 {
+        self.count
+    }
+
+    /// The time they took together.
+    pub fn total(&self) -> Duration {
+        self.total
+    }
+
+    /// The shortest, or `None` when nothing was timed.
+    pub fn shortest(&self) -> Option<Duration> {
+        (self.count > 0).then_some(self.min)
+    }
+
+    /// The longest, or `None` when nothing was timed.
+    pub fn longest(&self) -> Option<Duration> {
+        (self.count > 0).then_some(self.max)
     }
 
     /// Adds the requests timed in `other`.
@@ -322,9 +345,11 @@ pub struct EnhanceStats {
     pub address_fetches: u64,
     /// Of those, the ones that asked from the request start through the chain tip.
     pub wide_fetches: u64,
-    /// Addresses whose wide fetch failed or returned more than its limits allow: the rest of the
-    /// sync pass asks the wallet's own windows for them.
+    /// Addresses whose wide request was sent and failed: the rest of the sync pass asks the
+    /// wallet's own windows for them.
     pub wide_fallbacks: u64,
+    /// Wide requests asked again over a shorter range because the reply went past its limits.
+    pub wide_splits: u64,
     /// Address fetches repeated on a fresh connection after a transport failure.
     pub address_retries: u64,
     /// Address fetches given up after their retry: the wallet asks again in a later run.
@@ -362,6 +387,7 @@ impl EnhanceStats {
         self.address_fetches += other.address_fetches;
         self.wide_fetches += other.wide_fetches;
         self.wide_fallbacks += other.wide_fallbacks;
+        self.wide_splits += other.wide_splits;
         self.address_retries += other.address_retries;
         self.address_failures += other.address_failures;
         self.addresses = self.addresses.max(other.addresses);
@@ -596,12 +622,12 @@ where
 /// Where the address history requests of a pass get their connections with Tor on: one per
 /// address, kept for the address's later requests.
 trait AddressConnector {
-    /// The connection for the requests of `address`, and whether an earlier request of the
-    /// address opened it.
+    /// The connection for the requests of `address`, and whether this call opened it or an
+    /// earlier request of the address did.
     async fn connect(
         &mut self,
         address: &str,
-    ) -> Result<(TrackedConnection, bool), SlipstreamError>;
+    ) -> Result<(TrackedConnection, ConnectionUse), SlipstreamError>;
 
     /// Drops the connection of `address` after a request on it failed, so that the next
     /// [`connect`](Self::connect) opens a fresh one.
@@ -620,7 +646,7 @@ impl AddressConnector for TorAddressConnections<'_> {
     async fn connect(
         &mut self,
         address: &str,
-    ) -> Result<(TrackedConnection, bool), SlipstreamError> {
+    ) -> Result<(TrackedConnection, ConnectionUse), SlipstreamError> {
         self.tor
             .connect_for_address(self.networks, self.endpoint, address)
             .await
@@ -974,7 +1000,7 @@ where
             addresses_asked.insert(group.address.clone());
             stats.address_fetches += 1;
             stats.address_duplicates += group.answers.saturating_sub(1);
-            if group.wide {
+            if group.range == AddressRange::ThroughTip {
                 stats.wide_fetches += 1;
             }
             let fetched = fetch_address_group(
@@ -990,6 +1016,7 @@ where
             .await?;
             match fetched {
                 AddressFetch::Fetched(history) => {
+                    stats.wide_splits += u64::from(history.splits);
                     store_address_history(
                         session,
                         &network,
@@ -999,16 +1026,12 @@ where
                     )?;
                     served = served.max(group.serves);
                 }
-                AddressFetch::WideOverflow => {
-                    // The next round plans the address's requests as the wallet issued them.
-                    debug!("wide spend search reply over its limits — using the wallet's windows");
-                    skipped_keys.insert(wide_fallback_key(&group.address));
-                    stats.wide_fallbacks += 1;
-                    served = served.max(RoundServed::OtherRequests);
-                }
-                AddressFetch::GaveUp(err) => {
+                AddressFetch::GaveUp { err, sent } => {
                     stats.address_failures += 1;
-                    if group.wide {
+                    // Only a request the server was sent and did not answer suggests that the
+                    // wide range is too much for it. A connection that never opened says
+                    // nothing about the request.
+                    if group.range == AddressRange::ThroughTip && sent == RequestSent::Yes {
                         skipped_keys.insert(wide_fallback_key(&group.address));
                         stats.wide_fallbacks += 1;
                     }
@@ -1058,6 +1081,7 @@ where
         address_fetches = stats.address_fetches,
         wide_fetches = stats.wide_fetches,
         wide_fallbacks = stats.wide_fallbacks,
+        wide_splits = stats.wide_splits,
         address_retries = stats.address_retries,
         address_failures = stats.address_failures,
         addresses = stats.addresses,
@@ -1125,9 +1149,10 @@ const ADDRESS_REQUEST_RETRIES: u32 = 1;
 /// the run after 6 of each instead of after one try per address.
 const MAX_FAILED_ADDRESSES_PER_RUN: usize = 3;
 
-/// Most transactions accepted in the reply to a wide spend search request. An address with more
-/// history than this from its request start to the chain tip is asked window by window, as the
-/// wallet issues its requests, for the rest of the sync pass.
+/// Most transactions accepted in the reply to a wide spend search request over more than one
+/// block. A reply with more is dropped, and the request is asked again over the first part of
+/// its range ([`WideReplyReceived::shorter_end`]) until a reply fits: the wallet records that
+/// part as checked and asks for the rest in its next request.
 const WIDE_SPEND_SEARCH_MAX_TXS: usize = 10_000;
 
 /// Most bytes of transactions accepted in the reply to a wide spend search request, all of which
@@ -1150,43 +1175,62 @@ struct AddressGroup {
     /// The first of the wallet's requests in the group.
     first: TransactionsInvolvingAddress,
     address: String,
-    /// The start of the range to fetch: `first`'s, or with `wide` the lowest of the group.
+    /// The start of the range to fetch: `first`'s, or [`AddressRange::ThroughTip`] the lowest
+    /// of the group.
     start: BlockHeight,
     /// The end-exclusive end of the range to fetch.
     end: BlockHeight,
     serves: RoundServed,
     /// The wallet's requests the fetch answers, `first` included.
     answers: u64,
-    /// Whether the fetch runs from `start` through the chain tip instead of over the window
-    /// the wallet asked for.
-    wide: bool,
+    range: AddressRange,
+}
+
+/// The range an address history fetch asks for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AddressRange {
+    /// The window the wallet asked for.
+    AsIssued,
+    /// From the lowest start of the address's spend searches through the chain tip (the wide
+    /// spend search).
+    ThroughTip,
 }
 
 impl AddressGroup {
-    /// The request to fetch and to record as checked: `first` as the wallet issued it, or with
-    /// `wide` the same request over `start..end`.
+    /// The request to fetch and to record as checked: `first` as the wallet issued it, or
+    /// through the tip the same request over `start..end`.
     ///
     /// The wallet records a legacy address as checked through the last block of the request it
     /// is notified of, for every unspent output of the address, so one notification of the
     /// widened request covers every request of the group.
     fn request(&self) -> Result<TransactionsInvolvingAddress, SlipstreamError> {
-        if !self.wide {
-            return Ok(self.first.clone());
+        match self.range {
+            AddressRange::AsIssued => Ok(self.first.clone()),
+            AddressRange::ThroughTip => with_range(&self.first, self.start, self.end),
         }
-        let widened = TransactionDataRequest::transactions_involving_address(
-            self.first.address(),
-            self.start,
-            Some(self.end),
-            None,
-            TransactionStatusFilter::Mined,
-            OutputStatusFilter::All,
-        );
-        let TransactionDataRequest::TransactionsInvolvingAddress(widened) = widened else {
-            return Err(SlipstreamError::Wallet(
-                "widened address request is not an address request".into(),
-            ));
-        };
-        Ok(widened)
+    }
+}
+
+/// `tia` over `start..end` instead of its own range, with its other fields as the wallet issued
+/// them.
+fn with_range(
+    tia: &TransactionsInvolvingAddress,
+    start: BlockHeight,
+    end: BlockHeight,
+) -> Result<TransactionsInvolvingAddress, SlipstreamError> {
+    let ranged = TransactionDataRequest::transactions_involving_address(
+        tia.address(),
+        start,
+        Some(end),
+        tia.request_at(),
+        tia.tx_status_filter().clone(),
+        tia.output_status_filter().clone(),
+    );
+    match ranged {
+        TransactionDataRequest::TransactionsInvolvingAddress(ranged) => Ok(ranged),
+        _ => Err(SlipstreamError::Wallet(
+            "an address request over another range is not an address request".into(),
+        )),
     }
 }
 
@@ -1201,7 +1245,7 @@ fn is_spend_search(tia: &TransactionsInvolvingAddress) -> bool {
 }
 
 /// The key under which an address is recorded, for the rest of the sync pass, as one whose spend
-/// search is asked window by window: its wide fetch failed or went over its limits.
+/// search is asked window by window: its wide request was sent and failed.
 fn wide_fallback_key(address: &str) -> String {
     format!("{address}:wide-spend-search-fallback")
 }
@@ -1249,7 +1293,10 @@ fn plan_address_groups(
             end: wide_end.unwrap_or(job.end),
             serves: job.serves,
             answers: 1,
-            wide: wide_end.is_some(),
+            range: match wide_end {
+                Some(_) => AddressRange::ThroughTip,
+                None => AddressRange::AsIssued,
+            },
         });
     }
     groups
@@ -1260,24 +1307,52 @@ fn plan_address_groups(
 struct WideReplyReceived {
     transactions: usize,
     bytes: usize,
+    /// The highest block of the transactions taken.
+    highest: u64,
     /// Whether [`Self::take`] refused a transaction.
     overflow: bool,
 }
 
 impl WideReplyReceived {
     /// Takes the reply's next transaction, or refuses it when the reply goes past
-    /// [`WIDE_SPEND_SEARCH_MAX_TXS`] or [`WIDE_SPEND_SEARCH_MAX_BYTES`].
-    fn take(&mut self, raw: RawTransaction) -> Result<RawTransaction, SlipstreamError> {
+    /// [`WIDE_SPEND_SEARCH_MAX_BYTES`] or, for a request over more than one block (`blocks`),
+    /// past [`WIDE_SPEND_SEARCH_MAX_TXS`]. One block is not split further, so only the byte
+    /// limit, which is far above what a block can hold, applies to it.
+    fn take(
+        &mut self,
+        raw: RawTransaction,
+        blocks: u32,
+    ) -> Result<RawTransaction, SlipstreamError> {
         self.transactions = self.transactions.saturating_add(1);
         self.bytes = self.bytes.saturating_add(raw.data.len());
-        if self.transactions > WIDE_SPEND_SEARCH_MAX_TXS || self.bytes > WIDE_SPEND_SEARCH_MAX_BYTES
+        if (blocks > 1 && self.transactions > WIDE_SPEND_SEARCH_MAX_TXS)
+            || self.bytes > WIDE_SPEND_SEARCH_MAX_BYTES
         {
             self.overflow = true;
             // Ends the stream; the caller reads `overflow`, not this error.
             Err(SlipstreamError::MisbehavingServer)
         } else {
+            self.highest = self.highest.max(raw.height);
             Ok(raw)
         }
+    }
+
+    /// The end-exclusive end to ask `start..end` again with, after its reply went past the
+    /// limits: below `end`, and above `start`.
+    ///
+    /// A server that answers in block order stopped inside the highest block it sent, so the
+    /// range up to that block is what fitted, and one more request gets it. That is only a
+    /// guess at a good size: the shorter request is checked against the same limits, and when
+    /// the highest block gives no shorter range (the server answers in another order, or
+    /// everything was in the first block) the range is halved.
+    fn shorter_end(&self, start: BlockHeight, end: BlockHeight) -> BlockHeight {
+        let (first, past) = (u32::from(start), u32::from(end));
+        let half = first.saturating_add(std::cmp::max(1, past.saturating_sub(first) / 2));
+        let shorter = match u32::try_from(self.highest) {
+            Ok(highest) if highest > first && highest < past => highest,
+            _ => half,
+        };
+        BlockHeight::from_u32(shorter)
     }
 }
 
@@ -1288,30 +1363,36 @@ struct AddressHistory {
     request: TransactionsInvolvingAddress,
     /// The end-exclusive end of the range the reply covers.
     end: BlockHeight,
+    /// Times a wide request was asked again over a shorter range before this reply fitted.
+    splits: u32,
 }
 
-/// Why an address history fetch returned no history.
-enum HistoryError {
-    /// The reply to a wide spend search request went past its limits; nothing of it is kept.
-    WideOverflow,
-    /// The fetch failed.
-    Failed(SlipstreamError),
+/// Whether a request that failed had been sent to the server.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RequestSent {
+    /// The request was sent and failed.
+    Yes,
+    /// The connection for it did not open.
+    No,
 }
 
 /// What became of the fetch of one [`AddressGroup`].
 enum AddressFetch {
     Fetched(AddressHistory),
-    /// See [`HistoryError::WideOverflow`].
-    WideOverflow,
-    /// A transport failure, after the retry: the run goes on with the other addresses.
-    GaveUp(SlipstreamError),
+    /// A transport failure, after the retry: the run goes on with the other addresses. `sent`
+    /// is about the last attempt.
+    GaveUp {
+        err: SlipstreamError,
+        sent: RequestSent,
+    },
 }
 
 /// Fetches the history `group` asks for: over the connection of its address when
 /// `address_connections` is given (Tor on), else over `client`.
 ///
-/// A transport failure, of the connect or of the fetch, drops the address's connection and is
-/// retried [`ADDRESS_REQUEST_RETRIES`] times on a fresh one; after that the fetch is given up
+/// A transport failure, of the connect or of the fetch, drops the connection the request went
+/// over (the address's, or with Tor off the run's own) and is retried
+/// [`ADDRESS_REQUEST_RETRIES`] times on a fresh one; after that the fetch is given up
 /// ([`AddressFetch::GaveUp`]). Any other failure is returned as it is and ends the run: a rate
 /// limit, which a new circuit does not lift, or a reply the server must not send.
 async fn fetch_address_group<F, Fut, A>(
@@ -1335,8 +1416,8 @@ where
                 let connect_started = Instant::now();
                 let connected = connections.connect(&group.address).await;
                 match &connected {
-                    Ok((_, true)) => stats.address_connection_reuses += 1,
-                    Ok((_, false)) => {
+                    Ok((_, ConnectionUse::Reused)) => stats.address_connection_reuses += 1,
+                    Ok((_, ConnectionUse::Opened)) => {
                         stats.address_connects += 1;
                         stats
                             .address_connect_latency
@@ -1373,7 +1454,7 @@ where
                             request.clone(),
                             group.address.clone(),
                             group.end,
-                            group.wide,
+                            group.range,
                             PQ_HISTORY_REPLY_LIMITS,
                             progress,
                         )
@@ -1384,27 +1465,32 @@ where
                 stats.address_latency.record(fetch_started.elapsed());
                 match fetched {
                     Ok(history) => return Ok(AddressFetch::Fetched(history)),
-                    Err(HistoryError::WideOverflow) => return Ok(AddressFetch::WideOverflow),
-                    Err(HistoryError::Failed(err)) => {
-                        if let Some(connections) = address_connections.as_deref_mut() {
-                            connections.forget(&group.address);
+                    Err(err) => {
+                        // The retry goes over a fresh connection: the address's own with Tor
+                        // on, else the run's, which would otherwise be handed out again as it
+                        // is, dead or not.
+                        match address_connections.as_deref_mut() {
+                            Some(connections) => connections.forget(&group.address),
+                            None => client.reset(),
                         }
                         // As before this change: a failed address check does not count
                         // towards an unreachable endpoint.
                         match err {
-                            SlipstreamError::Transport(_) => {
-                                SlipstreamError::Wallet(format!("get_taddress_txids: {err}"))
-                            }
+                            SlipstreamError::Transport(_) => (
+                                SlipstreamError::Wallet(format!("get_taddress_txids: {err}")),
+                                RequestSent::Yes,
+                            ),
                             other => return Err(other),
                         }
                     }
                 }
             }
-            Err(err @ SlipstreamError::Transport(_)) => err,
+            Err(err @ SlipstreamError::Transport(_)) => (err, RequestSent::No),
             Err(err) => return Err(err),
         };
+        let (failure, sent) = failure;
         if retries >= ADDRESS_REQUEST_RETRIES {
-            return Ok(AddressFetch::GaveUp(failure));
+            return Ok(AddressFetch::GaveUp { err: failure, sent });
         }
         retries += 1;
         stats.address_retries += 1;
@@ -2107,22 +2193,26 @@ fn address_filter(
 /// (narrowed when the window was capped or split) and the end of the range it covers.
 /// [`store_address_history`] stores it and does step 5.
 ///
-/// With `wide` (a legacy address's spend search asked through the chain tip, see
-/// [`AddressGroup`]), a reply past [`WIDE_SPEND_SEARCH_MAX_TXS`] or
-/// [`WIDE_SPEND_SEARCH_MAX_BYTES`] is dropped as [`HistoryError::WideOverflow`].
+/// With [`AddressRange::ThroughTip`] (a legacy address's spend search asked through the chain
+/// tip, see [`AddressGroup`]), a reply past [`WIDE_SPEND_SEARCH_MAX_TXS`] or
+/// [`WIDE_SPEND_SEARCH_MAX_BYTES`] is dropped and the first part of the range is asked for
+/// instead, until a reply fits. The wallet is then told that only that part was checked, so its
+/// next request goes on from there, in this run or a later one: nothing has to be remembered
+/// about the address.
 async fn fetch_address_history(
     client: &mut LwdClient,
     tia: TransactionsInvolvingAddress,
     address: String,
     block_range_end: BlockHeight,
-    wide: bool,
+    range: AddressRange,
     pq_limits: PqReplyLimits,
     progress: Option<&Progress>,
-) -> Result<AddressHistory, HistoryError> {
+) -> Result<AddressHistory, SlipstreamError> {
     let start = tia.block_range_start();
     let raw_txs;
     let mut tia = tia;
     let mut block_range_end = block_range_end;
+    let mut splits: u32 = 0;
     match tia.address() {
         TransparentReceiver::PqP2sh(_) => {
             // The request runs to the chain tip, so only its first piece is fetched and recorded:
@@ -2166,37 +2256,42 @@ async fn fetch_address_history(
             if window_end != block_range_end {
                 // The wallet records the request that was asked, so it is rebuilt with the
                 // narrower end, with the other fields as the wallet issued them.
-                let narrowed = TransactionDataRequest::transactions_involving_address(
-                    tia.address(),
-                    start,
-                    Some(window_end),
-                    tia.request_at(),
-                    tia.tx_status_filter().clone(),
-                    tia.output_status_filter().clone(),
-                );
-                let TransactionDataRequest::TransactionsInvolvingAddress(narrowed) = narrowed
-                else {
-                    return Err(HistoryError::Failed(SlipstreamError::Wallet(
-                        "narrowed address request is not an address request".into(),
-                    )));
-                };
-                tia = narrowed;
+                tia = with_range(&tia, start, window_end)?;
                 block_range_end = window_end;
             }
         }
-        TransparentReceiver::Legacy(_) if wide => {
-            let mut received = WideReplyReceived::default();
-            let fetched = grpc::get_taddress_txids_checked(
-                client,
-                address_filter(address, start, block_range_end),
-                progress,
-                |raw| received.take(raw),
-            )
-            .await;
-            if fetched.is_err() && received.overflow {
-                return Err(HistoryError::WideOverflow);
-            }
+        TransparentReceiver::Legacy(_) if range == AddressRange::ThroughTip => {
+            // Each pass of the loop asks a shorter range, down to one block, which the count
+            // limit does not apply to: it ends.
+            let mut piece_end = block_range_end;
+            let fetched = loop {
+                let blocks = u32::from(piece_end).saturating_sub(u32::from(start));
+                let mut received = WideReplyReceived::default();
+                let result = grpc::get_taddress_txids_checked(
+                    client,
+                    address_filter(address.clone(), start, piece_end),
+                    progress,
+                    |raw| received.take(raw, blocks),
+                )
+                .await;
+                if result.is_err() && received.overflow && blocks > 1 {
+                    let shorter = received.shorter_end(start, piece_end);
+                    debug!(
+                        blocks,
+                        shorter = u32::from(shorter).saturating_sub(u32::from(start)),
+                        "wide spend search reply over its limits, asking a shorter range"
+                    );
+                    piece_end = shorter;
+                    splits = splits.saturating_add(1);
+                    continue;
+                }
+                break result;
+            };
             raw_txs = fetched;
+            if piece_end != block_range_end {
+                tia = with_range(&tia, start, piece_end)?;
+                block_range_end = piece_end;
+            }
         }
         TransparentReceiver::Legacy(_) => {
             raw_txs = grpc::get_taddress_txids(
@@ -2207,7 +2302,7 @@ async fn fetch_address_history(
             .await;
         }
     }
-    let raw_txs = raw_txs.map_err(HistoryError::Failed)?;
+    let raw_txs = raw_txs?;
     if let Some(p) = progress {
         p.touch(); // liveness: the address-history answer is forward progress
     }
@@ -2215,6 +2310,7 @@ async fn fetch_address_history(
         raw_txs,
         request: tia,
         end: block_range_end,
+        splits,
     })
 }
 
@@ -2232,6 +2328,7 @@ fn store_address_history(
         raw_txs,
         request: tia,
         end: block_range_end,
+        splits: _,
     } = history;
     let tx_status_filter = tia.tx_status_filter().clone();
 
@@ -2312,17 +2409,17 @@ async fn apply_address_request(
         tia,
         address,
         block_range_end,
-        false,
+        AddressRange::AsIssued,
         pq_limits,
         progress,
     )
     .await
-    .map_err(|e| match e {
-        HistoryError::Failed(e) if e.counts_as_unreachable() => {
+    .map_err(|e| {
+        if e.counts_as_unreachable() {
             SlipstreamError::Wallet(format!("get_taddress_txids: {e}"))
+        } else {
+            e
         }
-        HistoryError::Failed(e) => e,
-        HistoryError::WideOverflow => SlipstreamError::MisbehavingServer,
     })?;
     store_address_history(session, network, history, stats, progress)
 }
@@ -3850,13 +3947,14 @@ mod tests {
         async fn connect(
             &mut self,
             address: &str,
-        ) -> Result<(TrackedConnection, bool), SlipstreamError> {
+        ) -> Result<(TrackedConnection, ConnectionUse), SlipstreamError> {
             let (servers, opened) = (&mut self.servers, &mut self.opened);
             self.kept
                 .get_or_open(
                     &OhttpNetworks::default(),
                     &Self::endpoint(),
                     address,
+                    Instant::now(),
                     || {
                         opened.push(address.to_owned());
                         let server = servers
@@ -4116,7 +4214,7 @@ mod tests {
         );
         assert_eq!(stats.address_retries, 1);
         assert_eq!(stats.address_failures, 0);
-        assert_eq!(stats.address_latency.count, 2);
+        assert_eq!(stats.address_latency.count(), 2);
         assert_eq!(checked_heights(&dir), [Some(tip)]);
     }
 
@@ -4323,10 +4421,12 @@ mod tests {
     }
 
     /// A wide reply past its limits is dropped as soon as the transaction past the limit
-    /// arrives, nothing is recorded, and the address is asked window by window for the rest of
-    /// the sync pass.
+    /// arrives, and the first part of the range is asked for instead. The wallet records that
+    /// part, and its next request goes on from there through the tip. Nothing about the address
+    /// is kept for the rest of the pass or for the next one: a later pass does not download the
+    /// oversized reply again.
     #[tokio::test]
-    async fn a_wide_reply_over_its_limits_falls_back_to_the_windows() {
+    async fn a_wide_reply_over_its_limits_is_asked_again_over_a_shorter_range() {
         let dir = tempfile::tempdir().expect("tempdir");
         let tip = SPEND_SEARCH_FIRST + 250;
         let mut session = spend_search_wallet(&dir, tip);
@@ -4362,22 +4462,248 @@ mod tests {
             &mut skipped_keys,
         )
         .await
-        .expect("the windows are answered");
+        .expect("the shorter ranges are answered");
 
         let first = SPEND_SEARCH_FIRST;
         assert_eq!(
             asked_of(&bodies),
             [
                 (address.clone(), first, tip),
-                (address.clone(), first, first + 40),
-                (address.clone(), first + 41, first + 81),
+                (address.clone(), first, first + 124),
+                (address.clone(), first + 125, tip),
             ],
-            "the wide request, then the wallet's windows"
+            "the wide request, its first half, then the rest through the tip"
         );
-        assert_eq!(stats.wide_fetches, 1);
-        assert_eq!(stats.wide_fallbacks, 1);
-        assert!(skipped_keys.contains(&wide_fallback_key(&address)));
-        assert_eq!(checked_heights(&dir), [Some(first + 81)]);
+        assert_eq!(stats.wide_fetches, 2);
+        assert_eq!(stats.wide_splits, 1);
+        assert_eq!(stats.wide_fallbacks, 0);
+        assert!(
+            !skipped_keys.contains(&wide_fallback_key(&address)),
+            "the address is not marked for its windows"
+        );
+        assert_eq!(checked_heights(&dir), [Some(tip)]);
+
+        // The next pass starts with no record of the address and has nothing left to ask: a
+        // server that would fail any request is not reached.
+        let own_connects = std::cell::Cell::new(0u32);
+        let next = spend_search_pass(
+            &mut session,
+            &mut no_server(&own_connects),
+            None::<&mut FixtureConnections>,
+            WIDE,
+            &mut HashSet::new(),
+        )
+        .await
+        .expect("nothing to ask");
+        assert_eq!(next.address_fetches, 0);
+        assert_eq!(own_connects.get(), 0);
+    }
+
+    /// A reply that keeps going past the limits is asked over shorter and shorter ranges, down
+    /// to one block. The count limit does not apply to one block, so the search always ends.
+    #[tokio::test]
+    async fn a_wide_range_is_shortened_down_to_one_block() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let tip = SPEND_SEARCH_FIRST + 3;
+        let mut session = spend_search_wallet(&dir, tip);
+        let address = queue_spend_search(&dir, 0, 1, SPEND_SEARCH_FIRST);
+
+        let too_many: Vec<Vec<u8>> = (0..=WIDE_SPEND_SEARCH_MAX_TXS)
+            .map(|_| {
+                RawTransaction {
+                    data: Vec::new(),
+                    height: 0,
+                }
+                .encode_to_vec()
+            })
+            .collect();
+        // 4 blocks, then 2, both over; the single block answers, and so does the rest.
+        let (transport, _, bodies) = grpc::fixture_transport_requests(
+            vec![
+                stream_reply(&too_many),
+                stream_reply(&too_many),
+                stream_reply(&[]),
+                stream_reply(&[]),
+            ],
+            false,
+        )
+        .await;
+        let mut connection = LazyConnection::new(move || {
+            std::future::ready(Ok(TrackedConnection::plain(transport.clone())))
+        });
+        let stats = spend_search_pass(
+            &mut session,
+            &mut connection,
+            None::<&mut FixtureConnections>,
+            WIDE,
+            &mut HashSet::new(),
+        )
+        .await
+        .expect("the single block is answered");
+
+        let first = SPEND_SEARCH_FIRST;
+        assert_eq!(
+            asked_of(&bodies),
+            [
+                (address.clone(), first, tip),
+                (address.clone(), first, first + 1),
+                (address.clone(), first, first),
+                (address.clone(), first + 1, tip),
+            ]
+        );
+        assert_eq!(stats.wide_splits, 2);
+        assert_eq!(checked_heights(&dir), [Some(tip)]);
+    }
+
+    /// The shorter range after a reply over the limits: up to the highest block received when
+    /// that is inside the range, else the first half; always shorter, never empty.
+    #[test]
+    fn the_shorter_range_follows_the_reply_or_halves() {
+        let height = BlockHeight::from_u32;
+        let received = |highest: u64| WideReplyReceived {
+            highest,
+            overflow: true,
+            ..WideReplyReceived::default()
+        };
+        // In block order the reply stopped inside block 140: 100..140 is what fitted.
+        assert_eq!(
+            received(140).shorter_end(height(100), height(1_000)),
+            height(140)
+        );
+        // Everything in the first block, heights out of the range, or none: half.
+        for highest in [100, 99, 0, 1_000, 5_000, u64::MAX] {
+            assert_eq!(
+                received(highest).shorter_end(height(100), height(1_000)),
+                height(550),
+                "highest {highest}"
+            );
+        }
+        // Two blocks become one; one block is not asked to be shortened, and would stay one.
+        assert_eq!(
+            received(0).shorter_end(height(100), height(102)),
+            height(101)
+        );
+        assert_eq!(
+            received(101).shorter_end(height(100), height(102)),
+            height(101)
+        );
+
+        // One block has no count limit, only the byte limit.
+        let mut one_block = WideReplyReceived::default();
+        let mut several = WideReplyReceived::default();
+        let empty = || RawTransaction {
+            data: Vec::new(),
+            height: 100,
+        };
+        for _ in 0..WIDE_SPEND_SEARCH_MAX_TXS {
+            one_block.take(empty(), 1).expect("within the limits");
+            several.take(empty(), 2).expect("within the limits");
+        }
+        one_block
+            .take(empty(), 1)
+            .expect("no count limit for one block");
+        assert!(several.take(empty(), 2).is_err());
+        assert!(several.overflow && !one_block.overflow);
+        let big = RawTransaction {
+            data: vec![0; WIDE_SPEND_SEARCH_MAX_BYTES + 1],
+            height: 100,
+        };
+        assert!(one_block.take(big, 1).is_err());
+        assert!(one_block.overflow);
+    }
+
+    /// With Tor off the address requests go over the run's own connection. A request that fails
+    /// on it is retried on a fresh one: the run connects again instead of sending the retry
+    /// over the connection that just failed.
+    #[tokio::test]
+    async fn with_tor_off_a_failed_request_is_retried_on_a_fresh_connection() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let tip = SPEND_SEARCH_FIRST + 20;
+        let mut session = spend_search_wallet(&dir, tip);
+        let address = queue_spend_search(&dir, 0, 1, SPEND_SEARCH_FIRST);
+
+        // Unavailable (14), as a connection that went away reads. It has no second answer: a
+        // retry over it would find the fixture closed.
+        let (failing, failing_seen, _) =
+            grpc::fixture_transport_requests(vec![grpc::grpc_status_reply("14")], false).await;
+        let (healthy, _, healthy_bodies) = quiet_server(1).await;
+        let mut servers = std::collections::VecDeque::from([failing, healthy]);
+        let connects = std::cell::Cell::new(0u32);
+        let mut connection = LazyConnection::new(|| {
+            connects.set(connects.get() + 1);
+            let server = servers.pop_front().expect("a server for every connect");
+            std::future::ready(Ok(TrackedConnection::plain(server)))
+        });
+        let stats = spend_search_pass(
+            &mut session,
+            &mut connection,
+            None::<&mut FixtureConnections>,
+            WINDOWS,
+            &mut HashSet::new(),
+        )
+        .await
+        .expect("the retry is answered");
+
+        assert_eq!(connects.get(), 2, "a fresh connection for the retry");
+        assert_eq!(failing_seen.lock().expect("the fixture's record").len(), 1);
+        assert_eq!(
+            asked_of(&healthy_bodies),
+            [(address, SPEND_SEARCH_FIRST, tip)]
+        );
+        assert_eq!(stats.address_retries, 1);
+        assert_eq!(stats.address_failures, 0);
+        assert_eq!(checked_heights(&dir), [Some(tip)]);
+    }
+
+    /// A wide request that was sent and failed marks the address for its windows for the rest
+    /// of the pass. A connection that never opened does not: the request was not sent, so
+    /// nothing says it is too much for the server.
+    #[tokio::test]
+    async fn only_a_wide_request_that_was_sent_falls_back_to_the_windows() {
+        for (sent, expect_fallback) in [(true, true), (false, false)] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let tip = SPEND_SEARCH_FIRST + 250;
+            let mut session = spend_search_wallet(&dir, tip);
+            let address = queue_spend_search(&dir, 0, 1, SPEND_SEARCH_FIRST);
+
+            let mut connections = FixtureConnections::default();
+            for _ in 0..2 {
+                let server = if sent {
+                    let (failing, _, _) = grpc::fixture_transport_requests(
+                        vec![grpc::grpc_status_reply("14")],
+                        false,
+                    )
+                    .await;
+                    Ok(failing)
+                } else {
+                    Err(SlipstreamError::Transport("no circuit in this test".into()))
+                };
+                connections.serve(&address, server);
+            }
+            let own_connects = std::cell::Cell::new(0u32);
+            let mut skipped_keys = HashSet::new();
+            let stats = spend_search_pass(
+                &mut session,
+                &mut no_server(&own_connects),
+                Some(&mut connections),
+                WIDE,
+                &mut skipped_keys,
+            )
+            .await
+            .expect("one address given up does not fail the run");
+
+            assert_eq!(stats.address_failures, 1, "sent: {sent}");
+            assert_eq!(
+                stats.wide_fallbacks,
+                u64::from(expect_fallback),
+                "sent: {sent}"
+            );
+            assert_eq!(
+                skipped_keys.contains(&wide_fallback_key(&address)),
+                expect_fallback,
+                "sent: {sent}"
+            );
+        }
     }
 
     /// A spend search request of the wallet for `address` (20 bytes of it) over `start..end`.
@@ -4411,7 +4737,7 @@ mod tests {
                     u32::from(group.start),
                     u32::from(group.end),
                     group.answers,
-                    group.wide,
+                    group.range == AddressRange::ThroughTip,
                 )
             })
             .collect()
@@ -4498,9 +4824,11 @@ mod tests {
         for millis in [300, 100, 200] {
             latency.record(Duration::from_millis(millis));
         }
-        assert_eq!(latency.count, 3);
-        assert_eq!(latency.min, Duration::from_millis(100));
-        assert_eq!(latency.max, Duration::from_millis(300));
+        assert_eq!(latency.count(), 3);
+        assert_eq!(latency.shortest(), Some(Duration::from_millis(100)));
+        assert_eq!(latency.longest(), Some(Duration::from_millis(300)));
+        assert_eq!(Latency::default().shortest(), None);
+        assert_eq!(Latency::default().longest(), None);
         assert_eq!(latency.mean(), Duration::from_millis(200));
         assert_eq!(latency.to_string(), "n=3 min=100 avg=200 max=300");
 

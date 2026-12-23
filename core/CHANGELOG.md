@@ -12,20 +12,26 @@ workspace.
 
 ### Added
 
-- `EngineConfig::wide_spend_search` (`None` by default: on with Tor on, off with Tor off;
-  `Some(true)` / `Some(false)` set it whatever Tor is) and
-  `EngineConfig::wide_spend_search_enabled`. When it is on, the search for the spend of a
-  transparent output asks for the address's history from the start of the wallet's request
+- `EngineConfig::spend_search_range` (`SpendSearchRange::FollowTor` by default: through the
+  tip with Tor on, window by window with Tor off; `ThroughTip` and `Windows` set it whatever Tor
+  is) and `EngineConfig::wide_spend_search_enabled`. When it is on, the search for the spend of
+  a transparent output asks for the address's history from the start of the wallet's request
   through the chain tip in one `GetTaddressTxids`, and records the address as checked through
-  the tip, instead of one request per window of the default expiry delta (41 blocks). A reply of
-  more than 10,000 transactions or 32 MiB is dropped and the address is asked window by window
-  for the rest of the sync pass, as it is after a wide request that failed.
+  the tip, instead of one request per window of the default expiry delta (41 blocks).
+  - A reply of more than 10,000 transactions or 32 MiB is dropped, and the first part of the
+    range is asked for instead (up to the highest block received, else half), until a reply
+    fits. The wallet records that part as checked and its next request goes on from there, so
+    nothing is remembered about the address and a later pass does not ask the oversized range
+    again.
+  - After a wide request that was sent and failed, the address is asked window by window for
+    the rest of the sync pass. A connection that did not open does not count.
 - `EngineConfig::TOR_ISOLATED_CONNECT_TIMEOUT` (10 s): the per-attempt timeout of the Tor
   connect of an isolated enhancement request (a transaction fetch or an address history request)
   to an OHTTP gateway. The other OHTTP-over-Tor connects keep 30 s per attempt.
 - `enhance::EnhanceStats`: counters of the transaction fetches and the address history requests
   (requests, duplicates, fetches, retries, failures, distinct addresses, connections opened and
-  reused) with `enhance::Latency` (count, total, shortest, longest) of the transaction fetches,
+  reused) with `enhance::Latency` (`count`, `total`, `shortest`, `longest`, `mean`; its fields
+  are private) of the transaction fetches,
   the address connects and the address fetches, and `EnhanceStats::merge`.
   `grpc::net_stats::Totals`: `tor_connect_attempts`, `tor_connect_timeouts`,
   `tor_connect_failures` and `rpc_timeouts`. The pass summary logs them (`enhance requests`, and
@@ -41,7 +47,8 @@ workspace.
     client and channel), which is kept for the address's later requests for up to 10 minutes and
     dropped when a request on it fails. No other address and no other call uses it. Before, each
     request opened a connection of its own. At most 16 are kept.
-  - A request that fails with a transport error is retried once on a fresh connection. If that
+  - A request that fails with a transport error is retried once on a fresh connection (with
+    Tor off, the run's own connection is dropped and opened again). If that
     fails too, the address is left for a later run and the run goes on with the other addresses;
     before, the first failure ended the run. A run that gives up 3 addresses ends with the last
     failure. A rate limit still ends the run at once.

@@ -97,6 +97,19 @@ impl Endpoint {
     }
 }
 
+/// How the search for the spend of a transparent output asks for an address's history
+/// ([`EngineConfig::spend_search_range`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SpendSearchRange {
+    /// Through the chain tip with Tor on, window by window with Tor off.
+    #[default]
+    FollowTor,
+    /// Through the chain tip in one request, whatever Tor is.
+    ThroughTip,
+    /// One request per window the wallet issues, whatever Tor is.
+    Windows,
+}
+
 /// Engine configuration. Construct via [`EngineConfig::new`]; fields are public tunables.
 #[derive(Clone, Debug)]
 #[non_exhaustive]
@@ -153,17 +166,15 @@ pub struct EngineConfig {
     /// only at range boundaries (T6.1). Must be >= 1; the per-range and final
     /// post-loop enhancement runs are unaffected backstops.
     pub enhance_every_chunks: u32,
-    /// Whether the search for the spend of a transparent output asks for an address's history
-    /// from the wallet's request start through the chain tip in one request, instead of one
-    /// request per window of the default expiry delta (41 blocks), window after window.
-    ///
-    /// `None` (default) follows Tor: wide with Tor on, where every request costs a round trip
-    /// over a circuit, and window by window with Tor off. `Some(true)` and `Some(false)` set it
-    /// whatever Tor is.
+    /// How the search for the spend of a transparent output asks for an address's history:
+    /// from the wallet's request start through the chain tip in one request, or one request
+    /// per window of the default expiry delta (41 blocks), window after window. The default,
+    /// [`SpendSearchRange::FollowTor`], asks through the tip with Tor on, where every request
+    /// costs a round trip over a circuit, and window by window with Tor off.
     ///
     /// Either way the server is asked about the same address over the same blocks: the wide
     /// request asks once, the windows ask over many requests.
-    pub wide_spend_search: Option<bool>,
+    pub spend_search_range: SpendSearchRange,
     /// Persist scan results via the sparse in-memory commitment-tree path
     /// (P6): upstream scan kernel unchanged; put_blocks tree work runs against
     /// an in-memory ShardTree flushed once per chunk. Default **true** as of
@@ -343,7 +354,7 @@ impl EngineConfig {
             chunk_split_bytes: Self::DEFAULT_CHUNK_SPLIT_BYTES,
             scan_batch_target_ms: None,
             enhance_every_chunks: Self::DEFAULT_ENHANCE_EVERY_CHUNKS,
-            wide_spend_search: None,
+            spend_search_range: SpendSearchRange::default(),
             sparse_persistence: true,
             write_behind: true,
             gpu_subtree: false,
@@ -365,9 +376,13 @@ impl EngineConfig {
     }
 
     /// Whether the spend search asks through the chain tip in one request
-    /// ([`Self::wide_spend_search`]), for a sync with Tor on (`tor_on`) or off.
+    /// ([`Self::spend_search_range`]), for a sync with Tor on (`tor_on`) or off.
     pub fn wide_spend_search_enabled(&self, tor_on: bool) -> bool {
-        self.wide_spend_search.unwrap_or(tor_on)
+        match self.spend_search_range {
+            SpendSearchRange::FollowTor => tor_on,
+            SpendSearchRange::ThroughTip => true,
+            SpendSearchRange::Windows => false,
+        }
     }
 
     pub fn validate(&self) -> Result<(), SlipstreamError> {
@@ -762,12 +777,14 @@ mod tests {
     #[test]
     fn wide_spend_search_follows_tor_by_default() {
         let mut c = config();
-        assert_eq!(c.wide_spend_search, None);
+        assert_eq!(c.spend_search_range, SpendSearchRange::FollowTor);
         assert!(c.wide_spend_search_enabled(true));
         assert!(!c.wide_spend_search_enabled(false));
-        c.wide_spend_search = Some(false);
+        c.spend_search_range = SpendSearchRange::Windows;
         assert!(!c.wide_spend_search_enabled(true));
-        c.wide_spend_search = Some(true);
+        assert!(!c.wide_spend_search_enabled(false));
+        c.spend_search_range = SpendSearchRange::ThroughTip;
+        assert!(c.wide_spend_search_enabled(true));
         assert!(c.wide_spend_search_enabled(false));
     }
 
