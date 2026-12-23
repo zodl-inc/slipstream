@@ -380,6 +380,11 @@ pub struct EngineConfig {
     /// that their worker asks for the rest on a fresh circuit (`fetch::StreamHealth`), and
     /// replace a transaction fetch connection that stays slow. Default `true`.
     pub tor_fetch_health: bool,
+    /// With `tor_fetch_health`: also cut a block stream that stays slow beside the others
+    /// (under 30 % of the median for two windows), not only one that delivers nothing.
+    /// Default `false`: the streams of a fetch share one bound, so a slow stream is
+    /// competing for it, and cutting it loses work without gaining rate.
+    pub tor_fetch_cut_slow: bool,
 }
 
 impl EngineConfig {
@@ -404,11 +409,11 @@ impl EngineConfig {
     pub const DEFAULT_TOR_TX_FETCH_POOL_SIZE: usize = 4;
     /// The most a [`TxFetchCircuits::Pool`] and `enhance_fetch_concurrency` may be.
     pub const MAX_ENHANCE_FETCH_CONCURRENCY: usize = 16;
-    /// `tor_fetch_streams`: 6 circuits. A circuit carries a fraction of what a direct
-    /// connection does, so the download over Tor is bound by circuits, not by the link: two
-    /// more add about half again. 6 is also the most block streams a fetch already opened
-    /// through a gateway (4 and the 2 a boost adds), so nothing new is asked of the server.
-    pub const DEFAULT_TOR_FETCH_STREAMS: usize = 6;
+    /// `tor_fetch_streams`: 4, as without Tor. Measured on two phones, six streams delivered
+    /// the same total as four (within a tenth), each stream about a third less: the streams of
+    /// a fetch share one bound, the guard or the device's link, so more circuits only divide
+    /// it, and each costs a circuit and a sub-chunk of memory.
+    pub const DEFAULT_TOR_FETCH_STREAMS: usize = 4;
     /// `enhance_fetch_concurrency`: 8, the value the gateway's per-host limit was tested at.
     pub const DEFAULT_ENHANCE_FETCH_CONCURRENCY: usize = 8;
     /// Per-attempt timeout of the Tor connect of an isolated enhancement request to an OHTTP
@@ -469,6 +474,7 @@ impl EngineConfig {
             tor_fetch_streams: Self::DEFAULT_TOR_FETCH_STREAMS,
             tor_chunk_blocks: None,
             tor_fetch_health: true,
+            tor_fetch_cut_slow: false,
         }
     }
 
@@ -925,7 +931,8 @@ mod tests {
             DeferDisplayEnhancement::FollowTor
         );
         assert!(c.tor_prewarm);
-        assert_eq!(c.tor_fetch_streams, 6);
+        assert_eq!(c.tor_fetch_streams, 4);
+        assert!(!c.tor_fetch_cut_slow);
         assert_eq!(c.tor_chunk_blocks, None);
         assert!(c.tor_fetch_health);
         for (streams, blocks) in [(0, None), (6, Some(99))] {

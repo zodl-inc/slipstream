@@ -656,7 +656,10 @@ pub(crate) fn fetch_plan(config: &EngineConfig, tor_on: bool, start: u64, end: u
         });
     }
     if tor_on && config.tor_fetch_health {
-        plan.health = Some(crate::fetch::StreamHealth::default());
+        plan.health = Some(crate::fetch::StreamHealth {
+            cut_slow: config.tor_fetch_cut_slow,
+            ..crate::fetch::StreamHealth::default()
+        });
     }
     plan
 }
@@ -4633,9 +4636,10 @@ mod tests {
         assert_eq!(report.scan.blocks, 14_500);
     }
 
-    /// The block download plan follows Tor: six workers and the stream health with Tor on,
-    /// four workers without it; a derated device keeps four; and with the Tor values set
-    /// back, the plan with Tor on is the plan without it.
+    /// The block download plan follows Tor: the stream health with Tor on, for stalled
+    /// streams only by default, and the configured Tor workers (four by default, as without
+    /// Tor); a derated device keeps its workers; and with the stream health off, the plan
+    /// with Tor on is the plan without it.
     #[test]
     fn the_fetch_plan_follows_tor() {
         use crate::ohttp::tests::{example_networks, testnet_gateway};
@@ -4660,20 +4664,34 @@ mod tests {
                 plan.health.is_some(),
             )
         };
+        let cuts_slow = |plan: &FetchPlan| plan.health.is_some_and(|health| health.cut_slow);
 
         let direct = fetch_plan(&gateway, false, 1, 100_000);
         assert_eq!(shape(&direct), (4, 2_000, Some(2), false));
         let over_tor = fetch_plan(&gateway, true, 1, 100_000);
         assert_eq!(
             shape(&over_tor),
-            (6, 2_000, Some(0), true),
-            "six workers, no more with a boost, and the stream health"
+            (4, 2_000, Some(2), true),
+            "the same workers and boost, and the stream health"
         );
+        assert!(!cuts_slow(&over_tor), "stalled streams only");
         assert_eq!(over_tor.split_bytes, direct.split_bytes);
         assert_eq!(
-            over_tor.buffer_bound_bytes(6) - direct.buffer_bound_bytes(4),
-            2 * direct.split_bytes,
-            "two more workers hold two more sub-chunks, and no more ahead budget"
+            over_tor.buffer_bound_bytes(4),
+            direct.buffer_bound_bytes(4),
+            "the same bound on buffered blocks"
+        );
+
+        // More Tor workers when asked for: no boost on top of six, and two more sub-chunks.
+        let mut six = gateway.clone();
+        six.tor_fetch_streams = 6;
+        six.tor_fetch_cut_slow = true;
+        let six = fetch_plan(&six, true, 1, 100_000);
+        assert_eq!(shape(&six), (6, 2_000, Some(0), true));
+        assert!(cuts_slow(&six));
+        assert_eq!(
+            six.buffer_bound_bytes(6) - direct.buffer_bound_bytes(4),
+            2 * direct.split_bytes
         );
 
         let mut tuned = gateway.clone();
@@ -4685,7 +4703,7 @@ mod tests {
         let server = plain("server.invalid", crate::ohttp::OhttpNetworks::default());
         assert_eq!(
             shape(&fetch_plan(&server, true, 1, 100_000)),
-            (6, 10_000, Some(0), true)
+            (4, 10_000, Some(0), true)
         );
 
         // A device with a derated memory budget keeps the workers it had.
@@ -4694,9 +4712,8 @@ mod tests {
             .scaled_for_device_memory(2 * 1024 * 1024 * 1024);
         assert_eq!(fetch_plan(&small, true, 1, 100_000).streams, 4);
 
-        // The Tor values set back: the plan with Tor on is the plan without it.
+        // The stream health off: the plan with Tor on is the plan without it.
         let mut off = gateway.clone();
-        off.tor_fetch_streams = off.fetch_streams;
         off.tor_fetch_health = false;
         assert_eq!(
             shape(&fetch_plan(&off, true, 1, 100_000)),

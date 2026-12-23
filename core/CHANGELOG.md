@@ -106,16 +106,19 @@ workspace.
   and one for a block download worker, which the first worker that connects takes. Each is
   used as the one its user would have opened.
 
-- Block download over Tor. `EngineConfig::tor_fetch_streams` (default 6): with Tor on, the
-  download runs this many workers, each on a circuit of its own, instead of `fetch_streams`
-  (4); a device with a derated memory budget keeps `fetch_streams`, and a boost adds no
-  stream beyond 6. `EngineConfig::tor_chunk_blocks` (default `None`: unchanged) caps the span
-  of one request over Tor.
+- Block download over Tor. `EngineConfig::tor_fetch_streams` (default 4, as `fetch_streams`):
+  the download workers with Tor on, each on a circuit of its own; a device with a derated
+  memory budget keeps `fetch_streams`, and a boost adds no stream beyond 6. More streams are
+  not the default because the streams of a fetch were measured to share one bound: six
+  delivered what four did. `EngineConfig::tor_chunk_blocks` (default `None`: unchanged) caps
+  the span of one request over Tor.
 - Stream health (`fetch::StreamHealth`, `EngineConfig::tor_fetch_health`, default on with
   Tor). The fetch watches every worker's stream once a second. A stream that delivers nothing
   past an adaptive deadline (5 to 20 s, from what the other streams deliver; 10 to 45 s for a
-  request whose answer has not begun) is cut, and so is one under 30 % of the median rate for
-  two 10 s windows in a row. The worker hands on what it received and requests the rest of
+  request whose answer has not begun) is cut. With `EngineConfig::tor_fetch_cut_slow` (default
+  off) so is one under 30 % of the median rate for two 10 s windows in a row; it is off
+  because a stream that is slow beside the others competes for the bound they share, and a
+  fresh circuit gets it no more. The worker hands on what it received and requests the rest of
   its plan chunk from the next height on a fresh connection (over Tor, a fresh circuit): no
   block is fetched twice or skipped, and the release order is unchanged. At most 6 streams
   are cut in a minute. A transaction fetch pool connection whose fetches stay slow (two in a

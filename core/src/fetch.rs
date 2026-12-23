@@ -107,11 +107,17 @@ pub struct FetchPlan {
 ///   of its own: three times the median time the fetch's requests took to begin, between
 ///   `open_min` and `open_max` ([`open_deadline`]). Both are far below the idle timeout
 ///   and the request timeout, which stay as the backstop.
-/// * **Slow.** In windows of [`HEALTH_WINDOW`], each stream's rate while its worker waited
-///   on it is compared with the median of the streams judged in that window. A stream
-///   under `slow_fraction` of the median for `slow_windows` windows in a row is cut. Time
-///   a worker spends holding blocks back (the ahead budget, a busy scanner) is not time
-///   waited on the stream, so a parked worker is never judged slow.
+/// * **Slow** (off by default, `cut_slow`). In windows of [`HEALTH_WINDOW`], each stream's
+///   rate while its worker waited on it is compared with the median of the streams judged in
+///   that window. A stream under `slow_fraction` of the median for `slow_windows` windows in
+///   a row is cut. Time a worker spends holding blocks back (the ahead budget, a busy
+///   scanner) is not time waited on the stream, so a parked worker is never judged slow.
+///
+///   It is off because on phones the streams of one fetch were measured to share one bound
+///   (the guard, or the device's link): four and six streams delivered the same total. A
+///   stream that is slow beside the others is then competing for that bound, not on a bad
+///   circuit, and a fresh circuit gets it no more of it while the cut costs a circuit build
+///   and the bytes in flight. A stream that delivers nothing is another matter, and is cut.
 ///
 /// A cut stream hands on the blocks it received, and its worker requests the rest of the
 /// plan chunk from the next height on a fresh connection: over Tor, a fresh circuit. No
@@ -129,6 +135,8 @@ pub struct StreamHealth {
     pub slow_fraction: f64,
     /// Consecutive slow windows before the stream is cut.
     pub slow_windows: u32,
+    /// Whether a slow stream is cut at all. Default `false`: only a stalled one is.
+    pub cut_slow: bool,
     /// Most streams cut in any minute, stalled and slow ones together.
     pub max_rotations_per_minute: u32,
     /// Bounds of the adaptive deadline of a stream that delivers nothing.
@@ -144,6 +152,7 @@ impl Default for StreamHealth {
         Self {
             slow_fraction: 0.3,
             slow_windows: 2,
+            cut_slow: false,
             max_rotations_per_minute: 6,
             stall_min: Duration::from_secs(5),
             stall_max: Duration::from_secs(20),
@@ -436,7 +445,11 @@ impl HealthMonitor {
             // Too few streams to compare: nobody is judged, and nobody's record grows.
             return cuts;
         };
+        // The median still sets the stall deadline.
         self.median_rate = Some(window_median);
+        if !self.cfg.cut_slow {
+            return cuts;
+        }
         for (index, rate) in rates.iter().enumerate() {
             let slow = rate.is_some_and(|rate| rate < self.cfg.slow_fraction * window_median);
             let Some(worker) = self.workers.get_mut(index) else {
@@ -5745,13 +5758,34 @@ mod tests {
         );
     }
 
-    /// A stream under 30 % of the median for two windows in a row is cut; one slow window is
-    /// not enough, a good window clears the record, and a worker that hardly waited on its
-    /// stream (it was parked) is not judged.
+    /// With the slow test on, a stream under 30 % of the median for two windows in a row is
+    /// cut; one slow window is not enough, a good window clears the record, and a worker that
+    /// hardly waited on its stream (it was parked) is not judged. By default it is off: a
+    /// stream that stays slow beside the others is left alone, since the streams of a fetch
+    /// share one bound and a fresh circuit gets no more of it.
     #[test]
     fn a_slow_stream_rotates_after_two_windows() {
-        let mut monitor = HealthMonitor::new(StreamHealth::default());
         let kib = 1024u64;
+        // By default: one stream at a fifth of the others, window after window, is not cut,
+        // and the median it is compared with still sets the stall deadline.
+        let mut default = HealthMonitor::new(StreamHealth::default());
+        assert!(!default.cfg.cut_slow);
+        for windows in 0..6u64 {
+            let fast = receiving(secs(0), windows * 5000 * kib, secs(windows * 10));
+            let slow = receiving(secs(0), windows * 1000 * kib, secs(windows * 10));
+            assert!(
+                default
+                    .observe(secs(windows * 10), &[fast, fast, fast, slow])
+                    .is_empty()
+            );
+        }
+        assert_eq!(default.counters.rotated, 0);
+        assert!(default.median_rate.is_some());
+
+        let mut monitor = HealthMonitor::new(StreamHealth {
+            cut_slow: true,
+            ..StreamHealth::default()
+        });
         // Three streams at 500 KiB/s, one at `slow` KiB/s, one parked: cumulative samples
         // after `windows` windows of ten seconds.
         let window = |windows: u64, slow_total: u64| {
@@ -5777,7 +5811,10 @@ mod tests {
         assert!(monitor.observe(secs(50), &window(5, 8000)).is_empty());
 
         // With fewer than three streams to compare, nobody is judged.
-        let mut pair = HealthMonitor::new(StreamHealth::default());
+        let mut pair = HealthMonitor::new(StreamHealth {
+            cut_slow: true,
+            ..StreamHealth::default()
+        });
         let two = |windows: u64| {
             [
                 receiving(secs(0), windows * 5000 * kib, secs(windows * 10)),
