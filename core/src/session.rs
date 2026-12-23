@@ -991,7 +991,7 @@ async fn run_session_body(
     });
 
     // The sync is reported complete; what the pass deferred is fetched now.
-    run_deferred_enhancement(
+    let deferred = run_deferred_enhancement(
         &config.engine,
         &reporter.progress,
         tor_conn.as_ref(),
@@ -1002,12 +1002,19 @@ async fn run_session_body(
     .await;
 
     // Returns only when a catch-up pass is stopped for a wallet change; the session ends with it.
-    follow_loop(&config, &reporter, tor_conn.as_ref(), outcome.chain_tip).await;
+    follow_loop(
+        &config,
+        &reporter,
+        tor_conn.as_ref(),
+        outcome.chain_tip,
+        deferred,
+    )
+    .await;
 }
 
-/// Transactions one slice of the deferred enhancement fetches per round at most: at the
-/// default concurrency of 8 a round of a slice is some tens of seconds over Tor, after which
-/// the session looks for a new block.
+/// Transactions whose details one slice of the deferred enhancement fetches at most, over all
+/// the rounds of its run: at the default concurrency of 8 a slice is some tens of seconds over
+/// Tor, after which the session looks for a new block.
 const DEFERRED_SLICE_TXIDS: usize = 256;
 
 /// How the deferred enhancement after a pass ended.
@@ -1016,12 +1023,34 @@ pub(crate) enum DeferredEnd {
     /// Nothing is left queued.
     Complete,
     /// A new block arrived, or the host is stopping the session: the catch-up pass goes first,
-    /// and the rest follows it.
+    /// and the rest follows it. The follow loop probes the tip at once ([`next_probe`]).
     NewBlock,
-    /// A slice fetched nothing that the wallet stored: the rest waits for the next pass.
+    /// A slice stored no transaction and left the queue as long as it was: the rest waits for
+    /// the next pass.
     NoProgress,
-    /// A slice failed: the rest waits for the next pass.
+    /// A slice failed: the rest waits for the next pass. [`DeferredRun::failure`] has the error.
     Failed,
+}
+
+/// When the follow loop probes the tip after a run of the deferred enhancement.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum NextProbe {
+    /// After the wait between probes: a mempool session, or a sleep.
+    AfterWait,
+    /// At once, without that wait.
+    AtOnce,
+}
+
+/// A run that a new block ended is followed by the tip probe at once, so that the catch-up
+/// pass for that block is not held behind a mempool session, which the server would close
+/// only at the block after it. Any other end waits as usual.
+pub(crate) fn next_probe(end: DeferredEnd) -> NextProbe {
+    match end {
+        DeferredEnd::NewBlock => NextProbe::AtOnce,
+        DeferredEnd::Complete | DeferredEnd::NoProgress | DeferredEnd::Failed => {
+            NextProbe::AfterWait
+        }
+    }
 }
 
 /// What the deferred enhancement after a pass did.
@@ -1033,11 +1062,31 @@ pub(crate) struct DeferredRun {
     pub(crate) stats: EnhanceStats,
     /// `Enhancement` requests still queued.
     pub(crate) pending: u64,
+    /// The error of the slice that failed ([`DeferredEnd::Failed`]).
+    pub(crate) failure: Option<SlipstreamError>,
+}
+
+impl DeferredRun {
+    /// A run that had nothing to do.
+    fn nothing(pending: u64) -> Self {
+        Self {
+            end: DeferredEnd::Complete,
+            slices: 0,
+            stats: EnhanceStats::default(),
+            pending,
+            failure: None,
+        }
+    }
 }
 
 /// Runs slices of the deferred enhancement until none of the `pending` requests is left, a
-/// slice fails or stores nothing, or `new_block` reports one after a slice. `pending_now` is
+/// slice fails or makes no progress, or `new_block` reports one after a slice. `pending_now` is
 /// told the queue length after every slice.
+///
+/// Progress is a stored transaction or a shorter queue (a transaction the server does not know
+/// leaves the queue without being stored). A status answer is not: the wallet asks for the
+/// status of an unmined transaction again in every round, so it would keep a slice that
+/// fetches nothing running back to back.
 pub(crate) async fn drain_deferred<S, SFut, B, BFut>(
     pending: u64,
     mut slice: S,
@@ -1050,25 +1099,20 @@ where
     B: FnMut() -> BFut,
     BFut: std::future::Future<Output = bool>,
 {
-    let mut run = DeferredRun {
-        end: DeferredEnd::Complete,
-        slices: 0,
-        stats: EnhanceStats::default(),
-        pending,
-    };
+    let mut run = DeferredRun::nothing(pending);
     while run.pending > 0 {
         let stats = match slice().await {
             Ok(stats) => stats,
             Err(err) => {
                 tracing::warn!(%err, "deferred enhancement failed — the rest waits for the next pass");
                 run.end = DeferredEnd::Failed;
+                run.failure = Some(err);
                 break;
             }
         };
         run.slices += 1;
         run.stats.merge(&stats);
-        let progressed =
-            stats.txs_stored + stats.statuses_set > 0 || stats.enhancements_pending < run.pending;
+        let progressed = stats.txs_stored > 0 || stats.enhancements_pending < run.pending;
         run.pending = stats.enhancements_pending;
         pending_now(run.pending);
         if run.pending == 0 {
@@ -1090,8 +1134,9 @@ where
 /// after the pass was reported complete: `pending` requests, in slices
 /// ([`drain_deferred`]), until the queue is empty or the chain moves past `tip`. The state stays
 /// as the pass left it; `Progress::deferred_enhancements` counts down, and
-/// `Progress::deferred_enhancing` is set meanwhile. A failure is logged and never surfaces: the
-/// next pass leaves the same requests queued, and they are fetched after it.
+/// `Progress::deferred_enhancing` is set meanwhile. A failure is logged and returned with the
+/// run: the requests stay queued and are fetched after a later probe or pass, and the follow
+/// loop counts a server that cannot be reached ([`after_deferred`]).
 ///
 /// `scan_complete` is how long the pass took, when this follows it directly, for the log.
 async fn run_deferred_enhancement(
@@ -1101,10 +1146,10 @@ async fn run_deferred_enhancement(
     tip: u64,
     pending: u64,
     scan_complete: Option<Duration>,
-) {
+) -> DeferredRun {
     progress.set_deferred_enhancements(pending);
     if pending == 0 || !cfg.defer_display_enhancement_enabled(tor.is_some()) {
-        return;
+        return DeferredRun::nothing(pending);
     }
     // Cleared when this returns, and when the host aborts the session in the middle of it.
     struct Enhancing<'a>(&'a Progress);
@@ -1121,7 +1166,8 @@ async fn run_deferred_enhancement(
         || enhance_deferred(cfg, Some(progress.clone()), tor, DEFERRED_SLICE_TXIDS),
         || async {
             // A host that is stopping the session is not kept waiting for the rest either. An
-            // unreachable server ends the run through the slice that fails on it.
+            // unreachable server ends the run through the slice that fails on it: a slice ends
+            // once a few transaction fetches in a row have failed.
             progress.stop_requested()
                 || matches!(probe_tip(cfg, tor).await, Ok(observed) if should_resync(tip, observed))
         },
@@ -1149,6 +1195,29 @@ async fn run_deferred_enhancement(
             .map(|pass| (pass + background).as_secs_f64()),
         "deferred enhancement"
     );
+    run
+}
+
+/// What the follow loop does with a run of the deferred enhancement: a run that failed because
+/// the server could not be reached counts like a failed catch-up pass, so that an outage
+/// during it is reported (`Idle`, then `Error(3)`) instead of read as `Done`. Returns when to
+/// probe the tip next ([`next_probe`]).
+fn after_deferred(
+    run: &DeferredRun,
+    failures: &mut FollowFailures,
+    reporter: &SessionReporter,
+    last_tip: u64,
+) -> NextProbe {
+    match &run.failure {
+        Some(err) if err.counts_as_unreachable() => {
+            report_catch_up_failure(err, failures, reporter, last_tip);
+        }
+        Some(_) => {}
+        // Slices that ran and did not fail reached the server.
+        None if run.slices > 0 => failures.catchup_ok(),
+        None => {}
+    }
+    next_probe(run.end)
 }
 
 /// Follow-loop failure counts, kept apart so a good tip probe cannot clear failing catch-ups.
@@ -1233,9 +1302,14 @@ async fn follow_loop(
     reporter: &SessionReporter,
     tor_conn: Option<&TorConn>,
     initial_tip: u64,
+    initial_deferred: DeferredRun,
 ) {
     let mut last_tip = initial_tip;
     let mut failures = FollowFailures::default();
+    // When to probe the tip: after the wait, or at once when a new block ended the deferred
+    // enhancement that ran last.
+    let mut probe = after_deferred(&initial_deferred, &mut failures, reporter, last_tip);
+    drop(initial_deferred);
     // T8.2 mempool monitoring state (per-session). Non-fatal: a persistently failing
     // stream turns mempool off and the loop keeps tip-polling; the gate tries it again
     // after a back-off (`MempoolGate`). `seen_txids` persists across reconnects — and
@@ -1251,7 +1325,9 @@ async fn follow_loop(
         // bounds the iteration cadence. Mempool failure is NON-FATAL (D6).
         // While an outage is declared the session is skipped, so the next probe comes after
         // one jitter sleep and recovery is not held back by a mempool session.
-        if failures.total() < FOLLOW_OFFLINE_AFTER && mempool.should_try(Instant::now()) {
+        if std::mem::replace(&mut probe, NextProbe::AfterWait) == NextProbe::AtOnce {
+            tracing::debug!(last_tip, "follow: probing the tip at once");
+        } else if failures.total() < FOLLOW_OFFLINE_AFTER && mempool.should_try(Instant::now()) {
             let idle = crate::mempool::mempool_session_idle(&config.engine.network, last_tip);
             match crate::mempool::run_session(
                 &config.engine,
@@ -1406,7 +1482,7 @@ async fn follow_loop(
             // The wallet is at the server tip: synced, whatever an earlier outage reported.
             reporter.set_state(SyncState::Done);
             // What a new block interrupted, or an earlier failure left, goes on here.
-            run_deferred_enhancement(
+            let deferred = run_deferred_enhancement(
                 &config.engine,
                 &reporter.progress,
                 tor_conn,
@@ -1415,6 +1491,7 @@ async fn follow_loop(
                 None,
             )
             .await;
+            probe = after_deferred(&deferred, &mut failures, reporter, last_tip);
             continue;
         }
 
@@ -1437,7 +1514,7 @@ async fn follow_loop(
                     tag: 3,
                     value: o.enhance.txs_stored,
                 });
-                run_deferred_enhancement(
+                let deferred = run_deferred_enhancement(
                     &config.engine,
                     &reporter.progress,
                     tor_conn,
@@ -1446,6 +1523,7 @@ async fn follow_loop(
                     Some(o.elapsed),
                 )
                 .await;
+                probe = after_deferred(&deferred, &mut failures, reporter, last_tip);
             }
             Err(err) => match catch_up_failure(&err) {
                 // The host stopped the catch-up pass for a wallet change: end the session,
@@ -1478,7 +1556,6 @@ mod tests {
     use crate::error::SlipstreamError;
     use crate::error::{SqliteLock, WalletBusy};
 
-    /// A busy wallet error, as `SlipstreamError::wallet` builds it from `SQLITE_BUSY_SNAPSHOT`.
     /// The stats of a slice that stored `stored` transactions and left `pending` queued.
     fn slice_stats(stored: u64, pending: u64) -> EnhanceStats {
         EnhanceStats {
@@ -1568,8 +1645,133 @@ mod tests {
         let (run, _) = drained(600, vec![Ok(slice_stats(0, 600))], &[]).await;
         assert_eq!(run.end, DeferredEnd::NoProgress);
         assert_eq!((run.slices, run.pending), (1, 600));
+        assert!(run.failure.is_none());
     }
 
+    /// A failed slice ends the run with its error, for the follow loop to count.
+    #[tokio::test]
+    async fn a_failed_slice_ends_the_run_with_its_error() {
+        let (run, _) = drained(
+            600,
+            vec![Err(SlipstreamError::Transport(
+                "no server in this test".into(),
+            ))],
+            &[],
+        )
+        .await;
+        assert_eq!(run.end, DeferredEnd::Failed);
+        assert!(matches!(run.failure, Some(SlipstreamError::Transport(_))));
+    }
+
+    /// A status answer is not progress. The wallet asks for the status of an unmined
+    /// transaction again in every round, so a slice that sets a status, stores nothing and
+    /// leaves the queue as it was ends the run: the next slice does not start at once.
+    #[tokio::test]
+    async fn a_status_answer_does_not_keep_the_slices_running() {
+        let status_only = EnhanceStats {
+            statuses_set: 1,
+            ..slice_stats(0, 600)
+        };
+        let (run, _) = drained(600, vec![Ok(status_only)], &[]).await;
+        assert_eq!(run.end, DeferredEnd::NoProgress);
+        assert_eq!((run.slices, run.pending), (1, 600));
+
+        // A transaction the server does not know leaves the queue without being stored: that
+        // is progress, and the next slice runs.
+        let (run, _) = drained(
+            600,
+            vec![Ok(slice_stats(0, 599)), Ok(slice_stats(0, 599))],
+            &[],
+        )
+        .await;
+        assert_eq!(run.end, DeferredEnd::NoProgress);
+        assert_eq!(run.slices, 2);
+    }
+
+    /// Only a new block makes the follow loop probe the tip at once: the catch-up pass for it
+    /// is not held behind a mempool session.
+    #[test]
+    fn a_new_block_is_probed_at_once() {
+        assert_eq!(next_probe(DeferredEnd::NewBlock), NextProbe::AtOnce);
+        for end in [
+            DeferredEnd::Complete,
+            DeferredEnd::NoProgress,
+            DeferredEnd::Failed,
+        ] {
+            assert_eq!(next_probe(end), NextProbe::AfterWait, "{end:?}");
+        }
+    }
+
+    /// A run of the deferred enhancement with `end`, `slices` slices and `failure`.
+    fn deferred_run(
+        end: DeferredEnd,
+        slices: u32,
+        failure: Option<SlipstreamError>,
+    ) -> DeferredRun {
+        DeferredRun {
+            end,
+            slices,
+            failure,
+            ..DeferredRun::nothing(600)
+        }
+    }
+
+    /// A deferred enhancement that fails because the server cannot be reached counts like a
+    /// failed catch-up pass: the state leaves `Done` and reaches `Error(3)`, so that the host
+    /// can switch servers. A failure of another kind, and a run that did nothing, change
+    /// nothing; a run that reached the server clears the count.
+    #[test]
+    fn an_unreachable_server_during_the_deferred_enhancement_is_reported() {
+        let reporter = reporter();
+        reporter.set_state(SyncState::Done);
+        let mut failures = FollowFailures::default();
+        let unreachable = || {
+            deferred_run(
+                DeferredEnd::Failed,
+                0,
+                Some(SlipstreamError::Transport("offline".into())),
+            )
+        };
+        for failed in 1..ENDPOINT_UNREACHABLE_THRESHOLD {
+            let probe = after_deferred(&unreachable(), &mut failures, &reporter, 1);
+            assert_eq!(probe, NextProbe::AfterWait);
+            assert_eq!(*reporter.state.lock().unwrap(), follow_state(failed));
+        }
+        after_deferred(&unreachable(), &mut failures, &reporter, 1);
+        assert_eq!(*reporter.state.lock().unwrap(), SyncState::Error(3));
+
+        // Not the server: nothing is counted.
+        let mut failures = FollowFailures::default();
+        let local = deferred_run(
+            DeferredEnd::Failed,
+            0,
+            Some(SlipstreamError::Wallet("database is locked".into())),
+        );
+        after_deferred(&local, &mut failures, &reporter, 1);
+        assert_eq!(failures.total(), 0);
+
+        // A run that reached the server clears what an earlier one counted; one that had
+        // nothing to do does not.
+        after_deferred(&unreachable(), &mut failures, &reporter, 1);
+        assert_eq!(failures.total(), 1);
+        after_deferred(
+            &deferred_run(DeferredEnd::Complete, 0, None),
+            &mut failures,
+            &reporter,
+            1,
+        );
+        assert_eq!(failures.total(), 1);
+        let probe = after_deferred(
+            &deferred_run(DeferredEnd::NewBlock, 1, None),
+            &mut failures,
+            &reporter,
+            1,
+        );
+        assert_eq!(failures.total(), 0);
+        assert_eq!(probe, NextProbe::AtOnce);
+    }
+
+    /// A busy wallet error, as `SlipstreamError::wallet` builds it from `SQLITE_BUSY_SNAPSHOT`.
     fn wallet_busy(message: &str) -> SlipstreamError {
         SlipstreamError::WalletBusy(WalletBusy::new(SqliteLock::Busy, message.into()))
     }

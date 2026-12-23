@@ -461,17 +461,36 @@ pub(crate) struct EnhanceOptions {
     /// asked for.
     pub(crate) wide_spend_search: bool,
     /// With Tor on and an OHTTP gateway: the transaction fetches share a pool of this many
-    /// isolated connections (`EngineConfig::tor_tx_fetch_pool_size`). `None`: a circuit each.
+    /// isolated connections (`EngineConfig::tor_tx_fetch_circuits`). `None`: a circuit each.
     pub(crate) tx_pool_size: Option<usize>,
     /// Transaction fetches in flight at once (`EngineConfig::enhance_fetch_concurrency`).
     pub(crate) fetch_concurrency: usize,
     /// Leave the `Enhancement` requests that only complete what is displayed for a later run
     /// (`EngineConfig::defer_display_enhancement`): see [`defers_enhancement`].
     pub(crate) defer_display: bool,
-    /// Most transaction fetches per round: a run of the deferred enhancement is a slice, so
-    /// that the session can let a new block through between slices.
-    pub(crate) max_txids_per_round: Option<usize>,
+    /// A run of the deferred enhancement is a slice, so that the session can let a new block
+    /// through between slices: its limits. `None`: a run of a sync pass, with none.
+    pub(crate) slice: Option<SliceLimits>,
 }
+
+/// The limits of one slice of the deferred enhancement.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SliceLimits {
+    /// Most `Enhancement` requests the run fetches, over all its rounds. Once they are spent,
+    /// the run's later rounds serve what those fetches made the wallet ask for (the spend
+    /// searches of the outputs they stored, status requests) and leave the other queued
+    /// `Enhancement` requests for the next slice.
+    pub(crate) max_enhancements: usize,
+    /// Transaction fetches in a row that fail all their retries before the run ends with the
+    /// last failure, so that a server that cannot be reached ends the slice instead of being
+    /// tried for every queued transaction.
+    pub(crate) max_failures_in_a_row: usize,
+}
+
+/// [`SliceLimits::max_failures_in_a_row`] of the deferred enhancement: each failed fetch has
+/// made `1 + MAX_TXID_RETRIES` attempts, so 4 in a row are 16 failed attempts with none
+/// answered in between.
+pub(crate) const DEFERRED_MAX_TXID_FAILURES_IN_A_ROW: usize = 4;
 
 impl EnhanceOptions {
     /// Every request served during the run, window by window, a circuit per transaction fetch:
@@ -481,23 +500,23 @@ impl EnhanceOptions {
         tx_pool_size: None,
         fetch_concurrency: ENHANCE_FETCH_CONCURRENCY,
         defer_display: false,
-        max_txids_per_round: None,
+        slice: None,
     };
 
     /// The options of the enhancement runs of a sync pass under `config`, with Tor on or off.
     pub(crate) fn for_pass(config: &crate::config::EngineConfig, tor_on: bool) -> Self {
         Self {
             wide_spend_search: config.wide_spend_search_enabled(tor_on),
-            tx_pool_size: (!config.tor_tx_fetch_isolated).then_some(config.tor_tx_fetch_pool_size),
+            tx_pool_size: config.tor_tx_fetch_pool_size(),
             fetch_concurrency: config.enhance_fetch_concurrency,
             defer_display: config.defer_display_enhancement_enabled(tor_on),
-            max_txids_per_round: None,
+            slice: None,
         }
     }
 
     /// The options of one slice of the deferred enhancement after a pass: as
-    /// [`Self::for_pass`], but nothing is deferred, and a round fetches `max_txids`
-    /// transactions at most.
+    /// [`Self::for_pass`], but nothing is deferred, and the run fetches the details of
+    /// `max_txids` transactions at most ([`SliceLimits`]).
     pub(crate) fn for_deferred(
         config: &crate::config::EngineConfig,
         tor_on: bool,
@@ -505,7 +524,10 @@ impl EnhanceOptions {
     ) -> Self {
         Self {
             defer_display: false,
-            max_txids_per_round: Some(max_txids),
+            slice: Some(SliceLimits {
+                max_enhancements: max_txids,
+                max_failures_in_a_row: DEFERRED_MAX_TXID_FAILURES_IN_A_ROW,
+            }),
             ..Self::for_pass(config, tor_on)
         }
     }
@@ -1037,6 +1059,10 @@ where
     // asked again in the run's later rounds.
     let mut addresses_asked: HashSet<String> = HashSet::new();
     let mut addresses_failed: HashSet<String> = HashSet::new();
+    // A slice: the `Enhancement` requests it may still fetch, and the transaction fetches that
+    // failed in a row.
+    let mut enhancements_left = options.slice.map(|slice| slice.max_enhancements);
+    let mut txid_failures_in_a_row: usize = 0;
 
     loop {
         let scope = round_scope(round);
@@ -1090,16 +1116,19 @@ where
                 TransactionDataRequest::Enhancement(txid) if defer => {
                     deferred.insert(txid);
                 }
-                TransactionDataRequest::Enhancement(txid) => {
-                    txid_reqs.push((txid, true));
-                }
+                TransactionDataRequest::Enhancement(txid) => match enhancements_left.as_mut() {
+                    // The slice has fetched its share: left queued for the next one.
+                    Some(0) => {}
+                    Some(left) => {
+                        *left -= 1;
+                        txid_reqs.push((txid, true));
+                    }
+                    None => txid_reqs.push((txid, true)),
+                },
                 TransactionDataRequest::TransactionsInvolvingAddress(tia) => {
                     address_reqs.push(tia);
                 }
             }
-        }
-        if let Some(most) = options.max_txids_per_round {
-            txid_reqs.truncate(most);
         }
 
         if !txid_reqs.is_empty() {
@@ -1160,10 +1189,21 @@ where
                 &mut stats,
                 progress.as_deref(),
             ) {
-                Ok(()) => {}
+                Ok(()) => txid_failures_in_a_row = 0,
                 Err(e) if e.is_transient() => {
                     // Transient error after all retries: leave un-enhanced, log it.
                     // The wallet DB keeps the request queued, so the next pass retries.
+                    txid_failures_in_a_row += 1;
+                    if let Some(slice) = options.slice
+                        && txid_failures_in_a_row >= slice.max_failures_in_a_row
+                    {
+                        warn!(
+                            failures_in_a_row = txid_failures_in_a_row,
+                            %e,
+                            "transaction fetches keep failing — ending the run"
+                        );
+                        return Err(e);
+                    }
                     failed_txids.push((txid, want_enhance, e));
                 }
                 Err(e) => {
@@ -1350,7 +1390,7 @@ where
 
     stats.addresses = addresses_asked.len() as u64;
     stats.enhancements_deferred = deferred.len() as u64;
-    if options.defer_display || options.max_txids_per_round.is_some() {
+    if options.defer_display || options.slice.is_some() {
         // The deferred queue: what the run after the pass, or its next slice, has to fetch.
         stats.enhancements_pending = session
             .db_mut()
@@ -5645,13 +5685,13 @@ mod tests {
         assert_eq!(with_tor.tx_pool_size, Some(4));
         assert_eq!(with_tor.fetch_concurrency, 8);
         assert!(with_tor.defer_display && with_tor.wide_spend_search);
-        assert_eq!(with_tor.max_txids_per_round, None);
+        assert_eq!(with_tor.slice, None);
         let without_tor = EnhanceOptions::for_pass(&config, false);
         assert!(!without_tor.defer_display && !without_tor.wide_spend_search);
 
-        config.tor_tx_fetch_isolated = true;
+        config.tor_tx_fetch_circuits = crate::config::TxFetchCircuits::PerFetch;
         config.enhance_fetch_concurrency = 16;
-        config.defer_display_enhancement = Some(false);
+        config.defer_display_enhancement = crate::config::DeferDisplayEnhancement::Never;
         config.spend_search_range = crate::config::SpendSearchRange::Windows;
         // The flags off: every request served during the run, a circuit per fetch.
         assert_eq!(
@@ -5662,10 +5702,16 @@ mod tests {
             }
         );
 
-        config.defer_display_enhancement = None;
+        config.defer_display_enhancement = crate::config::DeferDisplayEnhancement::FollowTor;
         let slice = EnhanceOptions::for_deferred(&config, true, 256);
         assert!(!slice.defer_display);
-        assert_eq!(slice.max_txids_per_round, Some(256));
+        assert_eq!(
+            slice.slice,
+            Some(SliceLimits {
+                max_enhancements: 256,
+                max_failures_in_a_row: DEFERRED_MAX_TXID_FAILURES_IN_A_ROW,
+            })
+        );
     }
 
     /// With the deferral, a run of the scan leaves the requests for transaction details queued
@@ -5721,22 +5767,93 @@ mod tests {
         assert_eq!(connects.get(), 0, "deferred requests open no connection");
         assert_eq!(again.enhancements_deferred, 3);
 
-        // After the pass: a slice of two transactions per round.
+        // After the pass: slices of two transactions. The limit is for the whole run, not for
+        // each of its rounds: the first slice fetches two and leaves one queued.
         let (server, _) = transactions_server(1..=3).await;
         let pool = FixtureTxPool::new(1, &[], vec![Ok(server)]);
-        let after = pooled_pass(
+        let slice = EnhanceOptions {
+            slice: Some(SliceLimits {
+                max_enhancements: 2,
+                max_failures_in_a_row: DEFERRED_MAX_TXID_FAILURES_IN_A_ROW,
+            }),
+            ..EnhanceOptions::PLAIN
+        };
+        let first = pooled_pass(&mut session, &pool, slice).await;
+        assert_eq!(
+            first.txs_stored, 2,
+            "two transactions in the slice, not per round"
+        );
+        assert_eq!(
+            first.enhancements_pending, 1,
+            "one is left for the next slice"
+        );
+        let second = pooled_pass(&mut session, &pool, slice).await;
+        assert_eq!(second.txs_stored, 1, "the deferred details are fetched");
+        assert_eq!(second.enhancements_deferred, 0);
+        assert_eq!(second.enhancements_pending, 0, "the queue is empty");
+    }
+
+    /// A slice whose transaction fetches keep failing ends with the failure after
+    /// [`SliceLimits::max_failures_in_a_row`] of them, instead of trying every queued
+    /// transaction: the session can then look at the server. A run of a pass has no such limit.
+    #[tokio::test(start_paused = true)]
+    async fn a_slice_ends_when_its_fetches_keep_failing() {
+        let no_circuit = || Err(SlipstreamError::Transport("no circuit in this test".into()));
+        let attempts = 1 + MAX_TXID_RETRIES as usize;
+
+        // Six queued, one at a time: the slice stops after the second, with no connect left
+        // for a third (the fixture has a server for 2 x 4 connects only).
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut session = wallet_with_enhancements(&dir, 6);
+        let pool = FixtureTxPool::new(1, &[], (0..2 * attempts).map(|_| no_circuit()).collect());
+        let own_connects = std::cell::Cell::new(0u32);
+        let ended = run_enhancement_pass_over(
+            &mut session,
+            &mut no_server(&own_connects),
+            &mut Advertises::new(PqTransparentSupport::Unsupported),
+            &StoppedClock(SystemTime::now()),
+            crate::network::SlipstreamNetwork::MAIN,
+            None,
+            &mut HashSet::new(),
+            &mut None,
+            None,
+            EnhanceOptions {
+                fetch_concurrency: 1,
+                slice: Some(SliceLimits {
+                    max_enhancements: 256,
+                    max_failures_in_a_row: 2,
+                }),
+                ..EnhanceOptions::PLAIN
+            },
+            None::<&mut FixtureConnections>,
+            Some(TxConnections::Fixture(pool.clone())),
+        )
+        .await;
+        assert!(
+            matches!(ended, Err(SlipstreamError::Transport(_))),
+            "the slice ends with the failure: {ended:?}"
+        );
+        assert_eq!(pool.opened(), 2 * attempts);
+
+        // The same in a run of a pass: every transaction is tried, and the run succeeds.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut session = wallet_with_enhancements(&dir, 3);
+        // Three rounds over the three transactions.
+        let pool = FixtureTxPool::new(
+            1,
+            &[],
+            (0..3 * 3 * attempts).map(|_| no_circuit()).collect(),
+        );
+        let stats = pooled_pass(
             &mut session,
             &pool,
             EnhanceOptions {
-                max_txids_per_round: Some(2),
+                fetch_concurrency: 1,
                 ..EnhanceOptions::PLAIN
             },
         )
         .await;
-        assert_eq!(after.txs_stored, 3, "the deferred details are fetched");
-        assert!(after.rounds >= 2, "two transactions a round at most");
-        assert_eq!(after.enhancements_deferred, 0);
-        assert_eq!(after.enhancements_pending, 0, "the queue is empty");
+        assert_eq!(stats.txid_failures, 9);
     }
 
     /// Whether the wallet holds a transparent output no mined transaction spends.

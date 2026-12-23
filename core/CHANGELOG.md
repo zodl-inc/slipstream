@@ -38,21 +38,33 @@ workspace.
   the new fields of `pass network split`), and every enhancement run logs its own at debug level
   (`enhancement run`). The lines carry counts and durations only.
 
-- Transaction fetch pool. `EngineConfig::tor_tx_fetch_pool_size` (default 4, 1 to 16): with Tor
-  on and an OHTTP gateway, the transaction fetches of enhancement (`GetTransaction`, for a
-  transaction's details or its status) share a pool of that many isolated connections. Each has
-  a circuit of its own and keeps its OHTTP client and channel; a fetch goes over one picked at
-  random, and a connection is replaced after a failed fetch or after 10 minutes. Address
-  history requests never use the pool. `EngineConfig::tor_tx_fetch_isolated` (default `false`)
+- Transaction fetch pool. `EngineConfig::tor_tx_fetch_circuits` (`TxFetchCircuits::Pool(4)` by
+  default, 1 to 16): with Tor on and an OHTTP gateway, the transaction fetches of enhancement
+  (`GetTransaction`, for a transaction's details or its status) share a pool of that many
+  isolated connections. Each has a circuit of its own and keeps its OHTTP client and channel; a
+  fetch goes over one picked at random, and a connection is replaced after a failed fetch or
+  after 10 minutes. Address history requests never use the pool. `TxFetchCircuits::PerFetch`
   gives every fetch a circuit of its own, as before; a server reached directly over Tor always
   gets that. `EngineConfig::enhance_fetch_concurrency` (default 8, 1 to 16) sets how many
   fetches are in flight at once.
-- Deferred enhancement. `EngineConfig::defer_display_enhancement` (`None` by default: on with
-  Tor on, off with Tor off) and `EngineConfig::defer_display_enhancement_enabled`. When it is
-  on, the enhancement runs of a pass leave the `Enhancement` requests queued, so the pass ends
-  when the scan does, and the session fetches them after it has reported the pass complete
-  (`engine::enhance_deferred`, 256 transactions per round, yielding to a new block between
-  slices). They are deferred only while the wallet holds no transparent output that a mined
+- Deferred enhancement. `EngineConfig::defer_display_enhancement`
+  (`DeferDisplayEnhancement::FollowTor` by default: on with Tor on, off with Tor off; `Always`
+  and `Never` set it whatever Tor is) and `EngineConfig::defer_display_enhancement_enabled`.
+  When it is on, the enhancement runs of a pass leave the `Enhancement` requests queued, so the
+  pass ends when the scan does, and the session fetches them after it has reported the pass
+  complete (`engine::enhance_deferred`), in slices:
+  - A slice fetches the details of 256 transactions at most, over all its rounds; its later
+    rounds serve what those made the wallet ask for (the spend searches of the outputs they
+    stored), so that search runs in the same slice.
+  - After a slice the session looks for a new block. With one, it probes the tip at once and
+    runs the catch-up pass before the next slice.
+  - A slice ends with the failure once 4 transaction fetches in a row have failed all their
+    retries. When the server could not be reached, the session counts it like a failed
+    catch-up pass (`Idle`, then `Error(3)`).
+  - A slice that stores no transaction and leaves the queue as long as it was ends the run
+    until the next probe; a status answer does not count as progress.
+
+  They are deferred only while the wallet holds no transparent output that a mined
   transaction has not spent (`WalletSession::has_unspent_transparent_outputs`): with one, a
   transaction's details can record its spend, and are fetched during the pass as before.
   `GetStatus` requests and address history requests are never deferred.

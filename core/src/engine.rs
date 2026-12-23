@@ -103,7 +103,7 @@ fn format_utc(unix_secs: u64) -> String {
 
 /// One slice of the enhancement a pass deferred (`EngineConfig::defer_display_enhancement`):
 /// an enhancement run of its own, after the pass, that fetches the transaction details the
-/// scan left queued, `max_txids` transactions per round at most, and serves whatever else the
+/// scan left queued, `max_txids` transactions at most over all its rounds, and serves whatever else the
 /// wallet asks for meanwhile. Nothing is deferred here. With Tor on the fetches go over the
 /// transaction fetch pool, and its first request opens the run's connections.
 ///

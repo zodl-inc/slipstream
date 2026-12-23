@@ -98,7 +98,9 @@ pub mod darkside;
 #[path = "grpc_generated/darkside.rs"]
 pub mod darkside_generated;
 
-pub use config::{Endpoint, EngineConfig, SpendSearchRange};
+pub use config::{
+    DeferDisplayEnhancement, Endpoint, EngineConfig, SpendSearchRange, TxFetchCircuits,
+};
 pub use error::SlipstreamError;
 pub use events::{Bound, Event, Progress, ProgressArc, Snapshot, SyncMode};
 pub use network::{CustomActivations, SlipstreamNetwork};
