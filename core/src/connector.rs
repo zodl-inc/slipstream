@@ -175,10 +175,110 @@ const TOR_GRPC_REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 const TOR_GRPC_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(30);
 const TOR_GRPC_KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(20);
 
+/// The per-attempt timeout of a Tor connect: `ohttp_per_attempt` to an OHTTP gateway,
+/// [`TOR_CONNECT_TIMEOUT`] to any other host.
+fn per_attempt_timeout(is_ohttp_gateway: bool, ohttp_per_attempt: Duration) -> Duration {
+    if is_ohttp_gateway {
+        ohttp_per_attempt
+    } else {
+        TOR_CONNECT_TIMEOUT
+    }
+}
+
 /// One [`TorConn`] shared connection: the connection, the OHTTP configuration of its host it was
 /// opened under ([`ConfigurationKey`]; `None` for a host that was a plain server) and when it was
 /// opened.
 type SharedConnection = (TrackedConnection, Option<ConfigurationKey>, Instant);
+
+/// Most per-address connections a [`TorConn`] keeps at once; the oldest goes first.
+#[cfg(feature = "zcash_client_sqlite")]
+const ADDRESS_CONNECTIONS_MAX: usize = 16;
+
+/// Whether a connection handed out for a request was opened for it or was open already.
+#[cfg(feature = "zcash_client_sqlite")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ConnectionUse {
+    /// Opened for this request.
+    Opened,
+    /// Opened by an earlier request and kept.
+    Reused,
+}
+
+/// The isolated connections that carry the history requests of one transparent address each,
+/// kept so that the requests of an address share one circuit instead of building one each.
+///
+/// A connection is reused only for the address it was opened for, under the OHTTP configuration
+/// it was opened under, and while it is younger than [`SHARED_CONN_MAX_AGE`]. Two addresses never
+/// share one, and nothing else is sent over one, so the relay and the server can link only
+/// requests that name the same address, which their content links already.
+#[cfg(feature = "zcash_client_sqlite")]
+#[derive(Clone, Default)]
+pub(crate) struct AddressConnections {
+    /// By endpoint and address ([`Self::key`]).
+    open: Arc<std::sync::Mutex<HashMap<String, SharedConnection>>>,
+}
+
+#[cfg(feature = "zcash_client_sqlite")]
+impl AddressConnections {
+    fn key(endpoint: &Endpoint, address: &str) -> String {
+        format!("{}:{}/{address}", endpoint.host, endpoint.port)
+    }
+
+    /// The connection kept for `address` at `endpoint`, or the one `open` opens, kept from
+    /// `now` on. `now` is the caller's reading of the clock: a connection is reused while it is
+    /// younger than [`SHARED_CONN_MAX_AGE`] at `now`.
+    pub(crate) async fn get_or_open<F, Fut>(
+        &self,
+        networks: &OhttpNetworks,
+        endpoint: &Endpoint,
+        address: &str,
+        now: Instant,
+        open: F,
+    ) -> Result<(TrackedConnection, ConnectionUse), SlipstreamError>
+    where
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = Result<TrackedConnection, SlipstreamError>>,
+    {
+        let key = Self::key(endpoint, address);
+        let configuration = ConfigurationKey::of(networks, &endpoint.host);
+        {
+            let kept = self.open.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((connection, opened_under, opened)) = kept.get(&key)
+                && *opened_under == configuration
+                && now.saturating_duration_since(*opened) < SHARED_CONN_MAX_AGE
+            {
+                return Ok((connection.clone(), ConnectionUse::Reused));
+            }
+        }
+        let connection = open().await?;
+        let mut kept = self.open.lock().unwrap_or_else(|e| e.into_inner());
+        kept.remove(&key);
+        kept.retain(|_, (_, _, opened)| {
+            now.saturating_duration_since(*opened) < SHARED_CONN_MAX_AGE
+        });
+        while kept.len() >= ADDRESS_CONNECTIONS_MAX {
+            let Some(oldest) = kept
+                .iter()
+                .min_by_key(|(_, (_, _, opened))| *opened)
+                .map(|(key, _)| key.clone())
+            else {
+                break;
+            };
+            kept.remove(&oldest);
+        }
+        kept.insert(key, (connection.clone(), configuration, now));
+        Ok((connection, ConnectionUse::Opened))
+    }
+
+    /// Drops the connection kept for `address` at `endpoint`, after a request on it failed: the
+    /// next one for the address opens a fresh connection, on a fresh circuit.
+    pub(crate) fn forget(&self, endpoint: &Endpoint, address: &str) {
+        self.open
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&Self::key(endpoint, address));
+    }
+}
 
 /// A bootstrapped arti Tor client, owned by the engine and driven on its own runtime.
 #[derive(Clone)]
@@ -189,6 +289,10 @@ pub struct TorConn {
     /// clone may serve a later session under another OHTTP configuration, so each is kept with
     /// the configuration it was opened under.
     shared: Arc<std::sync::Mutex<HashMap<String, SharedConnection>>>,
+    /// The isolated connections of the address history requests, one per address. Clones share
+    /// them, like `shared`.
+    #[cfg(feature = "zcash_client_sqlite")]
+    address_connections: AddressConnections,
 }
 
 impl TorConn {
@@ -238,6 +342,8 @@ impl TorConn {
             client,
             client_trace_prefix,
             shared: Arc::default(),
+            #[cfg(feature = "zcash_client_sqlite")]
+            address_connections: AddressConnections::default(),
         })
     }
 
@@ -255,6 +361,8 @@ impl TorConn {
             client,
             client_trace_prefix,
             shared: Arc::default(),
+            #[cfg(feature = "zcash_client_sqlite")]
+            address_connections: AddressConnections::default(),
         }
     }
 
@@ -301,6 +409,51 @@ impl TorConn {
         self.connect(networks, TorMode::Isolated, endpoint).await
     }
 
+    /// The isolated connection that carries the history requests of `address`, and whether it
+    /// was opened for this call or open already: one connection (circuit, OHTTP client and channel) per address, reused
+    /// by the address's later requests ([`AddressConnections`]) and never by anything else. A
+    /// new one is opened as [`Self::connect_isolated_for_request`] opens one.
+    #[cfg(feature = "zcash_client_sqlite")]
+    pub(crate) async fn connect_for_address(
+        &self,
+        networks: &OhttpNetworks,
+        endpoint: &Endpoint,
+        address: &str,
+    ) -> Result<(TrackedConnection, ConnectionUse), SlipstreamError> {
+        self.address_connections
+            .get_or_open(networks, endpoint, address, Instant::now(), || {
+                self.connect_isolated_for_request(networks, endpoint)
+            })
+            .await
+    }
+
+    /// An isolated connection for one enhancement request (a transaction fetch, or the history
+    /// requests of one address): [`Self::connect_isolated_tracked`] with the shorter per-attempt
+    /// timeout
+    /// [`EngineConfig::TOR_ISOLATED_CONNECT_TIMEOUT`](crate::config::EngineConfig::TOR_ISOLATED_CONNECT_TIMEOUT)
+    /// when the endpoint is an OHTTP gateway, so that a stuck circuit is replaced sooner.
+    #[cfg(feature = "zcash_client_sqlite")]
+    pub(crate) async fn connect_isolated_for_request(
+        &self,
+        networks: &OhttpNetworks,
+        endpoint: &Endpoint,
+    ) -> Result<TrackedConnection, SlipstreamError> {
+        self.connect_within(
+            networks,
+            TorMode::Isolated,
+            endpoint,
+            crate::config::EngineConfig::TOR_ISOLATED_CONNECT_TIMEOUT,
+        )
+        .await
+    }
+
+    /// Drops the connection kept for `address` ([`Self::connect_for_address`]) after a request
+    /// on it failed.
+    #[cfg(feature = "zcash_client_sqlite")]
+    pub(crate) fn forget_address(&self, endpoint: &Endpoint, address: &str) {
+        self.address_connections.forget(endpoint, address);
+    }
+
     async fn connect(
         &self,
         networks: &OhttpNetworks,
@@ -310,13 +463,22 @@ impl TorConn {
         if mode == TorMode::Shared {
             return self.connect_shared(networks, endpoint).await;
         }
+        self.connect_within(networks, mode, endpoint, TOR_OHTTP_CONNECT_TIMEOUT)
+            .await
+    }
+
+    /// [`Self::connect`] for a mode other than [`TorMode::Shared`], with `ohttp_per_attempt` as
+    /// the per-attempt timeout when the endpoint is an OHTTP gateway.
+    async fn connect_within(
+        &self,
+        networks: &OhttpNetworks,
+        mode: TorMode,
+        endpoint: &Endpoint,
+        ohttp_per_attempt: Duration,
+    ) -> Result<TrackedConnection, SlipstreamError> {
         self.ensure_bootstrapped().await?;
         let is_ohttp_gateway = crate::ohttp::relay_for(networks, &endpoint.host).is_some();
-        let per_attempt = if is_ohttp_gateway {
-            TOR_OHTTP_CONNECT_TIMEOUT
-        } else {
-            TOR_CONNECT_TIMEOUT
-        };
+        let per_attempt = per_attempt_timeout(is_ohttp_gateway, ohttp_per_attempt);
 
         // Bounded circuit build + retry on a FRESH circuit (see TOR_CONNECT_* docs). A stuck
         // circuit is cut at the per-attempt timeout and the next attempt draws a new isolated
@@ -729,6 +891,7 @@ where
                 crate::transport_health::HealthScope::Route,
             ))
         });
+        grpc::net_stats::record(grpc::net_stats::NetEvent::TorConnectAttempt);
         match tokio::time::timeout(
             per_attempt,
             grpc::with_owner_health(health.clone(), connect(attempt)),
@@ -745,6 +908,7 @@ where
                 return Err(e);
             }
             Ok(Err(e)) => {
+                grpc::net_stats::record(grpc::net_stats::NetEvent::TorConnectFailure);
                 tracing::warn!(attempt, err = %e, "tor connect failed — retrying on a fresh circuit");
                 last_err = Some(match e {
                     SlipstreamError::Transport(detail) => {
@@ -754,6 +918,7 @@ where
                 });
             }
             Err(_elapsed) => {
+                grpc::net_stats::record(grpc::net_stats::NetEvent::TorConnectTimeout);
                 if let Some(health) = health {
                     health.deadline(crate::transport_health::HealthStage::Connection);
                 }
@@ -784,6 +949,9 @@ where
 pub struct LazyConnection<C, F> {
     connect: F,
     client: Option<C>,
+    /// Whether `connect` opens a connection of its own each time it runs. `false` when it can
+    /// only hand out the one client its owner was given ([`Self::fixed`]).
+    reopens: bool,
 }
 
 impl<C, F, Fut> LazyConnection<C, F>
@@ -796,10 +964,45 @@ where
         Self {
             connect,
             client: None,
+            reopens: true,
         }
     }
 
-    /// The client, connecting first if this is the first use or the last connect failed.
+    /// `first`, a connection that is open already, for as long as it serves; `reconnect` opens
+    /// another after a [`reset`](Self::reset). For a run that goes over a connection its
+    /// caller holds, such as the one a sync pass has used since it started, and that must not
+    /// retry a failed request over that same connection.
+    pub fn starting_with(first: C, reconnect: F) -> Self {
+        Self {
+            connect: reconnect,
+            client: Some(first),
+            reopens: true,
+        }
+    }
+
+    /// A connection for an owner that holds one client and cannot open another: `same` hands
+    /// that client out every time, so a [`reset`](Self::reset) gives nothing fresh.
+    pub fn fixed(same: F) -> Self {
+        Self {
+            connect: same,
+            client: None,
+            reopens: false,
+        }
+    }
+
+    /// Drops the connection, so that the next [`get`](Self::get) connects again: for a caller
+    /// whose request failed on it and who retries on a fresh one. Returns whether the next
+    /// connection is a fresh one. It is not for a [`fixed`](Self::fixed) connection, which is
+    /// left as it is: a retry would go over the connection that just failed.
+    pub fn reset(&mut self) -> bool {
+        if self.reopens {
+            self.client = None;
+        }
+        self.reopens
+    }
+
+    /// The client, connecting first if this is the first use, the last connect failed, or the
+    /// connection was [`reset`](Self::reset).
     pub async fn get(&mut self) -> Result<&mut C, SlipstreamError> {
         let client = match self.client.take() {
             Some(client) => client,
@@ -1036,6 +1239,178 @@ mod tests {
         assert_eq!(opens.get(), 5, "a forgotten connection is not reused");
     }
 
+    /// The history requests of one address share one connection; another address, another
+    /// configuration, or a forgotten connection gets its own.
+    #[cfg(feature = "zcash_client_sqlite")]
+    #[tokio::test]
+    async fn an_address_connection_is_reused_for_its_address_only() {
+        use crate::ohttp::tests::{example_networks, example_testnet_with_another_signer};
+        let connections = AddressConnections::default();
+        let endpoint = ohttp_endpoint();
+        let opens = std::cell::Cell::new(0);
+        let open = || {
+            opens.set(opens.get() + 1);
+            std::future::ready(Ok(TrackedConnection::plain(
+                TonicEndpoint::from_static("http://address-connection.invalid")
+                    .connect_lazy()
+                    .into(),
+            )))
+        };
+        let networks = example_networks();
+
+        let now = Instant::now();
+        for expected in [
+            ConnectionUse::Opened,
+            ConnectionUse::Reused,
+            ConnectionUse::Reused,
+        ] {
+            let (_, used) = connections
+                .get_or_open(&networks, &endpoint, "first", now, open)
+                .await
+                .expect("a connection");
+            assert_eq!(used, expected);
+        }
+        assert_eq!(opens.get(), 1, "one connection for the address's requests");
+
+        let (_, used) = connections
+            .get_or_open(&networks, &endpoint, "second", now, open)
+            .await
+            .expect("a connection");
+        assert_eq!(
+            used,
+            ConnectionUse::Opened,
+            "another address never shares it"
+        );
+        assert_eq!(opens.get(), 2);
+
+        let (_, used) = connections
+            .get_or_open(
+                &example_testnet_with_another_signer(),
+                &endpoint,
+                "first",
+                now,
+                open,
+            )
+            .await
+            .expect("a connection");
+        assert_eq!(
+            used,
+            ConnectionUse::Opened,
+            "nor does another configuration"
+        );
+        assert_eq!(opens.get(), 3);
+
+        connections.forget(&endpoint, "second");
+        let (_, used) = connections
+            .get_or_open(&networks, &endpoint, "second", now, open)
+            .await
+            .expect("a connection");
+        assert_eq!(
+            used,
+            ConnectionUse::Opened,
+            "a forgotten connection is not reused"
+        );
+        assert_eq!(opens.get(), 4);
+    }
+
+    /// A connection is reused until it is [`SHARED_CONN_MAX_AGE`] old, and replaced from then on.
+    #[cfg(feature = "zcash_client_sqlite")]
+    #[tokio::test]
+    async fn an_address_connection_is_replaced_at_its_age_limit() {
+        let connections = AddressConnections::default();
+        let endpoint = ohttp_endpoint();
+        let networks = crate::ohttp::tests::example_networks();
+        let opens = std::cell::Cell::new(0);
+        let open = || {
+            opens.set(opens.get() + 1);
+            std::future::ready(Ok(TrackedConnection::plain(
+                TonicEndpoint::from_static("http://address-connection.invalid")
+                    .connect_lazy()
+                    .into(),
+            )))
+        };
+        let opened = Instant::now();
+        let just_under = opened + SHARED_CONN_MAX_AGE - Duration::from_millis(1);
+        let at_limit = opened + SHARED_CONN_MAX_AGE;
+        for (now, expected) in [
+            (opened, ConnectionUse::Opened),
+            (just_under, ConnectionUse::Reused),
+            (at_limit, ConnectionUse::Opened),
+            (at_limit, ConnectionUse::Reused),
+        ] {
+            let (_, used) = connections
+                .get_or_open(&networks, &endpoint, "address", now, open)
+                .await
+                .expect("a connection");
+            assert_eq!(used, expected);
+        }
+        assert_eq!(opens.get(), 2);
+        assert_eq!(connections.open.lock().expect("the map").len(), 1);
+
+        // Opening for another address drops the ones past the limit.
+        connections
+            .get_or_open(
+                &networks,
+                &endpoint,
+                "other",
+                at_limit + SHARED_CONN_MAX_AGE,
+                open,
+            )
+            .await
+            .expect("a connection");
+        assert_eq!(connections.open.lock().expect("the map").len(), 1);
+    }
+
+    /// The connections kept are bounded: past the limit the oldest is dropped.
+    #[cfg(feature = "zcash_client_sqlite")]
+    #[tokio::test]
+    async fn address_connections_are_bounded() {
+        let connections = AddressConnections::default();
+        let endpoint = ohttp_endpoint();
+        let networks = crate::ohttp::tests::example_networks();
+        let open = || {
+            std::future::ready(Ok(TrackedConnection::plain(
+                TonicEndpoint::from_static("http://address-connection.invalid")
+                    .connect_lazy()
+                    .into(),
+            )))
+        };
+        let started = Instant::now();
+        let mut now = started;
+        for address in 0..=ADDRESS_CONNECTIONS_MAX {
+            now += Duration::from_millis(1);
+            connections
+                .get_or_open(&networks, &endpoint, &address.to_string(), now, open)
+                .await
+                .expect("a connection");
+        }
+        assert_eq!(
+            connections.open.lock().expect("the map").len(),
+            ADDRESS_CONNECTIONS_MAX
+        );
+        now += Duration::from_millis(1);
+        let (_, used) = connections
+            .get_or_open(&networks, &endpoint, "0", now, open)
+            .await
+            .expect("a connection");
+        assert_eq!(
+            used,
+            ConnectionUse::Opened,
+            "the oldest connection was dropped"
+        );
+        let (_, used) = connections
+            .get_or_open(
+                &networks,
+                &endpoint,
+                &ADDRESS_CONNECTIONS_MAX.to_string(),
+                now,
+                open,
+            )
+            .await
+            .expect("a connection");
+        assert_eq!(used, ConnectionUse::Reused, "the newest is kept");
+    }
+
     #[tokio::test]
     async fn tor_connect_rate_limit_does_not_spend_fresh_circuit_retries() {
         let attempts = std::cell::Cell::new(0);
@@ -1116,6 +1491,35 @@ mod tests {
         assert!(error.counts_as_unreachable());
         assert_eq!(attempts.get(), TOR_CONNECT_ATTEMPTS);
         assert_eq!(start.elapsed(), TOR_CONNECT_TIMEOUT * TOR_CONNECT_ATTEMPTS);
+    }
+
+    /// The connect of an isolated enhancement request (a transaction fetch or an address
+    /// history request) to an OHTTP gateway is cut after 10 s per attempt, not 30 s: a stuck
+    /// circuit is given up after three fresh ones, in the time one attempt took before. Other
+    /// gateway connects and other hosts keep their timeouts.
+    #[tokio::test(start_paused = true)]
+    async fn an_isolated_request_connect_fails_over_sooner() {
+        let isolated = crate::config::EngineConfig::TOR_ISOLATED_CONNECT_TIMEOUT;
+        assert_eq!(isolated, Duration::from_secs(10));
+        assert_eq!(per_attempt_timeout(true, isolated), isolated);
+        assert_eq!(
+            per_attempt_timeout(true, TOR_OHTTP_CONNECT_TIMEOUT),
+            TOR_OHTTP_CONNECT_TIMEOUT
+        );
+        assert_eq!(per_attempt_timeout(false, isolated), TOR_CONNECT_TIMEOUT);
+
+        let attempts = std::cell::Cell::new(0);
+        let start = tokio::time::Instant::now();
+        let error = retry_tor_connect::<(), _, _>(per_attempt_timeout(true, isolated), |_| {
+            attempts.set(attempts.get() + 1);
+            std::future::pending()
+        })
+        .await
+        .expect_err("all circuit attempts timed out");
+        assert!(error.is_transient(), "{error:?}");
+        assert_eq!(attempts.get(), TOR_CONNECT_ATTEMPTS);
+        assert_eq!(start.elapsed(), isolated * TOR_CONNECT_ATTEMPTS);
+        assert!(start.elapsed() <= TOR_OHTTP_CONNECT_TIMEOUT);
     }
 
     #[test]

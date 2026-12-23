@@ -30,7 +30,9 @@
 //! and the `TransactionDataRequest` contract in `zcash_client_backend`:
 //! - `GetStatus(txid)` — fetch + `set_transaction_status` (Mined/NotInMainChain/TxidNotRecognized)
 //! - `Enhancement(txid)` — fetch + `decrypt_and_store_transaction`; on not-found → TxidNotRecognized
-//! - `TransactionsInvolvingAddress` — see `apply_address_request`; several skip-guards per Swift oracle.
+//! - `TransactionsInvolvingAddress` — see `fetch_address_history`; several skip-guards per Swift oracle.
+//!   The requests of one round are grouped first (`plan_address_groups`), so that one address
+//!   and range is asked once, and the requests of one address go over one connection.
 //!   A post-quantum P2SH receiver's request is served by `pq_history_action`: it is fetched
 //!   from a server that advertises post-quantum transparent support and skipped otherwise.
 //!   librustzcash starts such a request no earlier than NU8 and issues none on a network
@@ -38,7 +40,7 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
-use std::time::SystemTime;
+use std::time::{Duration, Instant, SystemTime};
 
 use futures_util::StreamExt;
 use tracing::{debug, info, warn};
@@ -58,7 +60,9 @@ use zcash_protocol::constants::MAX_BLOCK_BYTES;
 
 use crate::{
     config::Endpoint,
-    connector::{ConnPurpose, LazyConnection, TorConn, connect_via_tracked as connect_via},
+    connector::{
+        ConnPurpose, ConnectionUse, LazyConnection, TorConn, connect_via_tracked as connect_via,
+    },
     error::SlipstreamError,
     events::Progress,
     grpc::{self, LwdClient, PqTransparentSupport, TrackedConnection},
@@ -117,7 +121,11 @@ fn fetch_transaction(
                     let _permit = permits.acquire_owned().await.map_err(|e| {
                         SlipstreamError::Transport(format!("isolated fetch permits: {e}"))
                     })?;
-                    let c = tor.connect_isolated_tracked(&networks, &endpoint).await?;
+                    // A stuck circuit is cut after 10 s per attempt
+                    // (`EngineConfig::TOR_ISOLATED_CONNECT_TIMEOUT`), like an address request's.
+                    let c = tor
+                        .connect_isolated_for_request(&networks, &endpoint)
+                        .await?;
                     grpc::with_ohttp_endpoint(
                         &networks,
                         &endpoint,
@@ -160,12 +168,19 @@ async fn fetch_with_retry(
     isolate: Option<&Isolation>,
     txid: zcash_primitives::transaction::TxId,
     want_enhance: bool,
-) -> FetchResult {
+) -> TxidFetch {
+    let started = Instant::now();
     let mut attempt = 0;
     loop {
         let (_, _, result) = fetch_transaction(client.clone(), isolate, txid, want_enhance).await;
         match result {
-            Ok(raw) => return (txid, want_enhance, Ok(raw)),
+            Ok(raw) => {
+                return TxidFetch {
+                    result: (txid, want_enhance, Ok(raw)),
+                    elapsed: started.elapsed(),
+                    retries: attempt,
+                };
+            }
             Err(e) if e.is_transient() && attempt < MAX_TXID_RETRIES => {
                 attempt += 1;
                 let backoff = txid_retry_backoff(attempt);
@@ -179,10 +194,111 @@ async fn fetch_with_retry(
                 tokio::time::sleep(backoff).await;
             }
             Err(e) => {
-                return (txid, want_enhance, Err(e));
+                return TxidFetch {
+                    result: (txid, want_enhance, Err(e)),
+                    elapsed: started.elapsed(),
+                    retries: attempt,
+                };
             }
         }
     }
+}
+
+/// One txid fetch as [`fetch_with_retry`] ran it.
+struct TxidFetch {
+    result: FetchResult,
+    /// From the first attempt to the answer, connects, retries and their backoff included.
+    elapsed: Duration,
+    /// Attempts after the first.
+    retries: u32,
+}
+
+/// How long the requests of one kind took: how many were timed, their total, and the shortest
+/// and the longest.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct Latency {
+    count: u64,
+    total: Duration,
+    /// Meaningful only while `count` is not 0.
+    min: Duration,
+    max: Duration,
+}
+
+impl Latency {
+    fn record(&mut self, elapsed: Duration) {
+        self.merge(&Latency {
+            count: 1,
+            total: elapsed,
+            min: elapsed,
+            max: elapsed,
+        });
+    }
+
+    /// How many requests were timed.
+    pub fn count(&self) -> u64 {
+        self.count
+    }
+
+    /// The time they took together.
+    pub fn total(&self) -> Duration {
+        self.total
+    }
+
+    /// The shortest, or `None` when nothing was timed.
+    pub fn shortest(&self) -> Option<Duration> {
+        (self.count > 0).then_some(self.min)
+    }
+
+    /// The longest, or `None` when nothing was timed.
+    pub fn longest(&self) -> Option<Duration> {
+        (self.count > 0).then_some(self.max)
+    }
+
+    /// Adds the requests timed in `other`.
+    pub fn merge(&mut self, other: &Latency) {
+        if other.count == 0 {
+            return;
+        }
+        self.min = if self.count == 0 {
+            other.min
+        } else {
+            self.min.min(other.min)
+        };
+        self.max = self.max.max(other.max);
+        self.total += other.total;
+        self.count += other.count;
+    }
+
+    /// The mean, or zero when nothing was timed.
+    pub fn mean(&self) -> Duration {
+        match u32::try_from(self.count) {
+            Ok(count) if count > 0 => self.total / count,
+            _ => Duration::ZERO,
+        }
+    }
+}
+
+/// `n=<count> min=<ms> avg=<ms> max=<ms>`, for the log.
+impl std::fmt::Display for Latency {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "n={} min={} avg={} max={}",
+            self.count,
+            self.min.as_millis(),
+            self.mean().as_millis(),
+            self.max.as_millis()
+        )
+    }
+}
+
+/// How an enhancement run serves the wallet's address history requests.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct EnhanceOptions {
+    /// Ask for the history of an address from the start of its spend search through the chain
+    /// tip in one request (`EngineConfig::spend_search_range`), instead of the window the wallet
+    /// asked for.
+    pub(crate) wide_spend_search: bool,
 }
 
 /// Counters from one `run_enhancement` call.
@@ -208,6 +324,79 @@ pub struct EnhanceStats {
     pub store: std::time::Duration,
     /// …Σ inside the serial address-window phase (its fetch+apply together).
     pub address: std::time::Duration,
+    /// Enhancement runs summed here: 1 for one run.
+    pub runs: u64,
+    /// Rounds of requests served.
+    pub rounds: u64,
+    /// `GetStatus` and `Enhancement` requests, each one `GetTransaction` plus its retries.
+    pub txid_requests: u64,
+    /// Attempts after the first, over all txid requests.
+    pub txid_retries: u64,
+    /// Txid requests left unserved after their retries.
+    pub txid_failures: u64,
+    /// From a txid request's first attempt to its answer, retries included.
+    pub txid_latency: Latency,
+    /// Address history requests of the wallet that passed the skip guards.
+    pub address_requests: u64,
+    /// Of those, the ones answered by a fetch made for another request of the same round: the
+    /// same address and range, or with the wide spend search the same address.
+    pub address_duplicates: u64,
+    /// `GetTaddressTxids` fetches made for them, retries not counted.
+    pub address_fetches: u64,
+    /// Of those, the ones that asked from the request start through the chain tip.
+    pub wide_fetches: u64,
+    /// Addresses whose wide request was sent and failed: the rest of the sync pass asks the
+    /// wallet's own windows for them.
+    pub wide_fallbacks: u64,
+    /// Wide requests asked again over a shorter range because the reply went past its limits.
+    pub wide_splits: u64,
+    /// Address fetches repeated on a fresh connection after a transport failure.
+    pub address_retries: u64,
+    /// Address fetches given up after their retry: the wallet asks again in a later run.
+    pub address_failures: u64,
+    /// Distinct addresses asked about in one run; summed runs keep the largest.
+    pub addresses: u64,
+    /// Isolated connections opened for address requests (Tor on).
+    pub address_connects: u64,
+    /// Address requests sent over a connection an earlier request of the same address opened.
+    pub address_connection_reuses: u64,
+    /// The connects counted in `address_connects`.
+    pub address_connect_latency: Latency,
+    /// The `GetTaddressTxids` calls, connect not included.
+    pub address_latency: Latency,
+}
+
+impl EnhanceStats {
+    /// Adds the counters and times of `other`, another run of the same sync pass.
+    pub fn merge(&mut self, other: &EnhanceStats) {
+        self.requests += other.requests;
+        self.txs_stored += other.txs_stored;
+        self.statuses_set += other.statuses_set;
+        self.skipped += other.skipped;
+        self.fetch_wait += other.fetch_wait;
+        self.store += other.store;
+        self.address += other.address;
+        self.runs += other.runs;
+        self.rounds += other.rounds;
+        self.txid_requests += other.txid_requests;
+        self.txid_retries += other.txid_retries;
+        self.txid_failures += other.txid_failures;
+        self.txid_latency.merge(&other.txid_latency);
+        self.address_requests += other.address_requests;
+        self.address_duplicates += other.address_duplicates;
+        self.address_fetches += other.address_fetches;
+        self.wide_fetches += other.wide_fetches;
+        self.wide_fallbacks += other.wide_fallbacks;
+        self.wide_splits += other.wide_splits;
+        self.address_retries += other.address_retries;
+        self.address_failures += other.address_failures;
+        self.addresses = self.addresses.max(other.addresses);
+        self.address_connects += other.address_connects;
+        self.address_connection_reuses += other.address_connection_reuses;
+        self.address_connect_latency
+            .merge(&other.address_connect_latency);
+        self.address_latency.merge(&other.address_latency);
+    }
 }
 
 /// Drain all `TransactionDataRequest` items from the wallet.
@@ -240,7 +429,8 @@ pub async fn run_enhancement(
     skipped_keys: &mut HashSet<String>,
 ) -> Result<EnhanceStats, SlipstreamError> {
     let open = TrackedConnection::in_context(client.clone());
-    let mut client = LazyConnection::new(move || std::future::ready(Ok(open.clone())));
+    // The host's client is the only connection there is: a failed request is not retried.
+    let mut client = LazyConnection::fixed(move || std::future::ready(Ok(open.clone())));
     run_enhancement_lazily(
         session,
         &mut client,
@@ -263,10 +453,15 @@ const ISOLATED_FETCH_CONCURRENCY: usize = ENHANCE_FETCH_CONCURRENCY;
 /// retried per-txid with backoff, so this bound prevents the all-at-once storm.
 pub const ENHANCE_FETCH_CONCURRENCY: usize = 8;
 
-/// [`run_enhancement`], with every wallet-identifying call (each `GetTransaction`, each
-/// `GetTaddressTxids`) on its own isolated Tor circuit when `isolate` names the OHTTP
-/// configuration, the Tor client and the endpoint, so that the relay cannot link them to each
-/// other or to the sync traffic. `client` is used only when `isolate` is `None` (Tor off).
+/// [`run_enhancement`], with every wallet-identifying call on an isolated Tor circuit when
+/// `isolate` names the OHTTP configuration, the Tor client and the endpoint, so that the relay
+/// cannot link them to each other or to the sync traffic: each `GetTransaction` on a circuit of
+/// its own, and the `GetTaddressTxids` requests of each address on one circuit of that address,
+/// which no other address and no other call uses (requests that name the same address are
+/// linked by it already). `client` is used only when `isolate` is `None` (Tor off).
+///
+/// With `isolate`, the search for the spend of a transparent output asks through the chain tip
+/// in one request (the default of `EngineConfig::spend_search_range`).
 ///
 /// The server's post-quantum transparent support is read when a post-quantum history request
 /// first needs it: over `client` with Tor off, as in [`run_enhancement`], and with Tor on over an
@@ -295,6 +490,10 @@ pub async fn run_enhancement_isolated(
         skipped_keys,
         &mut None,
         isolate,
+        // The default of `EngineConfig::spend_search_range`: wide with Tor on.
+        EnhanceOptions {
+            wide_spend_search: isolate.is_some(),
+        },
     )
     .await
 }
@@ -309,20 +508,28 @@ type ConnectFuture<'a> = std::pin::Pin<
 /// factory scope this is called in; with Tor on, a connection `isolated` opens, so that nothing
 /// of the run goes over `client`.
 ///
-/// With Tor on, the pass's own requests each open an isolated connection of their own, so the
-/// only request this connection serves is the server's post-quantum transparent support.
+/// With Tor on, the pass's own requests go over isolated connections of their own (one per
+/// transaction fetch, one per address), so the only request this connection serves is the
+/// server's post-quantum transparent support.
 fn entry_connection<'a>(
     client: &LwdClient,
     isolated: Option<impl FnMut() -> ConnectFuture<'a> + Send + 'a>,
 ) -> LazyConnection<TrackedConnection, impl FnMut() -> ConnectFuture<'a> + Send + 'a> {
     let open = TrackedConnection::in_context(client.clone());
     let mut isolated = isolated;
-    LazyConnection::new(move || -> ConnectFuture<'a> {
+    // With Tor off the host's client is the only connection there is.
+    let reopens = isolated.is_some();
+    let connect = move || -> ConnectFuture<'a> {
         match isolated.as_mut() {
             Some(connect) => connect(),
             None => Box::pin(std::future::ready(Ok(open.clone()))),
         }
-    })
+    };
+    if reopens {
+        LazyConnection::new(connect)
+    } else {
+        LazyConnection::fixed(connect)
+    }
 }
 
 /// The connection the scan's interleaved enhancement and the scheduler's per-range
@@ -346,7 +553,7 @@ pub(crate) fn enhancement_connection<'a>(
 
 /// [`run_enhancement`] over a connection opened at the first request that needs the
 /// server: a transaction fetch, an address check that gets past the skip guards of
-/// [`apply_address_request`], or a post-quantum history request that needs the server's
+/// [`fetch_address_history`], or a post-quantum history request that needs the server's
 /// post-quantum transparent support. A run with nothing to fetch — no requests, or only checks
 /// it skips, such as the ephemeral-address checks every account with a
 /// transparent receiver is due — opens no connection (with Tor on, no isolated circuit). A
@@ -375,11 +582,16 @@ where
         skipped_keys,
         pq_support,
         None,
+        EnhanceOptions::default(),
     )
     .await
 }
 
-/// Lazy enhancement retaining a fresh Tor circuit for each identifying request.
+/// Lazy enhancement with Tor isolation for its identifying requests when `isolate` is given:
+/// a fresh circuit for each transaction fetch, and one circuit per address for the address
+/// history requests ([`TorConn::connect_for_address`]), which the requests of that address
+/// share and nothing else uses.
+#[allow(clippy::too_many_arguments)] // the run's inputs, its isolation and its options
 pub(crate) async fn run_enhancement_lazily_isolated<F, Fut>(
     session: &mut WalletSession,
     client: &mut LazyConnection<TrackedConnection, F>,
@@ -388,12 +600,18 @@ pub(crate) async fn run_enhancement_lazily_isolated<F, Fut>(
     skipped_keys: &mut HashSet<String>,
     pq_support: &mut Option<PqTransparentSupport>,
     isolate: Option<(&Arc<OhttpNetworks>, &TorConn, &Endpoint)>,
+    options: EnhanceOptions,
 ) -> Result<EnhanceStats, SlipstreamError>
 where
     F: FnMut() -> Fut,
     Fut: std::future::Future<Output = Result<TrackedConnection, SlipstreamError>>,
 {
-    run_enhancement_pass(
+    let mut address_connections = isolate.map(|(networks, tor, endpoint)| TorAddressConnections {
+        networks,
+        tor,
+        endpoint,
+    });
+    run_enhancement_pass_over(
         session,
         client,
         &mut ServerAdvertisement,
@@ -403,8 +621,48 @@ where
         skipped_keys,
         pq_support,
         isolate,
+        options,
+        address_connections.as_mut(),
     )
     .await
+}
+
+/// Where the address history requests of a pass get their connections with Tor on: one per
+/// address, kept for the address's later requests.
+trait AddressConnector {
+    /// The connection for the requests of `address`, and whether this call opened it or an
+    /// earlier request of the address did.
+    async fn connect(
+        &mut self,
+        address: &str,
+    ) -> Result<(TrackedConnection, ConnectionUse), SlipstreamError>;
+
+    /// Drops the connection of `address` after a request on it failed, so that the next
+    /// [`connect`](Self::connect) opens a fresh one.
+    fn forget(&mut self, address: &str);
+}
+
+/// The Tor client's per-address isolated connections to `endpoint`
+/// ([`TorConn::connect_for_address`]).
+struct TorAddressConnections<'a> {
+    networks: &'a OhttpNetworks,
+    tor: &'a TorConn,
+    endpoint: &'a Endpoint,
+}
+
+impl AddressConnector for TorAddressConnections<'_> {
+    async fn connect(
+        &mut self,
+        address: &str,
+    ) -> Result<(TrackedConnection, ConnectionUse), SlipstreamError> {
+        self.tor
+            .connect_for_address(self.networks, self.endpoint, address)
+            .await
+    }
+
+    fn forget(&mut self, address: &str) {
+        self.tor.forget_address(self.endpoint, address);
+    }
 }
 
 /// A server's post-quantum transparent support, once one enhancement run of a sync pass has asked
@@ -466,8 +724,11 @@ where
 /// The support is asked only for a post-quantum history request whose request time has come,
 /// and only if `pq_support` holds no answer yet: the answer is recorded there and holds for the
 /// rest of the run and for the sync pass's later runs. `clock` is read once, at the start of the pass.
-#[allow(clippy::too_many_arguments)] // the pass's inputs, plus its two capabilities
-async fn run_enhancement_pass<F, Fut, S>(
+///
+/// Address history requests are served as `options` says, over `address_connections` when it
+/// is given (Tor on) and over `client` otherwise.
+#[allow(clippy::too_many_arguments)] // the pass's inputs, plus its capabilities and options
+async fn run_enhancement_pass_over<F, Fut, S, A>(
     session: &mut WalletSession,
     client: &mut LazyConnection<TrackedConnection, F>,
     support_source: &mut S,
@@ -477,11 +738,14 @@ async fn run_enhancement_pass<F, Fut, S>(
     skipped_keys: &mut HashSet<String>,
     pq_support: &mut Option<PqTransparentSupport>,
     isolate: Option<(&Arc<OhttpNetworks>, &TorConn, &Endpoint)>,
+    options: EnhanceOptions,
+    mut address_connections: Option<&mut A>,
 ) -> Result<EnhanceStats, SlipstreamError>
 where
     F: FnMut() -> Fut,
     Fut: std::future::Future<Output = Result<TrackedConnection, SlipstreamError>>,
     S: PqSupportSource<LazyConnection<TrackedConnection, F>>,
+    A: AddressConnector,
 {
     let isolate: Option<Isolation> = isolate.map(|(networks, tor, endpoint)| {
         (
@@ -491,10 +755,17 @@ where
             Arc::new(tokio::sync::Semaphore::new(ISOLATED_FETCH_CONCURRENCY)),
         )
     });
-    let mut stats = EnhanceStats::default();
+    let mut stats = EnhanceStats {
+        runs: 1,
+        ..Default::default()
+    };
     let now = clock.now();
     let mut pq_rounds: usize = 0;
     let mut round: u32 = 0;
+    // The addresses this run asked about, and the ones whose request it gave up: those are not
+    // asked again in the run's later rounds.
+    let mut addresses_asked: HashSet<String> = HashSet::new();
+    let mut addresses_failed: HashSet<String> = HashSet::new();
 
     loop {
         let scope = round_scope(round);
@@ -518,6 +789,7 @@ where
         }
         debug!(round, count = requests.len(), ?scope, "enhancement round");
         stats.requests += requests.len() as u64;
+        stats.rounds += 1;
 
         // ── Phase 1: concurrent txid fetches ──────────────────────────────────
         //
@@ -555,6 +827,7 @@ where
         if !txid_reqs.is_empty() {
             served = served.max(RoundServed::OtherRequests);
         }
+        stats.txid_requests += txid_reqs.len() as u64;
 
         // Fetch with retry: each txid is retried up to MAX_TXID_RETRIES times on
         // transient errors. buffer_unordered bounds the concurrency.
@@ -575,8 +848,20 @@ where
         futures_util::pin_mut!(txid_fetches);
 
         // Collect results as they arrive and apply to DB immediately (serial apply).
-        while let Some((txid, want_enhance, fetched)) = txid_fetches.next().await {
-            let fetch_started = std::time::Instant::now();
+        loop {
+            // The wait for the next answer is the network-bound share of the phase.
+            let wait_started = Instant::now();
+            let Some(fetch) = txid_fetches.next().await else {
+                break;
+            };
+            stats.fetch_wait += wait_started.elapsed();
+            let TxidFetch {
+                result: (txid, want_enhance, fetched),
+                elapsed,
+                retries,
+            } = fetch;
+            stats.txid_latency.record(elapsed);
+            stats.txid_retries += u64::from(retries);
             if fetched.is_ok() {
                 // Liveness: each GetTransaction answer is forward progress — over Tor
                 // these take seconds each and most never store a transaction.
@@ -584,7 +869,6 @@ where
                     p.touch();
                 }
             }
-            stats.fetch_wait += fetch_started.elapsed();
             let store_started = std::time::Instant::now();
             match apply_txid_fetch(
                 session,
@@ -609,6 +893,7 @@ where
             stats.store += store_started.elapsed();
         }
 
+        stats.txid_failures += failed_txids.len() as u64;
         if !failed_txids.is_empty() {
             warn!(
                 count = failed_txids.len(),
@@ -625,7 +910,14 @@ where
         }
 
         // ── Phase 2: serial address-window requests ────────────────────────────
+        //
+        // The requests that pass the skip guards are grouped ([`plan_address_groups`]): one
+        // fetch per distinct address and range, or per address with the wide spend search.
+        // Each group is fetched over the connection of its address, retried once on a fresh
+        // one after a transport failure, and given up after that without failing the run:
+        // the wallet keeps the request and a later run serves it.
         let address_started = std::time::Instant::now();
+        let mut jobs: Vec<AddressJob> = Vec::new();
         for tia in address_reqs {
             // Skip guards first: a skipped request needs no connection, and over Tor each
             // isolated connection costs a fresh circuit (seconds) for nothing.
@@ -690,45 +982,78 @@ where
                     }
                 }
             };
-            let mut isolated;
-            let address_client = match &isolate {
-                Some((networks, tor, endpoint, _)) => {
-                    isolated = tor.connect_isolated_tracked(networks, endpoint).await?;
-                    &mut isolated
-                }
-                None => client.get().await?,
-            };
-            let route = match &isolate {
-                Some((networks, _, endpoint, _)) => {
-                    crate::ohttp::relay_for(networks, &endpoint.host).map(|relay| {
-                        crate::transport_health::HealthRoute {
-                            gateway_host: endpoint.host.clone(),
-                            relay_url: relay.into(),
-                            via_tor: true,
-                        }
-                    })
-                }
-                None => grpc::current_ohttp_health_route(),
-            };
-            grpc::with_ohttp_health_route(
-                route,
-                address_client.call(async |client| {
-                    apply_address_request(
-                        session,
-                        client,
-                        &network,
-                        tia,
-                        address,
-                        block_range_end,
-                        PQ_HISTORY_REPLY_LIMITS,
-                        &mut stats,
-                        progress.as_deref(),
-                    )
-                    .await
-                }),
+            jobs.push(AddressJob {
+                tia,
+                address,
+                end: block_range_end,
+                serves,
+            });
+        }
+        stats.address_requests += jobs.len() as u64;
+        let wide_tip = if options.wide_spend_search && !jobs.is_empty() {
+            session
+                .db_mut()
+                .chain_height()
+                .map_err(|e| SlipstreamError::wallet("chain_height for the spend search", &e))?
+        } else {
+            None
+        };
+        let groups = plan_address_groups(jobs, wide_tip, |address| {
+            skipped_keys.contains(&wide_fallback_key(address))
+        });
+        for group in groups {
+            if addresses_failed.contains(&group.address) {
+                continue;
+            }
+            addresses_asked.insert(group.address.clone());
+            stats.address_fetches += 1;
+            stats.address_duplicates += group.answers.saturating_sub(1);
+            if group.range == AddressRange::ThroughTip {
+                stats.wide_fetches += 1;
+            }
+            let fetched = fetch_address_group(
+                client,
+                &mut address_connections,
+                isolate
+                    .as_ref()
+                    .map(|(networks, tor, endpoint, _)| (networks, tor, endpoint)),
+                &group,
+                progress.as_deref(),
+                &mut stats,
             )
             .await?;
-            served = served.max(serves);
+            match fetched {
+                AddressFetch::Fetched(history) => {
+                    stats.wide_splits += u64::from(history.splits);
+                    store_address_history(
+                        session,
+                        &network,
+                        history,
+                        &mut stats,
+                        progress.as_deref(),
+                    )?;
+                    served = served.max(group.serves);
+                }
+                AddressFetch::GaveUp { err, sent } => {
+                    stats.address_failures += 1;
+                    // Only a request the server was sent and did not answer suggests that the
+                    // wide range is too much for it. A connection that never opened says
+                    // nothing about the request.
+                    if group.range == AddressRange::ThroughTip && sent == RequestSent::Yes {
+                        skipped_keys.insert(wide_fallback_key(&group.address));
+                        stats.wide_fallbacks += 1;
+                    }
+                    addresses_failed.insert(group.address.clone());
+                    warn!(
+                        %err,
+                        failed = addresses_failed.len(),
+                        "address history request failed after its retry — left for a later run"
+                    );
+                    if addresses_failed.len() >= MAX_FAILED_ADDRESSES_PER_RUN {
+                        return Err(err);
+                    }
+                }
+            }
         }
         stats.address += address_started.elapsed();
 
@@ -744,6 +1069,7 @@ where
         }
     }
 
+    stats.addresses = addresses_asked.len() as u64;
     info!(
         requests = stats.requests,
         stored = stats.txs_stored,
@@ -751,7 +1077,438 @@ where
         skipped = stats.skipped,
         "enhancement done"
     );
+    // What the run cost, for comparing runs: counts and durations only.
+    debug!(
+        rounds = stats.rounds,
+        txid_requests = stats.txid_requests,
+        txid_retries = stats.txid_retries,
+        txid_failures = stats.txid_failures,
+        txid_ms = %stats.txid_latency,
+        address_requests = stats.address_requests,
+        address_duplicates = stats.address_duplicates,
+        address_fetches = stats.address_fetches,
+        wide_fetches = stats.wide_fetches,
+        wide_fallbacks = stats.wide_fallbacks,
+        wide_splits = stats.wide_splits,
+        address_retries = stats.address_retries,
+        address_failures = stats.address_failures,
+        addresses = stats.addresses,
+        address_connects = stats.address_connects,
+        address_connection_reuses = stats.address_connection_reuses,
+        address_connect_ms = %stats.address_connect_latency,
+        address_fetch_ms = %stats.address_latency,
+        fetch_wait_ms = stats.fetch_wait.as_millis(),
+        store_ms = stats.store.as_millis(),
+        address_ms = stats.address.as_millis(),
+        "enhancement run"
+    );
     Ok(stats)
+}
+
+/// [`run_enhancement_pass_over`] with the window-by-window spend search, and with the address
+/// connections of `isolate`, if given.
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)] // the pass's inputs, plus its two capabilities
+async fn run_enhancement_pass<F, Fut, S>(
+    session: &mut WalletSession,
+    client: &mut LazyConnection<TrackedConnection, F>,
+    support_source: &mut S,
+    clock: &impl Clock,
+    network: crate::network::SlipstreamNetwork,
+    progress: Option<Arc<Progress>>,
+    skipped_keys: &mut HashSet<String>,
+    pq_support: &mut Option<PqTransparentSupport>,
+    isolate: Option<(&Arc<OhttpNetworks>, &TorConn, &Endpoint)>,
+) -> Result<EnhanceStats, SlipstreamError>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<TrackedConnection, SlipstreamError>>,
+    S: PqSupportSource<LazyConnection<TrackedConnection, F>>,
+{
+    let mut address_connections = isolate.map(|(networks, tor, endpoint)| TorAddressConnections {
+        networks,
+        tor,
+        endpoint,
+    });
+    run_enhancement_pass_over(
+        session,
+        client,
+        support_source,
+        clock,
+        network,
+        progress,
+        skipped_keys,
+        pq_support,
+        isolate,
+        EnhanceOptions::default(),
+        address_connections.as_mut(),
+    )
+    .await
+}
+
+// ── Address history requests ──────────────────────────────────────────────────
+
+/// Fetches repeated for one address history request after a transport failure, each on a fresh
+/// connection (with Tor on, a fresh circuit).
+const ADDRESS_REQUEST_RETRIES: u32 = 1;
+
+/// Addresses one run gives up before it stops with the last failure. Each costs at most
+/// `1 + ADDRESS_REQUEST_RETRIES` connects and fetches, so a server that cannot be reached ends
+/// the run after 6 of each instead of after one try per address.
+const MAX_FAILED_ADDRESSES_PER_RUN: usize = 3;
+
+/// Most transactions accepted in the reply to a wide spend search request over more than one
+/// block. A reply with more is dropped, and the request is asked again over the first part of
+/// its range ([`WideReplyReceived::shorter_end`]) until a reply fits: the wallet records that
+/// part as checked and asks for the rest in its next request.
+const WIDE_SPEND_SEARCH_MAX_TXS: usize = 10_000;
+
+/// Most bytes of transactions accepted in the reply to a wide spend search request, all of which
+/// are held in memory until they are stored.
+const WIDE_SPEND_SEARCH_MAX_BYTES: usize = 32 * 1024 * 1024;
+
+/// One address history request that passed the skip guards.
+struct AddressJob {
+    tia: TransactionsInvolvingAddress,
+    /// The address to ask the server about, encoded.
+    address: String,
+    /// The effective end-exclusive end of its range.
+    end: BlockHeight,
+    serves: RoundServed,
+}
+
+/// The address history requests of one round that one fetch answers.
+#[derive(Debug)]
+struct AddressGroup {
+    /// The first of the wallet's requests in the group.
+    first: TransactionsInvolvingAddress,
+    address: String,
+    /// The start of the range to fetch: `first`'s, or [`AddressRange::ThroughTip`] the lowest
+    /// of the group.
+    start: BlockHeight,
+    /// The end-exclusive end of the range to fetch.
+    end: BlockHeight,
+    serves: RoundServed,
+    /// The wallet's requests the fetch answers, `first` included.
+    answers: u64,
+    range: AddressRange,
+}
+
+/// The range an address history fetch asks for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AddressRange {
+    /// The window the wallet asked for.
+    AsIssued,
+    /// From the lowest start of the address's spend searches through the chain tip (the wide
+    /// spend search).
+    ThroughTip,
+}
+
+impl AddressGroup {
+    /// The request to fetch and to record as checked: `first` as the wallet issued it, or
+    /// through the tip the same request over `start..end`.
+    ///
+    /// The wallet records a legacy address as checked through the last block of the request it
+    /// is notified of, for every unspent output of the address, so one notification of the
+    /// widened request covers every request of the group.
+    fn request(&self) -> Result<TransactionsInvolvingAddress, SlipstreamError> {
+        match self.range {
+            AddressRange::AsIssued => Ok(self.first.clone()),
+            AddressRange::ThroughTip => with_range(&self.first, self.start, self.end),
+        }
+    }
+}
+
+/// `tia` over `start..end` instead of its own range, with its other fields as the wallet issued
+/// them.
+fn with_range(
+    tia: &TransactionsInvolvingAddress,
+    start: BlockHeight,
+    end: BlockHeight,
+) -> Result<TransactionsInvolvingAddress, SlipstreamError> {
+    let ranged = TransactionDataRequest::transactions_involving_address(
+        tia.address(),
+        start,
+        Some(end),
+        tia.request_at(),
+        tia.tx_status_filter().clone(),
+        tia.output_status_filter().clone(),
+    );
+    match ranged {
+        TransactionDataRequest::TransactionsInvolvingAddress(ranged) => Ok(ranged),
+        _ => Err(SlipstreamError::Wallet(
+            "an address request over another range is not an address request".into(),
+        )),
+    }
+}
+
+/// Whether `tia` is a search for the spend of an output of a legacy address, as the wallet
+/// issues it: mined transactions with any outputs, over a closed window, to be served at once.
+fn is_spend_search(tia: &TransactionsInvolvingAddress) -> bool {
+    matches!(tia.address(), TransparentReceiver::Legacy(_))
+        && tia.block_range_end().is_some()
+        && tia.request_at().is_none()
+        && *tia.tx_status_filter() == TransactionStatusFilter::Mined
+        && *tia.output_status_filter() == OutputStatusFilter::All
+}
+
+/// The key under which an address is recorded, for the rest of the sync pass, as one whose spend
+/// search is asked window by window: its wide request was sent and failed.
+fn wide_fallback_key(address: &str) -> String {
+    format!("{address}:wide-spend-search-fallback")
+}
+
+/// Groups the round's address history requests into the fetches that answer them, in the order
+/// of each group's first request.
+///
+/// - Requests that are equal (the wallet issues one per output, so several outputs of one
+///   address with the same unchecked range give equal requests) share one fetch.
+/// - With `wide_tip` (the wallet's chain tip, when the wide spend search is on), every spend
+///   search of one address shares one fetch from the lowest of their starts through the tip,
+///   unless `windows_only` says the address is to be asked window by window.
+///
+/// Requests of different addresses never share a group.
+fn plan_address_groups(
+    jobs: Vec<AddressJob>,
+    wide_tip: Option<BlockHeight>,
+    windows_only: impl Fn(&str) -> bool,
+) -> Vec<AddressGroup> {
+    let mut groups: Vec<AddressGroup> = Vec::new();
+    let mut wide_group_of: HashMap<String, usize> = HashMap::new();
+    let mut group_of: HashMap<(TransactionsInvolvingAddress, BlockHeight), usize> = HashMap::new();
+    for job in jobs {
+        let start = job.tia.block_range_start();
+        let wide_end = wide_tip
+            .filter(|tip| is_spend_search(&job.tia) && start <= *tip && !windows_only(&job.address))
+            .map(|tip| tip + 1);
+        let joined = match wide_end {
+            Some(_) => wide_group_of.get(&job.address).copied(),
+            None => group_of.get(&(job.tia.clone(), job.end)).copied(),
+        };
+        if let Some(group) = joined.and_then(|index| groups.get_mut(index)) {
+            group.answers += 1;
+            group.start = group.start.min(start);
+            continue;
+        }
+        match wide_end {
+            Some(_) => wide_group_of.insert(job.address.clone(), groups.len()),
+            None => group_of.insert((job.tia.clone(), job.end), groups.len()),
+        };
+        groups.push(AddressGroup {
+            first: job.tia,
+            address: job.address,
+            start,
+            end: wide_end.unwrap_or(job.end),
+            serves: job.serves,
+            answers: 1,
+            range: match wide_end {
+                Some(_) => AddressRange::ThroughTip,
+                None => AddressRange::AsIssued,
+            },
+        });
+    }
+    groups
+}
+
+/// What the reply to a wide spend search request has delivered so far.
+#[derive(Debug, Default)]
+struct WideReplyReceived {
+    transactions: usize,
+    bytes: usize,
+    /// The highest block of the transactions taken.
+    highest: u64,
+    /// Whether [`Self::take`] refused a transaction.
+    overflow: bool,
+}
+
+impl WideReplyReceived {
+    /// Takes the reply's next transaction, or refuses it when the reply goes past
+    /// [`WIDE_SPEND_SEARCH_MAX_BYTES`] or, for a request over more than one block (`blocks`),
+    /// past [`WIDE_SPEND_SEARCH_MAX_TXS`]. One block is not split further, so only the byte
+    /// limit, which is far above what a block can hold, applies to it.
+    fn take(
+        &mut self,
+        raw: RawTransaction,
+        blocks: u32,
+    ) -> Result<RawTransaction, SlipstreamError> {
+        self.transactions = self.transactions.saturating_add(1);
+        self.bytes = self.bytes.saturating_add(raw.data.len());
+        if (blocks > 1 && self.transactions > WIDE_SPEND_SEARCH_MAX_TXS)
+            || self.bytes > WIDE_SPEND_SEARCH_MAX_BYTES
+        {
+            self.overflow = true;
+            // Ends the stream; the caller reads `overflow`, not this error.
+            Err(SlipstreamError::MisbehavingServer)
+        } else {
+            self.highest = self.highest.max(raw.height);
+            Ok(raw)
+        }
+    }
+
+    /// The end-exclusive end to ask `start..end` again with, after its reply went past the
+    /// limits: below `end`, and above `start`.
+    ///
+    /// A server that answers in block order stopped inside the highest block it sent, so the
+    /// range up to that block is what fitted, and one more request gets it. That is only a
+    /// guess at a good size: the shorter request is checked against the same limits, and when
+    /// the highest block gives no shorter range (the server answers in another order, or
+    /// everything was in the first block) the range is halved.
+    fn shorter_end(&self, start: BlockHeight, end: BlockHeight) -> BlockHeight {
+        let (first, past) = (u32::from(start), u32::from(end));
+        let half = first.saturating_add(std::cmp::max(1, past.saturating_sub(first) / 2));
+        let shorter = match u32::try_from(self.highest) {
+            Ok(highest) if highest > first && highest < past => highest,
+            _ => half,
+        };
+        BlockHeight::from_u32(shorter)
+    }
+}
+
+/// The reply to one address history fetch, to be stored and recorded.
+struct AddressHistory {
+    raw_txs: Vec<RawTransaction>,
+    /// The request that was fetched: the wallet records it as checked.
+    request: TransactionsInvolvingAddress,
+    /// The end-exclusive end of the range the reply covers.
+    end: BlockHeight,
+    /// Times a wide request was asked again over a shorter range before this reply fitted.
+    splits: u32,
+}
+
+/// Whether a request that failed had been sent to the server.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RequestSent {
+    /// The request was sent and failed.
+    Yes,
+    /// The connection for it did not open.
+    No,
+}
+
+/// What became of the fetch of one [`AddressGroup`].
+enum AddressFetch {
+    Fetched(AddressHistory),
+    /// A transport failure, after the retry: the run goes on with the other addresses. `sent`
+    /// is about the last attempt.
+    GaveUp {
+        err: SlipstreamError,
+        sent: RequestSent,
+    },
+}
+
+/// Fetches the history `group` asks for: over the connection of its address when
+/// `address_connections` is given (Tor on), else over `client`.
+///
+/// A transport failure, of the connect or of the fetch, drops the connection the request went
+/// over (the address's, or with Tor off the run's own) and is retried
+/// [`ADDRESS_REQUEST_RETRIES`] times on a fresh one; after that the fetch is given up
+/// ([`AddressFetch::GaveUp`]). A run that has no way to open a fresh connection (the host's
+/// client, [`LazyConnection::fixed`]) gives up without the retry. Any other failure is returned as it is and ends the run: a rate
+/// limit, which a new circuit does not lift, or a reply the server must not send.
+async fn fetch_address_group<F, Fut, A>(
+    client: &mut LazyConnection<TrackedConnection, F>,
+    address_connections: &mut Option<&mut A>,
+    isolate: Option<(&Arc<OhttpNetworks>, &TorConn, &Endpoint)>,
+    group: &AddressGroup,
+    progress: Option<&Progress>,
+    stats: &mut EnhanceStats,
+) -> Result<AddressFetch, SlipstreamError>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<TrackedConnection, SlipstreamError>>,
+    A: AddressConnector,
+{
+    let request = group.request()?;
+    let mut retries: u32 = 0;
+    loop {
+        let connected = match address_connections.as_deref_mut() {
+            Some(connections) => {
+                let connect_started = Instant::now();
+                let connected = connections.connect(&group.address).await;
+                match &connected {
+                    Ok((_, ConnectionUse::Reused)) => stats.address_connection_reuses += 1,
+                    Ok((_, ConnectionUse::Opened)) => {
+                        stats.address_connects += 1;
+                        stats
+                            .address_connect_latency
+                            .record(connect_started.elapsed());
+                    }
+                    Err(_) => {}
+                }
+                connected.map(|(connection, _)| connection)
+            }
+            // A failed connect of the run's own connection fails the run, as it does for a
+            // transaction fetch: it was retried with backoff already.
+            None => Ok(client.get().await?.clone()),
+        };
+        let failure = match connected {
+            Ok(connection) => {
+                let route = match isolate {
+                    Some((networks, _, endpoint)) => {
+                        crate::ohttp::relay_for(networks, &endpoint.host).map(|relay| {
+                            crate::transport_health::HealthRoute {
+                                gateway_host: endpoint.host.clone(),
+                                relay_url: relay.into(),
+                                via_tor: true,
+                            }
+                        })
+                    }
+                    None => grpc::current_ohttp_health_route(),
+                };
+                let fetch_started = Instant::now();
+                let fetched = grpc::with_ohttp_health_route(
+                    route,
+                    connection.call(async |client| {
+                        Ok(fetch_address_history(
+                            client,
+                            request.clone(),
+                            group.address.clone(),
+                            group.end,
+                            group.range,
+                            PQ_HISTORY_REPLY_LIMITS,
+                            progress,
+                        )
+                        .await)
+                    }),
+                )
+                .await?;
+                stats.address_latency.record(fetch_started.elapsed());
+                match fetched {
+                    Ok(history) => return Ok(AddressFetch::Fetched(history)),
+                    Err(err) => {
+                        // The retry goes over a fresh connection: the address's own with Tor
+                        // on, else the run's, which would otherwise be handed out again as it
+                        // is, dead or not. Without a fresh one there is no retry.
+                        let fresh = match address_connections.as_deref_mut() {
+                            Some(connections) => {
+                                connections.forget(&group.address);
+                                true
+                            }
+                            None => client.reset(),
+                        };
+                        // As before this change: a failed address check does not count
+                        // towards an unreachable endpoint.
+                        match err {
+                            SlipstreamError::Transport(_) => (
+                                SlipstreamError::Wallet(format!("get_taddress_txids: {err}")),
+                                RequestSent::Yes,
+                                fresh,
+                            ),
+                            other => return Err(other),
+                        }
+                    }
+                }
+            }
+            Err(err @ SlipstreamError::Transport(_)) => (err, RequestSent::No, true),
+            Err(err) => return Err(err),
+        };
+        let (failure, sent, fresh) = failure;
+        if retries >= ADDRESS_REQUEST_RETRIES || !fresh {
+            return Ok(AddressFetch::GaveUp { err: failure, sent });
+        }
+        retries += 1;
+        stats.address_retries += 1;
+        debug!(%failure, retries, "address history request failed — retrying on a fresh connection");
+    }
 }
 
 // ── Internal helpers ──────────────────────────────────────────────────────────
@@ -868,7 +1625,7 @@ const PQ_HISTORY_MAX_ROUNDS_PER_PASS: usize = 500;
 ///
 /// librustzcash issues a receiver's history request from its first unchecked height to the
 /// chain tip (zcash/librustzcash#3735), which after a long time offline spans many thousands of
-/// blocks. [`apply_address_request`] fetches only the request's first
+/// blocks. [`fetch_address_history`] fetches only the request's first
 /// `PQ_HISTORY_MAX_WINDOW_BLOCKS` blocks and records that piece, and the wallet's next request
 /// starts where the piece ended. That keeps every reply within the limits of
 /// [`PQ_HISTORY_REPLY_LIMITS`] for 121 blocks.
@@ -880,7 +1637,7 @@ const PQ_HISTORY_MAX_TXS_PER_BLOCK: usize = 100;
 
 /// Most transactions accepted in the reply to a post-quantum history request for a window of
 /// more than one block. A reply that goes past it is not stored and not recorded: the window
-/// is asked again in halves (see [`apply_address_request`]) until a reply fits. A window of one
+/// is asked again in halves (see [`fetch_address_history`]) until a reply fits. A window of one
 /// block has no transaction limit, only the byte limits of [`PqReplyLimits`], because it cannot
 /// be split further and a payer can put any number of transactions into one block.
 ///
@@ -1291,7 +2048,7 @@ fn block_in_storage_order<T>(block: Vec<FetchedTx<T>>) -> Vec<FetchedTx<T>> {
     ordered
 }
 
-/// Skip guards 1-3 of [`apply_address_request`] for one `TransactionsInvolvingAddress` request
+/// Skip guards 1-3 of [`fetch_address_history`] for one `TransactionsInvolvingAddress` request
 /// for a P2PKH or P2SH receiver, encoded as `address`: `Ok(None)` when the request is skipped
 /// (recorded in `skipped_keys` / `stats`), otherwise the effective end-exclusive range end to
 /// serve it with. A post-quantum P2SH receiver's request is served by [`pq_history_action`]
@@ -1444,22 +2201,31 @@ fn address_filter(
 /// they encoded. A post-quantum receiver's request comes here only when
 /// [`pq_history_action`] says to fetch it, with its lookup address (`GetTaddressTxids` is
 /// librustzcash's documented alias of `GetTaddressTransactions`).
-#[allow(clippy::too_many_arguments)] // the request, its encoded address, range end and limits
-async fn apply_address_request(
-    session: &mut WalletSession,
+///
+/// This function is step 4, without the storing: it returns the reply, the request it answers
+/// (narrowed when the window was capped or split) and the end of the range it covers.
+/// [`store_address_history`] stores it and does step 5.
+///
+/// With [`AddressRange::ThroughTip`] (a legacy address's spend search asked through the chain
+/// tip, see [`AddressGroup`]), a reply past [`WIDE_SPEND_SEARCH_MAX_TXS`] or
+/// [`WIDE_SPEND_SEARCH_MAX_BYTES`] is dropped and the first part of the range is asked for
+/// instead, until a reply fits. The wallet is then told that only that part was checked, so its
+/// next request goes on from there, in this run or a later one: nothing has to be remembered
+/// about the address.
+async fn fetch_address_history(
     client: &mut LwdClient,
-    network: &crate::network::SlipstreamNetwork,
     tia: TransactionsInvolvingAddress,
     address: String,
     block_range_end: BlockHeight,
+    range: AddressRange,
     pq_limits: PqReplyLimits,
-    stats: &mut EnhanceStats,
     progress: Option<&Progress>,
-) -> Result<(), SlipstreamError> {
+) -> Result<AddressHistory, SlipstreamError> {
     let start = tia.block_range_start();
     let raw_txs;
     let mut tia = tia;
     let mut block_range_end = block_range_end;
+    let mut splits: u32 = 0;
     match tia.address() {
         TransparentReceiver::PqP2sh(_) => {
             // The request runs to the chain tip, so only its first piece is fetched and recorded:
@@ -1503,22 +2269,41 @@ async fn apply_address_request(
             if window_end != block_range_end {
                 // The wallet records the request that was asked, so it is rebuilt with the
                 // narrower end, with the other fields as the wallet issued them.
-                let narrowed = TransactionDataRequest::transactions_involving_address(
-                    tia.address(),
-                    start,
-                    Some(window_end),
-                    tia.request_at(),
-                    tia.tx_status_filter().clone(),
-                    tia.output_status_filter().clone(),
-                );
-                let TransactionDataRequest::TransactionsInvolvingAddress(narrowed) = narrowed
-                else {
-                    return Err(SlipstreamError::Wallet(
-                        "narrowed address request is not an address request".into(),
-                    ));
-                };
-                tia = narrowed;
+                tia = with_range(&tia, start, window_end)?;
                 block_range_end = window_end;
+            }
+        }
+        TransparentReceiver::Legacy(_) if range == AddressRange::ThroughTip => {
+            // Each pass of the loop asks a shorter range, down to one block, which the count
+            // limit does not apply to: it ends.
+            let mut piece_end = block_range_end;
+            let fetched = loop {
+                let blocks = u32::from(piece_end).saturating_sub(u32::from(start));
+                let mut received = WideReplyReceived::default();
+                let result = grpc::get_taddress_txids_checked(
+                    client,
+                    address_filter(address.clone(), start, piece_end),
+                    progress,
+                    |raw| received.take(raw, blocks),
+                )
+                .await;
+                if result.is_err() && received.overflow && blocks > 1 {
+                    let shorter = received.shorter_end(start, piece_end);
+                    debug!(
+                        blocks,
+                        shorter = u32::from(shorter).saturating_sub(u32::from(start)),
+                        "wide spend search reply over its limits, asking a shorter range"
+                    );
+                    piece_end = shorter;
+                    splits = splits.saturating_add(1);
+                    continue;
+                }
+                break result;
+            };
+            raw_txs = fetched;
+            if piece_end != block_range_end {
+                tia = with_range(&tia, start, piece_end)?;
+                block_range_end = piece_end;
             }
         }
         TransparentReceiver::Legacy(_) => {
@@ -1530,17 +2315,34 @@ async fn apply_address_request(
             .await;
         }
     }
-    let raw_txs = raw_txs.map_err(|e| {
-        if e.counts_as_unreachable() {
-            SlipstreamError::Wallet(format!("get_taddress_txids: {e}"))
-        } else {
-            e
-        }
-    })?;
+    let raw_txs = raw_txs?;
     if let Some(p) = progress {
         p.touch(); // liveness: the address-history answer is forward progress
     }
+    Ok(AddressHistory {
+        raw_txs,
+        request: tia,
+        end: block_range_end,
+        splits,
+    })
+}
 
+/// Stores the transactions of `history` that its request's filter keeps, and notifies the wallet
+/// that the request was checked through the last block of the range the reply covers (steps 4
+/// and 5 of [`fetch_address_history`]). A failed store returns before the notification.
+fn store_address_history(
+    session: &mut WalletSession,
+    network: &crate::network::SlipstreamNetwork,
+    history: AddressHistory,
+    stats: &mut EnhanceStats,
+    progress: Option<&Progress>,
+) -> Result<(), SlipstreamError> {
+    let AddressHistory {
+        raw_txs,
+        request: tia,
+        end: block_range_end,
+        splits: _,
+    } = history;
     let tx_status_filter = tia.tx_status_filter().clone();
 
     let mut fetched = Vec::with_capacity(raw_txs.len());
@@ -1597,6 +2399,42 @@ async fn apply_address_request(
         .map_err(|e| SlipstreamError::wallet("notify_address_checked", &e))?;
 
     Ok(())
+}
+
+/// One address history request fetched over `client` and stored, as one enhancement round does
+/// for a request of its own: [`fetch_address_history`] over the window the wallet asked for, then
+/// [`store_address_history`].
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)] // the request, its encoded address, range end and limits
+async fn apply_address_request(
+    session: &mut WalletSession,
+    client: &mut LwdClient,
+    network: &crate::network::SlipstreamNetwork,
+    tia: TransactionsInvolvingAddress,
+    address: String,
+    block_range_end: BlockHeight,
+    pq_limits: PqReplyLimits,
+    stats: &mut EnhanceStats,
+    progress: Option<&Progress>,
+) -> Result<(), SlipstreamError> {
+    let history = fetch_address_history(
+        client,
+        tia,
+        address,
+        block_range_end,
+        AddressRange::AsIssued,
+        pq_limits,
+        progress,
+    )
+    .await
+    .map_err(|e| {
+        if e.counts_as_unreachable() {
+            SlipstreamError::Wallet(format!("get_taddress_txids: {e}"))
+        } else {
+            e
+        }
+    })?;
+    store_address_history(session, network, history, stats, progress)
 }
 
 #[cfg(test)]
@@ -2968,5 +3806,1148 @@ mod tests {
             early.skipped + 1,
             "the deferral was not counted; the unsupported skip is"
         );
+    }
+
+    // ── Spend search: one fetch per address and range, one connection per address ──
+
+    /// The first block of the test wallets, and of the outputs queued in them: after Blossom, so
+    /// the wallet's spend search windows are 41 blocks.
+    const SPEND_SEARCH_FIRST: u32 = 663_150;
+
+    /// A mainnet wallet in `dir` with one account, born just before [`SPEND_SEARCH_FIRST`], and
+    /// its chain tip at `tip`.
+    fn spend_search_wallet(dir: &tempfile::TempDir, tip: u32) -> WalletSession {
+        let mut session = fresh_wallet(dir);
+        let ufvk = zcash_keys::keys::UnifiedFullViewingKey::decode(
+            &session.network,
+            crate::wallet_session::TEST_UFVK,
+        )
+        .expect("decode TEST_UFVK");
+        let birthday = zcash_client_backend::proto::service::TreeState {
+            network: "main".into(),
+            height: u64::from(SPEND_SEARCH_FIRST) - 1,
+            hash: "0".repeat(64),
+            time: 1,
+            ..Default::default()
+        };
+        session.import_account(&ufvk, birthday).expect("import");
+        session.update_chain_tip(u64::from(tip)).expect("chain tip");
+        session
+    }
+
+    /// Stores an unspent output of the wallet's `receiver`-th external transparent address,
+    /// mined at `height` in a transaction of its own (`id` makes its txid), and queues the search
+    /// for its spend, as storing a wallet transaction does. Returns the address.
+    fn queue_spend_search(dir: &tempfile::TempDir, receiver: u32, id: u8, height: u32) -> String {
+        let db = rusqlite::Connection::open(dir.path().join("data.db")).expect("side connection");
+        let (address_id, account_id, address): (i64, i64, String) = db
+            .query_row(
+                "SELECT id, account_id, cached_transparent_receiver_address FROM addresses
+                 WHERE key_scope = 0 AND cached_transparent_receiver_address IS NOT NULL
+                 ORDER BY transparent_child_index LIMIT 1 OFFSET ?1",
+                [receiver],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .expect("an external transparent address of the account");
+        db.execute(
+            "INSERT INTO transactions (txid, mined_height, min_observed_height)
+             VALUES (?1, ?2, ?2)",
+            rusqlite::params![&[id; 32][..], height],
+        )
+        .expect("a mined transaction");
+        let transaction = db.last_insert_rowid();
+        db.execute(
+            "INSERT INTO transparent_received_outputs
+                 (transaction_id, output_index, account_id, address, script, value_zat, address_id)
+             VALUES (?1, 0, ?2, ?3, x'00', 10000, ?4)",
+            rusqlite::params![transaction, account_id, address, address_id],
+        )
+        .expect("an unspent output");
+        db.execute(
+            "INSERT INTO transparent_spend_search_queue (address, transaction_id, output_index)
+             VALUES (?1, ?2, 0)",
+            rusqlite::params![address, transaction],
+        )
+        .expect("a queued spend search");
+        address
+    }
+
+    /// The height through which each stored output is known unspent, in the order stored.
+    fn checked_heights(dir: &tempfile::TempDir) -> Vec<Option<u32>> {
+        let db = rusqlite::Connection::open(dir.path().join("data.db")).expect("side connection");
+        let mut rows = db
+            .prepare(
+                "SELECT max_observed_unspent_height FROM transparent_received_outputs ORDER BY id",
+            )
+            .expect("a query");
+        rows.query_map([], |row| row.get(0))
+            .expect("rows")
+            .collect::<Result<_, _>>()
+            .expect("heights")
+    }
+
+    /// The spend searches the wallet is due.
+    fn spend_searches(session: &mut WalletSession) -> Vec<TransactionsInvolvingAddress> {
+        session
+            .db_mut()
+            .transaction_data_requests()
+            .expect("requests")
+            .into_iter()
+            .filter_map(|request| match request {
+                TransactionDataRequest::TransactionsInvolvingAddress(tia)
+                    if is_spend_search(&tia) =>
+                {
+                    Some(tia)
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The address and the inclusive block range of each request a fixture server answered.
+    fn asked_of(bodies: &Arc<std::sync::Mutex<Vec<Vec<u8>>>>) -> Vec<(String, u32, u32)> {
+        bodies
+            .lock()
+            .expect("the fixture's record")
+            .iter()
+            .map(|body| {
+                let filter = TransparentAddressBlockFilter::decode(&body[..]).expect("a filter");
+                let range = filter.range.expect("a range");
+                let height = |id: Option<BlockId>| {
+                    u32::try_from(id.expect("a height").height).expect("a block height")
+                };
+                (filter.address, height(range.start), height(range.end))
+            })
+            .collect()
+    }
+
+    /// The servers of a test, by the address whose requests they answer.
+    type Servers =
+        HashMap<String, std::collections::VecDeque<Result<grpc::LwdTransport, SlipstreamError>>>;
+
+    /// Address connections for tests: each connect for an address takes the next of the address's
+    /// `servers`, and the connections are kept as the Tor client keeps them
+    /// ([`crate::connector::AddressConnections`]).
+    #[derive(Default)]
+    struct FixtureConnections {
+        kept: crate::connector::AddressConnections,
+        servers: Servers,
+        /// The address of each connection opened, in order.
+        opened: Vec<String>,
+        /// The address of each connection dropped, in order.
+        forgotten: Vec<String>,
+    }
+
+    impl FixtureConnections {
+        fn endpoint() -> Endpoint {
+            Endpoint {
+                host: "server.invalid".into(),
+                port: 443,
+                tls: true,
+            }
+        }
+
+        /// The next connect for `address` opens a connection to `server`, or fails with it.
+        fn serve(&mut self, address: &str, server: Result<grpc::LwdTransport, SlipstreamError>) {
+            self.servers
+                .entry(address.to_owned())
+                .or_default()
+                .push_back(server);
+        }
+    }
+
+    impl AddressConnector for FixtureConnections {
+        async fn connect(
+            &mut self,
+            address: &str,
+        ) -> Result<(TrackedConnection, ConnectionUse), SlipstreamError> {
+            let (servers, opened) = (&mut self.servers, &mut self.opened);
+            self.kept
+                .get_or_open(
+                    &OhttpNetworks::default(),
+                    &Self::endpoint(),
+                    address,
+                    Instant::now(),
+                    || {
+                        opened.push(address.to_owned());
+                        let server = servers
+                            .get_mut(address)
+                            .and_then(std::collections::VecDeque::pop_front)
+                            .expect("a server for every connect");
+                        std::future::ready(server.map(TrackedConnection::plain))
+                    },
+                )
+                .await
+        }
+
+        fn forget(&mut self, address: &str) {
+            self.forgotten.push(address.to_owned());
+            self.kept.forget(&Self::endpoint(), address);
+        }
+    }
+
+    /// A fixture server that answers `replies` address history requests with no transactions.
+    async fn quiet_server(
+        replies: usize,
+    ) -> (
+        grpc::LwdTransport,
+        grpc::SeenPaths,
+        Arc<std::sync::Mutex<Vec<Vec<u8>>>>,
+    ) {
+        grpc::fixture_transport_requests((0..replies).map(|_| stream_reply(&[])).collect(), false)
+            .await
+    }
+
+    /// One enhancement pass with the address history requests over `connections` (Tor on), or
+    /// over `connection` when there are none (Tor off).
+    async fn spend_search_pass<F, Fut, A>(
+        session: &mut WalletSession,
+        connection: &mut LazyConnection<TrackedConnection, F>,
+        connections: Option<&mut A>,
+        options: EnhanceOptions,
+        skipped_keys: &mut HashSet<String>,
+    ) -> Result<EnhanceStats, SlipstreamError>
+    where
+        F: FnMut() -> Fut,
+        Fut: std::future::Future<Output = Result<TrackedConnection, SlipstreamError>>,
+        A: AddressConnector,
+    {
+        run_enhancement_pass_over(
+            session,
+            connection,
+            &mut Advertises::new(PqTransparentSupport::Unsupported),
+            &StoppedClock(SystemTime::now()),
+            crate::network::SlipstreamNetwork::MAIN,
+            None,
+            skipped_keys,
+            &mut None,
+            None,
+            options,
+            connections,
+        )
+        .await
+    }
+
+    const WIDE: EnhanceOptions = EnhanceOptions {
+        wide_spend_search: true,
+    };
+    const WINDOWS: EnhanceOptions = EnhanceOptions {
+        wide_spend_search: false,
+    };
+
+    /// The wallet issues one spend search per output. Three outputs of one address with the same
+    /// unchecked range give three equal requests per round: each round fetches the range once,
+    /// and the one answer records all three outputs as checked.
+    #[tokio::test]
+    async fn outputs_of_one_address_and_range_share_one_fetch() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut session = spend_search_wallet(&dir, SPEND_SEARCH_FIRST + 250);
+        let address = queue_spend_search(&dir, 0, 1, SPEND_SEARCH_FIRST);
+        queue_spend_search(&dir, 0, 2, SPEND_SEARCH_FIRST);
+        queue_spend_search(&dir, 0, 3, SPEND_SEARCH_FIRST);
+        assert_eq!(spend_searches(&mut session).len(), 3, "one per output");
+
+        let (transport, seen, bodies) = quiet_server(3).await;
+        let mut connection = LazyConnection::new(move || {
+            std::future::ready(Ok(TrackedConnection::plain(transport.clone())))
+        });
+        let stats = spend_search_pass(
+            &mut session,
+            &mut connection,
+            None::<&mut FixtureConnections>,
+            WINDOWS,
+            &mut HashSet::new(),
+        )
+        .await
+        .expect("the server answers");
+
+        assert_eq!(
+            *seen.lock().expect("the fixture's record"),
+            [GET_TADDRESS_TXIDS, GET_TADDRESS_TXIDS, GET_TADDRESS_TXIDS],
+            "one fetch per round"
+        );
+        let first = SPEND_SEARCH_FIRST;
+        assert_eq!(
+            asked_of(&bodies),
+            [
+                (address.clone(), first, first + 40),
+                (address.clone(), first + 41, first + 81),
+                (address, first + 82, first + 122),
+            ],
+            "the wallet's 41-block windows, each asked once"
+        );
+        assert_eq!(stats.address_requests, 9);
+        assert_eq!(stats.address_fetches, 3);
+        assert_eq!(stats.address_duplicates, 6);
+        assert_eq!(stats.wide_fetches, 0);
+        assert_eq!(stats.addresses, 1);
+        assert_eq!(
+            checked_heights(&dir),
+            [Some(first + 122); 3],
+            "every output is recorded as checked through the last window"
+        );
+    }
+
+    /// Requests of one address over different ranges are fetched separately, over the one
+    /// connection of the address; another address gets a connection of its own, and nothing goes
+    /// over the run's own connection.
+    #[tokio::test]
+    async fn the_requests_of_an_address_share_its_connection_only() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        // A tip within one window of every output: one round checks them through the tip.
+        let tip = SPEND_SEARCH_FIRST + 20;
+        let mut session = spend_search_wallet(&dir, tip);
+        let first = queue_spend_search(&dir, 0, 1, SPEND_SEARCH_FIRST);
+        queue_spend_search(&dir, 0, 2, SPEND_SEARCH_FIRST + 10);
+        let second = queue_spend_search(&dir, 1, 3, SPEND_SEARCH_FIRST);
+        assert_ne!(first, second);
+
+        let mut connections = FixtureConnections::default();
+        let (first_server, _, first_bodies) = quiet_server(2).await;
+        let (second_server, _, second_bodies) = quiet_server(2).await;
+        connections.serve(&first, Ok(first_server));
+        connections.serve(&second, Ok(second_server));
+        let own_connects = std::cell::Cell::new(0u32);
+        let stats = spend_search_pass(
+            &mut session,
+            &mut no_server(&own_connects),
+            Some(&mut connections),
+            WINDOWS,
+            &mut HashSet::new(),
+        )
+        .await
+        .expect("the servers answer");
+
+        let mut opened = connections.opened.clone();
+        opened.sort();
+        let mut expected = vec![first.clone(), second.clone()];
+        expected.sort();
+        assert_eq!(opened, expected, "one connection per address");
+        let mut asked = asked_of(&first_bodies);
+        asked.sort();
+        assert_eq!(
+            asked,
+            [
+                (first.clone(), SPEND_SEARCH_FIRST, tip),
+                (first, SPEND_SEARCH_FIRST + 10, tip),
+            ],
+            "both ranges of the first address over its connection"
+        );
+        assert_eq!(
+            asked_of(&second_bodies),
+            [(second, SPEND_SEARCH_FIRST, tip)],
+            "the second address over its own"
+        );
+        assert_eq!(stats.address_connects, 2);
+        assert_eq!(stats.address_connection_reuses, 1);
+        assert_eq!(stats.address_fetches, 3);
+        assert_eq!(stats.addresses, 2);
+        assert_eq!(
+            own_connects.get(),
+            0,
+            "nothing over the run's own connection"
+        );
+        assert!(connections.forgotten.is_empty());
+    }
+
+    /// The connection of an address serves its windows round after round, and run after run of
+    /// the same session.
+    #[tokio::test]
+    async fn an_address_connection_is_reused_across_rounds_and_runs() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut session = spend_search_wallet(&dir, SPEND_SEARCH_FIRST + 250);
+        let address = queue_spend_search(&dir, 0, 1, SPEND_SEARCH_FIRST);
+
+        let mut connections = FixtureConnections::default();
+        let (server, seen, _) = quiet_server(6).await;
+        connections.serve(&address, Ok(server));
+        let own_connects = std::cell::Cell::new(0u32);
+        let mut reuses = 0;
+        for _run in 0..2 {
+            let stats = spend_search_pass(
+                &mut session,
+                &mut no_server(&own_connects),
+                Some(&mut connections),
+                WINDOWS,
+                &mut HashSet::new(),
+            )
+            .await
+            .expect("the server answers");
+            assert_eq!(stats.address_fetches, 3, "three rounds, a window each");
+            reuses += stats.address_connection_reuses;
+        }
+
+        assert_eq!(connections.opened, [address], "one connect in all");
+        assert_eq!(reuses, 5);
+        assert_eq!(seen.lock().expect("the fixture's record").len(), 6);
+        assert_eq!(
+            checked_heights(&dir),
+            [Some(SPEND_SEARCH_FIRST + 245)],
+            "six windows of 41 blocks"
+        );
+    }
+
+    /// A request that fails on its connection is retried once on a fresh connection for the same
+    /// address, and the failed one is dropped.
+    #[tokio::test]
+    async fn a_failed_request_is_retried_once_on_a_fresh_connection() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let tip = SPEND_SEARCH_FIRST + 20;
+        let mut session = spend_search_wallet(&dir, tip);
+        let address = queue_spend_search(&dir, 0, 1, SPEND_SEARCH_FIRST);
+
+        let mut connections = FixtureConnections::default();
+        // Unavailable (14), as a broken circuit or relay reads.
+        let (failing, failing_seen, _) =
+            grpc::fixture_transport_requests(vec![grpc::grpc_status_reply("14")], false).await;
+        let (healthy, _, healthy_bodies) = quiet_server(1).await;
+        connections.serve(&address, Ok(failing));
+        connections.serve(&address, Ok(healthy));
+        let own_connects = std::cell::Cell::new(0u32);
+        let stats = spend_search_pass(
+            &mut session,
+            &mut no_server(&own_connects),
+            Some(&mut connections),
+            WINDOWS,
+            &mut HashSet::new(),
+        )
+        .await
+        .expect("the retry is answered");
+
+        assert_eq!(
+            connections.opened,
+            [address.clone(), address.clone()],
+            "a fresh connection for the retry"
+        );
+        assert_eq!(connections.forgotten, std::slice::from_ref(&address));
+        assert_eq!(failing_seen.lock().expect("the fixture's record").len(), 1);
+        assert_eq!(
+            asked_of(&healthy_bodies),
+            [(address, SPEND_SEARCH_FIRST, tip)]
+        );
+        assert_eq!(stats.address_retries, 1);
+        assert_eq!(stats.address_failures, 0);
+        assert_eq!(stats.address_latency.count(), 2);
+        assert_eq!(checked_heights(&dir), [Some(tip)]);
+    }
+
+    /// An address whose request fails again on its retry is given up for the run: it is not
+    /// recorded as checked and not asked again in the run's later rounds, and the run goes on
+    /// to the other addresses and succeeds.
+    #[tokio::test]
+    async fn an_address_given_up_does_not_fail_the_others() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let tip = SPEND_SEARCH_FIRST + 20;
+        let mut session = spend_search_wallet(&dir, tip);
+        let failing = queue_spend_search(&dir, 0, 1, SPEND_SEARCH_FIRST);
+        let healthy = queue_spend_search(&dir, 1, 2, SPEND_SEARCH_FIRST);
+
+        let mut connections = FixtureConnections::default();
+        for _ in 0..2 {
+            connections.serve(
+                &failing,
+                Err(SlipstreamError::Transport("no circuit in this test".into())),
+            );
+        }
+        let (server, _, bodies) = quiet_server(1).await;
+        connections.serve(&healthy, Ok(server));
+        let own_connects = std::cell::Cell::new(0u32);
+        let stats = spend_search_pass(
+            &mut session,
+            &mut no_server(&own_connects),
+            Some(&mut connections),
+            WINDOWS,
+            &mut HashSet::new(),
+        )
+        .await
+        .expect("one address given up does not fail the run");
+
+        assert_eq!(
+            connections
+                .opened
+                .iter()
+                .filter(|address| **address == failing)
+                .count(),
+            2,
+            "one try and one retry, and no more in the run's later rounds"
+        );
+        assert_eq!(asked_of(&bodies), [(healthy, SPEND_SEARCH_FIRST, tip)]);
+        assert_eq!(stats.address_retries, 1);
+        assert_eq!(stats.address_failures, 1);
+        assert_eq!(
+            checked_heights(&dir),
+            [None, Some(tip)],
+            "only the answered address is recorded as checked"
+        );
+        assert_eq!(
+            spend_searches(&mut session).len(),
+            1,
+            "the wallet still asks for the address given up"
+        );
+    }
+
+    /// A run gives up at most [`MAX_FAILED_ADDRESSES_PER_RUN`] addresses: with the third it
+    /// stops with that failure, after one try and one retry for each.
+    #[tokio::test]
+    async fn a_run_stops_after_three_addresses_given_up() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut session = spend_search_wallet(&dir, SPEND_SEARCH_FIRST + 20);
+        let mut connections = FixtureConnections::default();
+        for receiver in 0..4 {
+            let address =
+                queue_spend_search(&dir, receiver, 1 + receiver as u8, SPEND_SEARCH_FIRST);
+            for _ in 0..2 {
+                connections.serve(
+                    &address,
+                    Err(SlipstreamError::Transport("no circuit in this test".into())),
+                );
+            }
+        }
+        let own_connects = std::cell::Cell::new(0u32);
+        let err = spend_search_pass(
+            &mut session,
+            &mut no_server(&own_connects),
+            Some(&mut connections),
+            WINDOWS,
+            &mut HashSet::new(),
+        )
+        .await
+        .expect_err("the third address given up stops the run");
+
+        assert!(matches!(err, SlipstreamError::Transport(_)), "{err}");
+        assert_eq!(
+            connections.opened.len(),
+            2 * MAX_FAILED_ADDRESSES_PER_RUN,
+            "the fourth address is not tried"
+        );
+        assert_eq!(checked_heights(&dir), [None; 4]);
+    }
+
+    /// A rate limit is not retried on a fresh connection, which would reach the same paused
+    /// relay: it ends the run at once, for the caller's backoff.
+    #[tokio::test]
+    async fn a_rate_limited_connect_is_not_retried() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut session = spend_search_wallet(&dir, SPEND_SEARCH_FIRST + 20);
+        let address = queue_spend_search(&dir, 0, 1, SPEND_SEARCH_FIRST);
+        let mut connections = FixtureConnections::default();
+        connections.serve(
+            &address,
+            Err(SlipstreamError::RateLimited("paused in this test".into())),
+        );
+        let own_connects = std::cell::Cell::new(0u32);
+        let err = spend_search_pass(
+            &mut session,
+            &mut no_server(&own_connects),
+            Some(&mut connections),
+            WINDOWS,
+            &mut HashSet::new(),
+        )
+        .await
+        .expect_err("the rate limit ends the run");
+        assert!(matches!(err, SlipstreamError::RateLimited(_)), "{err}");
+        assert_eq!(connections.opened.len(), 1);
+    }
+
+    /// With the wide spend search, every search of one address is answered by one request from
+    /// the lowest of their starts through the chain tip, and the wallet records every output of
+    /// the address as checked through the tip: it issues no further search for it.
+    #[tokio::test]
+    async fn a_wide_spend_search_asks_once_through_the_tip() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        // 250 blocks: seven of the wallet's 41-block windows.
+        let tip = SPEND_SEARCH_FIRST + 250;
+        let mut session = spend_search_wallet(&dir, tip);
+        let address = queue_spend_search(&dir, 0, 1, SPEND_SEARCH_FIRST + 30);
+        queue_spend_search(&dir, 0, 2, SPEND_SEARCH_FIRST);
+        queue_spend_search(&dir, 0, 3, SPEND_SEARCH_FIRST + 30);
+
+        let mut connections = FixtureConnections::default();
+        let (server, seen, bodies) = quiet_server(1).await;
+        connections.serve(&address, Ok(server));
+        let own_connects = std::cell::Cell::new(0u32);
+        let stats = spend_search_pass(
+            &mut session,
+            &mut no_server(&own_connects),
+            Some(&mut connections),
+            WIDE,
+            &mut HashSet::new(),
+        )
+        .await
+        .expect("the server answers");
+
+        assert_eq!(
+            *seen.lock().expect("the fixture's record"),
+            [GET_TADDRESS_TXIDS]
+        );
+        assert_eq!(
+            asked_of(&bodies),
+            [(address.clone(), SPEND_SEARCH_FIRST, tip)],
+            "one request, from the lowest start through the tip"
+        );
+        assert_eq!(stats.address_requests, 3);
+        assert_eq!(stats.address_fetches, 1);
+        assert_eq!(stats.wide_fetches, 1);
+        assert_eq!(stats.address_duplicates, 2);
+        assert_eq!(connections.opened, [address]);
+        assert_eq!(
+            checked_heights(&dir),
+            [Some(tip); 3],
+            "every output is recorded as checked through the tip"
+        );
+        assert!(
+            spend_searches(&mut session).is_empty(),
+            "the walk ended in one request"
+        );
+    }
+
+    /// Without the wide spend search the same wallet is asked window by window, as before.
+    #[tokio::test]
+    async fn without_the_wide_spend_search_the_windows_are_kept() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut session = spend_search_wallet(&dir, SPEND_SEARCH_FIRST + 250);
+        let address = queue_spend_search(&dir, 0, 1, SPEND_SEARCH_FIRST);
+
+        let (transport, _, bodies) = quiet_server(3).await;
+        let mut connection = LazyConnection::new(move || {
+            std::future::ready(Ok(TrackedConnection::plain(transport.clone())))
+        });
+        spend_search_pass(
+            &mut session,
+            &mut connection,
+            None::<&mut FixtureConnections>,
+            WINDOWS,
+            &mut HashSet::new(),
+        )
+        .await
+        .expect("the server answers");
+
+        assert_eq!(
+            asked_of(&bodies).first(),
+            Some(&(address, SPEND_SEARCH_FIRST, SPEND_SEARCH_FIRST + 40))
+        );
+        assert_eq!(
+            spend_searches(&mut session).len(),
+            1,
+            "the walk goes on in the next run"
+        );
+    }
+
+    /// A wide reply past its limits is dropped as soon as the transaction past the limit
+    /// arrives, and the first part of the range is asked for instead. The wallet records that
+    /// part, and its next request goes on from there through the tip. Nothing about the address
+    /// is kept for the rest of the pass or for the next one: a later pass does not download the
+    /// oversized reply again.
+    #[tokio::test]
+    async fn a_wide_reply_over_its_limits_is_asked_again_over_a_shorter_range() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let tip = SPEND_SEARCH_FIRST + 250;
+        let mut session = spend_search_wallet(&dir, tip);
+        let address = queue_spend_search(&dir, 0, 1, SPEND_SEARCH_FIRST);
+
+        let too_many: Vec<Vec<u8>> = (0..=WIDE_SPEND_SEARCH_MAX_TXS)
+            .map(|_| {
+                RawTransaction {
+                    data: Vec::new(),
+                    height: u64::from(SPEND_SEARCH_FIRST),
+                }
+                .encode_to_vec()
+            })
+            .collect();
+        let (transport, _, bodies) = grpc::fixture_transport_requests(
+            vec![
+                stream_reply(&too_many),
+                stream_reply(&[]),
+                stream_reply(&[]),
+            ],
+            false,
+        )
+        .await;
+        let mut connection = LazyConnection::new(move || {
+            std::future::ready(Ok(TrackedConnection::plain(transport.clone())))
+        });
+        let mut skipped_keys = HashSet::new();
+        let stats = spend_search_pass(
+            &mut session,
+            &mut connection,
+            None::<&mut FixtureConnections>,
+            WIDE,
+            &mut skipped_keys,
+        )
+        .await
+        .expect("the shorter ranges are answered");
+
+        let first = SPEND_SEARCH_FIRST;
+        assert_eq!(
+            asked_of(&bodies),
+            [
+                (address.clone(), first, tip),
+                (address.clone(), first, first + 124),
+                (address.clone(), first + 125, tip),
+            ],
+            "the wide request, its first half, then the rest through the tip"
+        );
+        assert_eq!(stats.wide_fetches, 2);
+        assert_eq!(stats.wide_splits, 1);
+        assert_eq!(stats.wide_fallbacks, 0);
+        assert!(
+            !skipped_keys.contains(&wide_fallback_key(&address)),
+            "the address is not marked for its windows"
+        );
+        assert_eq!(checked_heights(&dir), [Some(tip)]);
+
+        // The next pass starts with no record of the address and has nothing left to ask: a
+        // server that would fail any request is not reached.
+        let own_connects = std::cell::Cell::new(0u32);
+        let next = spend_search_pass(
+            &mut session,
+            &mut no_server(&own_connects),
+            None::<&mut FixtureConnections>,
+            WIDE,
+            &mut HashSet::new(),
+        )
+        .await
+        .expect("nothing to ask");
+        assert_eq!(next.address_fetches, 0);
+        assert_eq!(own_connects.get(), 0);
+    }
+
+    /// A reply that keeps going past the limits is asked over shorter and shorter ranges, down
+    /// to one block. The count limit does not apply to one block, so the search always ends.
+    #[tokio::test]
+    async fn a_wide_range_is_shortened_down_to_one_block() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let tip = SPEND_SEARCH_FIRST + 3;
+        let mut session = spend_search_wallet(&dir, tip);
+        let address = queue_spend_search(&dir, 0, 1, SPEND_SEARCH_FIRST);
+
+        let too_many: Vec<Vec<u8>> = (0..=WIDE_SPEND_SEARCH_MAX_TXS)
+            .map(|_| {
+                RawTransaction {
+                    data: Vec::new(),
+                    height: 0,
+                }
+                .encode_to_vec()
+            })
+            .collect();
+        // 4 blocks, then 2, both over; the single block answers, and so does the rest.
+        let (transport, _, bodies) = grpc::fixture_transport_requests(
+            vec![
+                stream_reply(&too_many),
+                stream_reply(&too_many),
+                stream_reply(&[]),
+                stream_reply(&[]),
+            ],
+            false,
+        )
+        .await;
+        let mut connection = LazyConnection::new(move || {
+            std::future::ready(Ok(TrackedConnection::plain(transport.clone())))
+        });
+        let stats = spend_search_pass(
+            &mut session,
+            &mut connection,
+            None::<&mut FixtureConnections>,
+            WIDE,
+            &mut HashSet::new(),
+        )
+        .await
+        .expect("the single block is answered");
+
+        let first = SPEND_SEARCH_FIRST;
+        assert_eq!(
+            asked_of(&bodies),
+            [
+                (address.clone(), first, tip),
+                (address.clone(), first, first + 1),
+                (address.clone(), first, first),
+                (address.clone(), first + 1, tip),
+            ]
+        );
+        assert_eq!(stats.wide_splits, 2);
+        assert_eq!(checked_heights(&dir), [Some(tip)]);
+    }
+
+    /// The shorter range after a reply over the limits: up to the highest block received when
+    /// that is inside the range, else the first half; always shorter, never empty.
+    #[test]
+    fn the_shorter_range_follows_the_reply_or_halves() {
+        let height = BlockHeight::from_u32;
+        let received = |highest: u64| WideReplyReceived {
+            highest,
+            overflow: true,
+            ..WideReplyReceived::default()
+        };
+        // In block order the reply stopped inside block 140: 100..140 is what fitted.
+        assert_eq!(
+            received(140).shorter_end(height(100), height(1_000)),
+            height(140)
+        );
+        // Everything in the first block, heights out of the range, or none: half.
+        for highest in [100, 99, 0, 1_000, 5_000, u64::MAX] {
+            assert_eq!(
+                received(highest).shorter_end(height(100), height(1_000)),
+                height(550),
+                "highest {highest}"
+            );
+        }
+        // Two blocks become one; one block is not asked to be shortened, and would stay one.
+        assert_eq!(
+            received(0).shorter_end(height(100), height(102)),
+            height(101)
+        );
+        assert_eq!(
+            received(101).shorter_end(height(100), height(102)),
+            height(101)
+        );
+
+        // One block has no count limit, only the byte limit.
+        let mut one_block = WideReplyReceived::default();
+        let mut several = WideReplyReceived::default();
+        let empty = || RawTransaction {
+            data: Vec::new(),
+            height: 100,
+        };
+        for _ in 0..WIDE_SPEND_SEARCH_MAX_TXS {
+            one_block.take(empty(), 1).expect("within the limits");
+            several.take(empty(), 2).expect("within the limits");
+        }
+        one_block
+            .take(empty(), 1)
+            .expect("no count limit for one block");
+        assert!(several.take(empty(), 2).is_err());
+        assert!(several.overflow && !one_block.overflow);
+        let big = RawTransaction {
+            data: vec![0; WIDE_SPEND_SEARCH_MAX_BYTES + 1],
+            height: 100,
+        };
+        assert!(one_block.take(big, 1).is_err());
+        assert!(one_block.overflow);
+    }
+
+    /// With Tor off the address requests go over the run's own connection. A request that fails
+    /// on it is retried on a fresh one: the run connects again instead of sending the retry
+    /// over the connection that just failed.
+    #[tokio::test]
+    async fn with_tor_off_a_failed_request_is_retried_on_a_fresh_connection() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let tip = SPEND_SEARCH_FIRST + 20;
+        let mut session = spend_search_wallet(&dir, tip);
+        let address = queue_spend_search(&dir, 0, 1, SPEND_SEARCH_FIRST);
+
+        // Unavailable (14), as a connection that went away reads. It has no second answer: a
+        // retry over it would find the fixture closed.
+        let (failing, failing_seen, _) =
+            grpc::fixture_transport_requests(vec![grpc::grpc_status_reply("14")], false).await;
+        let (healthy, _, healthy_bodies) = quiet_server(1).await;
+        let mut servers = std::collections::VecDeque::from([failing, healthy]);
+        let connects = std::cell::Cell::new(0u32);
+        let mut connection = LazyConnection::new(|| {
+            connects.set(connects.get() + 1);
+            let server = servers.pop_front().expect("a server for every connect");
+            std::future::ready(Ok(TrackedConnection::plain(server)))
+        });
+        let stats = spend_search_pass(
+            &mut session,
+            &mut connection,
+            None::<&mut FixtureConnections>,
+            WINDOWS,
+            &mut HashSet::new(),
+        )
+        .await
+        .expect("the retry is answered");
+
+        assert_eq!(connects.get(), 2, "a fresh connection for the retry");
+        assert_eq!(failing_seen.lock().expect("the fixture's record").len(), 1);
+        assert_eq!(
+            asked_of(&healthy_bodies),
+            [(address, SPEND_SEARCH_FIRST, tip)]
+        );
+        assert_eq!(stats.address_retries, 1);
+        assert_eq!(stats.address_failures, 0);
+        assert_eq!(checked_heights(&dir), [Some(tip)]);
+    }
+
+    /// The engine's last run of a pass goes over the connection the pass has used since it
+    /// started ([`LazyConnection::starting_with`]). A request that fails on it is retried on a
+    /// connection opened for the retry, not on that one again.
+    #[tokio::test]
+    async fn a_run_over_a_held_connection_retries_on_a_new_one() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let tip = SPEND_SEARCH_FIRST + 20;
+        let mut session = spend_search_wallet(&dir, tip);
+        let address = queue_spend_search(&dir, 0, 1, SPEND_SEARCH_FIRST);
+
+        // The held connection went silent: unavailable (14), and it has no second answer.
+        let (held, held_seen, _) =
+            grpc::fixture_transport_requests(vec![grpc::grpc_status_reply("14")], false).await;
+        let (fresh, _, fresh_bodies) = quiet_server(1).await;
+        let reconnects = std::cell::Cell::new(0u32);
+        let mut connection = LazyConnection::starting_with(TrackedConnection::plain(held), || {
+            reconnects.set(reconnects.get() + 1);
+            std::future::ready(Ok(TrackedConnection::plain(fresh.clone())))
+        });
+        let stats = spend_search_pass(
+            &mut session,
+            &mut connection,
+            None::<&mut FixtureConnections>,
+            WINDOWS,
+            &mut HashSet::new(),
+        )
+        .await
+        .expect("the retry is answered");
+
+        assert_eq!(held_seen.lock().expect("the fixture's record").len(), 1);
+        assert_eq!(reconnects.get(), 1, "one connection opened, for the retry");
+        assert_eq!(
+            asked_of(&fresh_bodies),
+            [(address, SPEND_SEARCH_FIRST, tip)]
+        );
+        assert_eq!((stats.address_retries, stats.address_failures), (1, 0));
+        assert_eq!(checked_heights(&dir), [Some(tip)]);
+    }
+
+    /// A run over the host's client has no other connection to retry on
+    /// ([`LazyConnection::fixed`]): a failed request is given up at once, not sent again over
+    /// the connection that just failed.
+    #[tokio::test]
+    async fn a_run_over_the_hosts_client_does_not_retry() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let tip = SPEND_SEARCH_FIRST + 20;
+        let mut session = spend_search_wallet(&dir, tip);
+        queue_spend_search(&dir, 0, 1, SPEND_SEARCH_FIRST);
+
+        // One answer only: a second request over it would find the fixture closed.
+        let (only, seen, _) =
+            grpc::fixture_transport_requests(vec![grpc::grpc_status_reply("14")], false).await;
+        let mut connection = LazyConnection::fixed(move || {
+            std::future::ready(Ok(TrackedConnection::plain(only.clone())))
+        });
+        let stats = spend_search_pass(
+            &mut session,
+            &mut connection,
+            None::<&mut FixtureConnections>,
+            WINDOWS,
+            &mut HashSet::new(),
+        )
+        .await
+        .expect("one address given up does not fail the run");
+
+        assert_eq!(seen.lock().expect("the fixture's record").len(), 1);
+        assert_eq!((stats.address_retries, stats.address_failures), (0, 1));
+        assert_eq!(checked_heights(&dir), [None]);
+    }
+
+    /// A wide request that was sent and failed marks the address for its windows for the rest
+    /// of the pass. A connection that never opened does not: the request was not sent, so
+    /// nothing says it is too much for the server.
+    #[tokio::test]
+    async fn only_a_wide_request_that_was_sent_falls_back_to_the_windows() {
+        for (sent, expect_fallback) in [(true, true), (false, false)] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let tip = SPEND_SEARCH_FIRST + 250;
+            let mut session = spend_search_wallet(&dir, tip);
+            let address = queue_spend_search(&dir, 0, 1, SPEND_SEARCH_FIRST);
+
+            let mut connections = FixtureConnections::default();
+            for _ in 0..2 {
+                let server = if sent {
+                    let (failing, _, _) = grpc::fixture_transport_requests(
+                        vec![grpc::grpc_status_reply("14")],
+                        false,
+                    )
+                    .await;
+                    Ok(failing)
+                } else {
+                    Err(SlipstreamError::Transport("no circuit in this test".into()))
+                };
+                connections.serve(&address, server);
+            }
+            let own_connects = std::cell::Cell::new(0u32);
+            let mut skipped_keys = HashSet::new();
+            let stats = spend_search_pass(
+                &mut session,
+                &mut no_server(&own_connects),
+                Some(&mut connections),
+                WIDE,
+                &mut skipped_keys,
+            )
+            .await
+            .expect("one address given up does not fail the run");
+
+            assert_eq!(stats.address_failures, 1, "sent: {sent}");
+            assert_eq!(
+                stats.wide_fallbacks,
+                u64::from(expect_fallback),
+                "sent: {sent}"
+            );
+            assert_eq!(
+                skipped_keys.contains(&wide_fallback_key(&address)),
+                expect_fallback,
+                "sent: {sent}"
+            );
+        }
+    }
+
+    /// A spend search request of the wallet for `address` (20 bytes of it) over `start..end`.
+    fn spend_search_job(address: u8, start: u32, end: u32) -> AddressJob {
+        let request = TransactionDataRequest::transactions_involving_address(
+            transparent::address::TransparentAddress::PublicKeyHash([address; 20]),
+            BlockHeight::from_u32(start),
+            Some(BlockHeight::from_u32(end)),
+            None,
+            TransactionStatusFilter::Mined,
+            OutputStatusFilter::All,
+        );
+        let TransactionDataRequest::TransactionsInvolvingAddress(tia) = request else {
+            panic!("an address request");
+        };
+        AddressJob {
+            tia,
+            address: format!("address-{address}"),
+            end: BlockHeight::from_u32(end),
+            serves: RoundServed::OtherRequests,
+        }
+    }
+
+    /// The (address, start, end, requests answered, wide) of each group.
+    fn planned(groups: &[AddressGroup]) -> Vec<(&str, u32, u32, u64, bool)> {
+        groups
+            .iter()
+            .map(|group| {
+                (
+                    group.address.as_str(),
+                    u32::from(group.start),
+                    u32::from(group.end),
+                    group.answers,
+                    group.range == AddressRange::ThroughTip,
+                )
+            })
+            .collect()
+    }
+
+    /// Window by window, only equal requests share a fetch; addresses never share one.
+    #[test]
+    fn equal_requests_are_grouped_and_addresses_are_kept_apart() {
+        let jobs = vec![
+            spend_search_job(1, 100, 141),
+            spend_search_job(2, 100, 141),
+            spend_search_job(1, 100, 141),
+            spend_search_job(1, 120, 161),
+            spend_search_job(2, 100, 141),
+        ];
+        let groups = plan_address_groups(jobs, None, |_| false);
+        assert_eq!(
+            planned(&groups),
+            [
+                ("address-1", 100, 141, 2, false),
+                ("address-2", 100, 141, 2, false),
+                ("address-1", 120, 161, 1, false),
+            ]
+        );
+        for group in &groups {
+            assert_eq!(group.request().expect("a request"), group.first);
+        }
+    }
+
+    /// With the wide spend search, the searches of one address share one fetch from their
+    /// lowest start through the tip; an address marked for its windows, and a request that is
+    /// not a spend search, keep the range the wallet asked for.
+    #[test]
+    fn the_wide_spend_search_groups_by_address() {
+        let tip = BlockHeight::from_u32(1_000);
+        let mut open_ended = spend_search_job(3, 100, 141);
+        let TransactionDataRequest::TransactionsInvolvingAddress(tia) =
+            TransactionDataRequest::transactions_involving_address(
+                transparent::address::TransparentAddress::PublicKeyHash([3; 20]),
+                BlockHeight::from_u32(100),
+                None,
+                None,
+                TransactionStatusFilter::All,
+                OutputStatusFilter::All,
+            )
+        else {
+            panic!("an address request");
+        };
+        assert!(!is_spend_search(&tia));
+        open_ended.tia = tia;
+        open_ended.end = tip + 1;
+        let jobs = vec![
+            spend_search_job(1, 300, 341),
+            spend_search_job(2, 500, 541),
+            spend_search_job(1, 100, 141),
+            spend_search_job(4, 200, 241),
+            open_ended,
+        ];
+        let groups = plan_address_groups(jobs, Some(tip), |address| address == "address-4");
+        assert_eq!(
+            planned(&groups),
+            [
+                ("address-1", 100, 1_001, 2, true),
+                ("address-2", 500, 1_001, 1, true),
+                ("address-4", 200, 241, 1, false),
+                ("address-3", 100, 1_001, 1, false),
+            ]
+        );
+        let widened = groups
+            .first()
+            .expect("a group")
+            .request()
+            .expect("a request");
+        assert_eq!(widened.block_range_start(), BlockHeight::from_u32(100));
+        assert_eq!(widened.block_range_end(), Some(tip + 1));
+        assert!(is_spend_search(&widened));
+    }
+
+    /// Latencies keep their count, total, shortest and longest, alone and merged.
+    #[test]
+    fn latency_keeps_min_mean_and_max() {
+        let mut latency = Latency::default();
+        assert_eq!(latency.mean(), Duration::ZERO);
+        for millis in [300, 100, 200] {
+            latency.record(Duration::from_millis(millis));
+        }
+        assert_eq!(latency.count(), 3);
+        assert_eq!(latency.shortest(), Some(Duration::from_millis(100)));
+        assert_eq!(latency.longest(), Some(Duration::from_millis(300)));
+        assert_eq!(Latency::default().shortest(), None);
+        assert_eq!(Latency::default().longest(), None);
+        assert_eq!(latency.mean(), Duration::from_millis(200));
+        assert_eq!(latency.to_string(), "n=3 min=100 avg=200 max=300");
+
+        let mut merged = Latency::default();
+        merged.merge(&latency);
+        merged.merge(&Latency::default());
+        assert_eq!(merged, latency);
+        merged.record(Duration::from_millis(50));
+        assert_eq!(merged.min, Duration::from_millis(50));
+        assert_eq!(merged.count, 4);
+    }
+
+    /// The runs of a pass sum their counters and times; the distinct addresses keep the largest
+    /// run's.
+    #[test]
+    fn enhance_stats_merge_sums_the_runs() {
+        let run = |addresses: u64| EnhanceStats {
+            runs: 1,
+            requests: 4,
+            address_fetches: 2,
+            addresses,
+            fetch_wait: Duration::from_secs(1),
+            store: Duration::from_secs(2),
+            address: Duration::from_secs(3),
+            ..Default::default()
+        };
+        let mut pass = EnhanceStats::default();
+        pass.merge(&run(2));
+        pass.merge(&run(5));
+        pass.merge(&run(1));
+        assert_eq!(pass.runs, 3);
+        assert_eq!(pass.requests, 12);
+        assert_eq!(pass.address_fetches, 6);
+        assert_eq!(pass.addresses, 5);
+        assert_eq!(pass.fetch_wait, Duration::from_secs(3));
+        assert_eq!(pass.store, Duration::from_secs(6));
+        assert_eq!(pass.address, Duration::from_secs(9));
     }
 }

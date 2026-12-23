@@ -515,8 +515,16 @@ pub async fn sync_once(
     // It runs over the session's own tracked connection rather than a bare client, in the
     // scope every call of that connection runs in (`TrackedConnection::in_scope`).
     let enhance_started = Instant::now();
-    let open = client.clone();
-    let mut enhance_client = LazyConnection::new(move || std::future::ready(Ok(open.clone())));
+    // A request that fails on that connection, which has been idle for the whole scan, is
+    // retried on one opened for the retry.
+    let mut enhance_client = LazyConnection::starting_with(client.clone(), || {
+        crate::connector::connect_via_tracked(
+            &config.ohttp,
+            &config.endpoint,
+            tor,
+            crate::connector::ConnPurpose::MetadataUnique,
+        )
+    });
     let final_enhance = grpc::with_ohttp_endpoint(
         &config.ohttp,
         &config.endpoint,
@@ -529,6 +537,9 @@ pub async fn sync_once(
             &mut skipped_keys,
             pq_support.for_server(&config.endpoint),
             tor.map(|t| (&config.ohttp, t, &config.endpoint)),
+            crate::enhance::EnhanceOptions {
+                wide_spend_search: config.wide_spend_search_enabled(tor.is_some()),
+            },
         ))),
     )
     .await?;
@@ -536,13 +547,7 @@ pub async fn sync_once(
 
     // F3: merge final enhancement stats into report so the total is correct.
     let mut report = report;
-    report.enhance.requests += final_enhance.requests;
-    report.enhance.txs_stored += final_enhance.txs_stored;
-    report.enhance.statuses_set += final_enhance.statuses_set;
-    report.enhance.skipped += final_enhance.skipped;
-    report.enhance.fetch_wait += final_enhance.fetch_wait;
-    report.enhance.store += final_enhance.store;
-    report.enhance.address += final_enhance.address;
+    report.enhance.merge(&final_enhance);
     // Total enhance_elapsed = per-range elapsed (in report) + final run elapsed.
     let total_enhance_elapsed = report.enhance_elapsed + final_enhance_elapsed;
 
