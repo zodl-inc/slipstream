@@ -48,7 +48,9 @@ workspace.
     dropped when a request on it fails. No other address and no other call uses it. Before, each
     request opened a connection of its own. At most 16 are kept.
   - A request that fails with a transport error is retried once on a fresh connection (with
-    Tor off, the run's own connection is dropped and opened again). If that
+    Tor off, the run's own connection is dropped and another is opened; a run over a client
+    the host passed, which cannot open another, gives the address up without the retry). If
+    that
     fails too, the address is left for a later run and the run goes on with the other addresses;
     before, the first failure ended the run. A run that gives up 3 addresses ends with the last
     failure. A rate limit still ends the run at once.

@@ -949,6 +949,9 @@ where
 pub struct LazyConnection<C, F> {
     connect: F,
     client: Option<C>,
+    /// Whether `connect` opens a connection of its own each time it runs. `false` when it can
+    /// only hand out the one client its owner was given ([`Self::fixed`]).
+    reopens: bool,
 }
 
 impl<C, F, Fut> LazyConnection<C, F>
@@ -961,13 +964,41 @@ where
         Self {
             connect,
             client: None,
+            reopens: true,
+        }
+    }
+
+    /// `first`, a connection that is open already, for as long as it serves; `reconnect` opens
+    /// another after a [`reset`](Self::reset). For a run that goes over a connection its
+    /// caller holds, such as the one a sync pass has used since it started, and that must not
+    /// retry a failed request over that same connection.
+    pub fn starting_with(first: C, reconnect: F) -> Self {
+        Self {
+            connect: reconnect,
+            client: Some(first),
+            reopens: true,
+        }
+    }
+
+    /// A connection for an owner that holds one client and cannot open another: `same` hands
+    /// that client out every time, so a [`reset`](Self::reset) gives nothing fresh.
+    pub fn fixed(same: F) -> Self {
+        Self {
+            connect: same,
+            client: None,
+            reopens: false,
         }
     }
 
     /// Drops the connection, so that the next [`get`](Self::get) connects again: for a caller
-    /// whose request failed on it and who retries on a fresh one.
-    pub fn reset(&mut self) {
-        self.client = None;
+    /// whose request failed on it and who retries on a fresh one. Returns whether the next
+    /// connection is a fresh one. It is not for a [`fixed`](Self::fixed) connection, which is
+    /// left as it is: a retry would go over the connection that just failed.
+    pub fn reset(&mut self) -> bool {
+        if self.reopens {
+            self.client = None;
+        }
+        self.reopens
     }
 
     /// The client, connecting first if this is the first use, the last connect failed, or the

@@ -296,7 +296,7 @@ impl std::fmt::Display for Latency {
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct EnhanceOptions {
     /// Ask for the history of an address from the start of its spend search through the chain
-    /// tip in one request (`EngineConfig::wide_spend_search`), instead of the window the wallet
+    /// tip in one request (`EngineConfig::spend_search_range`), instead of the window the wallet
     /// asked for.
     pub(crate) wide_spend_search: bool,
 }
@@ -429,7 +429,8 @@ pub async fn run_enhancement(
     skipped_keys: &mut HashSet<String>,
 ) -> Result<EnhanceStats, SlipstreamError> {
     let open = TrackedConnection::in_context(client.clone());
-    let mut client = LazyConnection::new(move || std::future::ready(Ok(open.clone())));
+    // The host's client is the only connection there is: a failed request is not retried.
+    let mut client = LazyConnection::fixed(move || std::future::ready(Ok(open.clone())));
     run_enhancement_lazily(
         session,
         &mut client,
@@ -460,7 +461,7 @@ pub const ENHANCE_FETCH_CONCURRENCY: usize = 8;
 /// linked by it already). `client` is used only when `isolate` is `None` (Tor off).
 ///
 /// With `isolate`, the search for the spend of a transparent output asks through the chain tip
-/// in one request (the default of `EngineConfig::wide_spend_search`).
+/// in one request (the default of `EngineConfig::spend_search_range`).
 ///
 /// The server's post-quantum transparent support is read when a post-quantum history request
 /// first needs it: over `client` with Tor off, as in [`run_enhancement`], and with Tor on over an
@@ -489,7 +490,7 @@ pub async fn run_enhancement_isolated(
         skipped_keys,
         &mut None,
         isolate,
-        // The default of `EngineConfig::wide_spend_search`: wide with Tor on.
+        // The default of `EngineConfig::spend_search_range`: wide with Tor on.
         EnhanceOptions {
             wide_spend_search: isolate.is_some(),
         },
@@ -516,12 +517,19 @@ fn entry_connection<'a>(
 ) -> LazyConnection<TrackedConnection, impl FnMut() -> ConnectFuture<'a> + Send + 'a> {
     let open = TrackedConnection::in_context(client.clone());
     let mut isolated = isolated;
-    LazyConnection::new(move || -> ConnectFuture<'a> {
+    // With Tor off the host's client is the only connection there is.
+    let reopens = isolated.is_some();
+    let connect = move || -> ConnectFuture<'a> {
         match isolated.as_mut() {
             Some(connect) => connect(),
             None => Box::pin(std::future::ready(Ok(open.clone()))),
         }
-    })
+    };
+    if reopens {
+        LazyConnection::new(connect)
+    } else {
+        LazyConnection::fixed(connect)
+    }
 }
 
 /// The connection the scan's interleaved enhancement and the scheduler's per-range
@@ -1393,7 +1401,8 @@ enum AddressFetch {
 /// A transport failure, of the connect or of the fetch, drops the connection the request went
 /// over (the address's, or with Tor off the run's own) and is retried
 /// [`ADDRESS_REQUEST_RETRIES`] times on a fresh one; after that the fetch is given up
-/// ([`AddressFetch::GaveUp`]). Any other failure is returned as it is and ends the run: a rate
+/// ([`AddressFetch::GaveUp`]). A run that has no way to open a fresh connection (the host's
+/// client, [`LazyConnection::fixed`]) gives up without the retry. Any other failure is returned as it is and ends the run: a rate
 /// limit, which a new circuit does not lift, or a reply the server must not send.
 async fn fetch_address_group<F, Fut, A>(
     client: &mut LazyConnection<TrackedConnection, F>,
@@ -1468,28 +1477,32 @@ where
                     Err(err) => {
                         // The retry goes over a fresh connection: the address's own with Tor
                         // on, else the run's, which would otherwise be handed out again as it
-                        // is, dead or not.
-                        match address_connections.as_deref_mut() {
-                            Some(connections) => connections.forget(&group.address),
+                        // is, dead or not. Without a fresh one there is no retry.
+                        let fresh = match address_connections.as_deref_mut() {
+                            Some(connections) => {
+                                connections.forget(&group.address);
+                                true
+                            }
                             None => client.reset(),
-                        }
+                        };
                         // As before this change: a failed address check does not count
                         // towards an unreachable endpoint.
                         match err {
                             SlipstreamError::Transport(_) => (
                                 SlipstreamError::Wallet(format!("get_taddress_txids: {err}")),
                                 RequestSent::Yes,
+                                fresh,
                             ),
                             other => return Err(other),
                         }
                     }
                 }
             }
-            Err(err @ SlipstreamError::Transport(_)) => (err, RequestSent::No),
+            Err(err @ SlipstreamError::Transport(_)) => (err, RequestSent::No, true),
             Err(err) => return Err(err),
         };
-        let (failure, sent) = failure;
-        if retries >= ADDRESS_REQUEST_RETRIES {
+        let (failure, sent, fresh) = failure;
+        if retries >= ADDRESS_REQUEST_RETRIES || !fresh {
             return Ok(AddressFetch::GaveUp { err: failure, sent });
         }
         retries += 1;
@@ -4653,6 +4666,76 @@ mod tests {
         assert_eq!(stats.address_retries, 1);
         assert_eq!(stats.address_failures, 0);
         assert_eq!(checked_heights(&dir), [Some(tip)]);
+    }
+
+    /// The engine's last run of a pass goes over the connection the pass has used since it
+    /// started ([`LazyConnection::starting_with`]). A request that fails on it is retried on a
+    /// connection opened for the retry, not on that one again.
+    #[tokio::test]
+    async fn a_run_over_a_held_connection_retries_on_a_new_one() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let tip = SPEND_SEARCH_FIRST + 20;
+        let mut session = spend_search_wallet(&dir, tip);
+        let address = queue_spend_search(&dir, 0, 1, SPEND_SEARCH_FIRST);
+
+        // The held connection went silent: unavailable (14), and it has no second answer.
+        let (held, held_seen, _) =
+            grpc::fixture_transport_requests(vec![grpc::grpc_status_reply("14")], false).await;
+        let (fresh, _, fresh_bodies) = quiet_server(1).await;
+        let reconnects = std::cell::Cell::new(0u32);
+        let mut connection = LazyConnection::starting_with(TrackedConnection::plain(held), || {
+            reconnects.set(reconnects.get() + 1);
+            std::future::ready(Ok(TrackedConnection::plain(fresh.clone())))
+        });
+        let stats = spend_search_pass(
+            &mut session,
+            &mut connection,
+            None::<&mut FixtureConnections>,
+            WINDOWS,
+            &mut HashSet::new(),
+        )
+        .await
+        .expect("the retry is answered");
+
+        assert_eq!(held_seen.lock().expect("the fixture's record").len(), 1);
+        assert_eq!(reconnects.get(), 1, "one connection opened, for the retry");
+        assert_eq!(
+            asked_of(&fresh_bodies),
+            [(address, SPEND_SEARCH_FIRST, tip)]
+        );
+        assert_eq!((stats.address_retries, stats.address_failures), (1, 0));
+        assert_eq!(checked_heights(&dir), [Some(tip)]);
+    }
+
+    /// A run over the host's client has no other connection to retry on
+    /// ([`LazyConnection::fixed`]): a failed request is given up at once, not sent again over
+    /// the connection that just failed.
+    #[tokio::test]
+    async fn a_run_over_the_hosts_client_does_not_retry() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let tip = SPEND_SEARCH_FIRST + 20;
+        let mut session = spend_search_wallet(&dir, tip);
+        queue_spend_search(&dir, 0, 1, SPEND_SEARCH_FIRST);
+
+        // One answer only: a second request over it would find the fixture closed.
+        let (only, seen, _) =
+            grpc::fixture_transport_requests(vec![grpc::grpc_status_reply("14")], false).await;
+        let mut connection = LazyConnection::fixed(move || {
+            std::future::ready(Ok(TrackedConnection::plain(only.clone())))
+        });
+        let stats = spend_search_pass(
+            &mut session,
+            &mut connection,
+            None::<&mut FixtureConnections>,
+            WINDOWS,
+            &mut HashSet::new(),
+        )
+        .await
+        .expect("one address given up does not fail the run");
+
+        assert_eq!(seen.lock().expect("the fixture's record").len(), 1);
+        assert_eq!((stats.address_retries, stats.address_failures), (0, 1));
+        assert_eq!(checked_heights(&dir), [None]);
     }
 
     /// A wide request that was sent and failed marks the address for its windows for the rest

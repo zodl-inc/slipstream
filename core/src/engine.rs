@@ -515,8 +515,16 @@ pub async fn sync_once(
     // It runs over the session's own tracked connection rather than a bare client, in the
     // scope every call of that connection runs in (`TrackedConnection::in_scope`).
     let enhance_started = Instant::now();
-    let open = client.clone();
-    let mut enhance_client = LazyConnection::new(move || std::future::ready(Ok(open.clone())));
+    // A request that fails on that connection, which has been idle for the whole scan, is
+    // retried on one opened for the retry.
+    let mut enhance_client = LazyConnection::starting_with(client.clone(), || {
+        crate::connector::connect_via_tracked(
+            &config.ohttp,
+            &config.endpoint,
+            tor,
+            crate::connector::ConnPurpose::MetadataUnique,
+        )
+    });
     let final_enhance = grpc::with_ohttp_endpoint(
         &config.ohttp,
         &config.endpoint,
