@@ -1018,7 +1018,7 @@ async fn run_session_body(
 const DEFERRED_SLICE_TXIDS: usize = 256;
 
 /// How the deferred enhancement after a pass ended.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Debug)]
 pub(crate) enum DeferredEnd {
     /// Nothing is left queued.
     Complete,
@@ -1028,8 +1028,8 @@ pub(crate) enum DeferredEnd {
     /// A slice stored no transaction and left the queue as long as it was: the rest waits for
     /// the next pass.
     NoProgress,
-    /// A slice failed: the rest waits for the next pass. [`DeferredRun::failure`] has the error.
-    Failed,
+    /// A slice failed with this error: the rest waits for the next pass.
+    Failed(SlipstreamError),
 }
 
 /// When the follow loop probes the tip after a run of the deferred enhancement.
@@ -1044,10 +1044,10 @@ pub(crate) enum NextProbe {
 /// A run that a new block ended is followed by the tip probe at once, so that the catch-up
 /// pass for that block is not held behind a mempool session, which the server would close
 /// only at the block after it. Any other end waits as usual.
-pub(crate) fn next_probe(end: DeferredEnd) -> NextProbe {
+pub(crate) fn next_probe(end: &DeferredEnd) -> NextProbe {
     match end {
         DeferredEnd::NewBlock => NextProbe::AtOnce,
-        DeferredEnd::Complete | DeferredEnd::NoProgress | DeferredEnd::Failed => {
+        DeferredEnd::Complete | DeferredEnd::NoProgress | DeferredEnd::Failed(_) => {
             NextProbe::AfterWait
         }
     }
@@ -1062,8 +1062,6 @@ pub(crate) struct DeferredRun {
     pub(crate) stats: EnhanceStats,
     /// `Enhancement` requests still queued.
     pub(crate) pending: u64,
-    /// The error of the slice that failed ([`DeferredEnd::Failed`]).
-    pub(crate) failure: Option<SlipstreamError>,
 }
 
 impl DeferredRun {
@@ -1074,7 +1072,6 @@ impl DeferredRun {
             slices: 0,
             stats: EnhanceStats::default(),
             pending,
-            failure: None,
         }
     }
 }
@@ -1105,8 +1102,7 @@ where
             Ok(stats) => stats,
             Err(err) => {
                 tracing::warn!(%err, "deferred enhancement failed — the rest waits for the next pass");
-                run.end = DeferredEnd::Failed;
-                run.failure = Some(err);
+                run.end = DeferredEnd::Failed(err);
                 break;
             }
         };
@@ -1191,7 +1187,7 @@ async fn run_deferred_enhancement(
         background_s = background.as_secs_f64(),
         scan_complete_s = scan_complete.map(|pass| pass.as_secs_f64()),
         fully_enhanced_s = scan_complete
-            .filter(|_| run.end == DeferredEnd::Complete)
+            .filter(|_| matches!(run.end, DeferredEnd::Complete))
             .map(|pass| (pass + background).as_secs_f64()),
         "deferred enhancement"
     );
@@ -1208,16 +1204,16 @@ fn after_deferred(
     reporter: &SessionReporter,
     last_tip: u64,
 ) -> NextProbe {
-    match &run.failure {
-        Some(err) if err.counts_as_unreachable() => {
+    match &run.end {
+        DeferredEnd::Failed(err) if err.counts_as_unreachable() => {
             report_catch_up_failure(err, failures, reporter, last_tip);
         }
-        Some(_) => {}
+        DeferredEnd::Failed(_) => {}
         // Slices that ran and did not fail reached the server.
-        None if run.slices > 0 => failures.catchup_ok(),
-        None => {}
+        _ if run.slices > 0 => failures.catchup_ok(),
+        _ => {}
     }
-    next_probe(run.end)
+    next_probe(&run.end)
 }
 
 /// Follow-loop failure counts, kept apart so a good tip probe cannot clear failing catch-ups.
@@ -1604,14 +1600,15 @@ mod tests {
             &[],
         )
         .await;
-        assert_eq!(run.end, DeferredEnd::Complete);
+        assert!(matches!(run.end, DeferredEnd::Complete), "{:?}", run.end);
         assert_eq!(run.slices, 3);
         assert_eq!(run.pending, 0);
         assert_eq!(run.stats.txs_stored, 600);
         assert_eq!(reported, [344, 88, 0]);
 
         let (run, reported) = drained(0, vec![], &[]).await;
-        assert_eq!((run.end, run.slices), (DeferredEnd::Complete, 0));
+        assert!(matches!(run.end, DeferredEnd::Complete));
+        assert_eq!(run.slices, 0);
         assert!(reported.is_empty(), "nothing deferred, nothing run");
     }
 
@@ -1626,7 +1623,7 @@ mod tests {
             &[2],
         )
         .await;
-        assert_eq!(run.end, DeferredEnd::NewBlock);
+        assert!(matches!(run.end, DeferredEnd::NewBlock), "{:?}", run.end);
         assert_eq!((run.slices, run.pending), (2, 88));
         assert_eq!(reported, [344, 88]);
 
@@ -1639,13 +1636,12 @@ mod tests {
             &[],
         )
         .await;
-        assert_eq!(run.end, DeferredEnd::Failed);
+        assert!(matches!(run.end, DeferredEnd::Failed(_)), "{:?}", run.end);
         assert_eq!((run.slices, run.pending), (1, 344));
 
         let (run, _) = drained(600, vec![Ok(slice_stats(0, 600))], &[]).await;
-        assert_eq!(run.end, DeferredEnd::NoProgress);
+        assert!(matches!(run.end, DeferredEnd::NoProgress), "{:?}", run.end);
         assert_eq!((run.slices, run.pending), (1, 600));
-        assert!(run.failure.is_none());
     }
 
     /// A failed slice ends the run with its error, for the follow loop to count.
@@ -1659,8 +1655,11 @@ mod tests {
             &[],
         )
         .await;
-        assert_eq!(run.end, DeferredEnd::Failed);
-        assert!(matches!(run.failure, Some(SlipstreamError::Transport(_))));
+        assert!(
+            matches!(run.end, DeferredEnd::Failed(SlipstreamError::Transport(_))),
+            "{:?}",
+            run.end
+        );
     }
 
     /// A status answer is not progress. The wallet asks for the status of an unmined
@@ -1673,7 +1672,7 @@ mod tests {
             ..slice_stats(0, 600)
         };
         let (run, _) = drained(600, vec![Ok(status_only)], &[]).await;
-        assert_eq!(run.end, DeferredEnd::NoProgress);
+        assert!(matches!(run.end, DeferredEnd::NoProgress), "{:?}", run.end);
         assert_eq!((run.slices, run.pending), (1, 600));
 
         // A transaction the server does not know leaves the queue without being stored: that
@@ -1684,7 +1683,7 @@ mod tests {
             &[],
         )
         .await;
-        assert_eq!(run.end, DeferredEnd::NoProgress);
+        assert!(matches!(run.end, DeferredEnd::NoProgress), "{:?}", run.end);
         assert_eq!(run.slices, 2);
     }
 
@@ -1692,26 +1691,21 @@ mod tests {
     /// is not held behind a mempool session.
     #[test]
     fn a_new_block_is_probed_at_once() {
-        assert_eq!(next_probe(DeferredEnd::NewBlock), NextProbe::AtOnce);
+        assert_eq!(next_probe(&DeferredEnd::NewBlock), NextProbe::AtOnce);
         for end in [
             DeferredEnd::Complete,
             DeferredEnd::NoProgress,
-            DeferredEnd::Failed,
+            DeferredEnd::Failed(SlipstreamError::Transport("offline".into())),
         ] {
-            assert_eq!(next_probe(end), NextProbe::AfterWait, "{end:?}");
+            assert_eq!(next_probe(&end), NextProbe::AfterWait, "{end:?}");
         }
     }
 
-    /// A run of the deferred enhancement with `end`, `slices` slices and `failure`.
-    fn deferred_run(
-        end: DeferredEnd,
-        slices: u32,
-        failure: Option<SlipstreamError>,
-    ) -> DeferredRun {
+    /// A run of the deferred enhancement that ended with `end` after `slices` slices.
+    fn deferred_run(end: DeferredEnd, slices: u32) -> DeferredRun {
         DeferredRun {
             end,
             slices,
-            failure,
             ..DeferredRun::nothing(600)
         }
     }
@@ -1727,9 +1721,8 @@ mod tests {
         let mut failures = FollowFailures::default();
         let unreachable = || {
             deferred_run(
-                DeferredEnd::Failed,
+                DeferredEnd::Failed(SlipstreamError::Transport("offline".into())),
                 0,
-                Some(SlipstreamError::Transport("offline".into())),
             )
         };
         for failed in 1..ENDPOINT_UNREACHABLE_THRESHOLD {
@@ -1743,9 +1736,8 @@ mod tests {
         // Not the server: nothing is counted.
         let mut failures = FollowFailures::default();
         let local = deferred_run(
-            DeferredEnd::Failed,
+            DeferredEnd::Failed(SlipstreamError::Wallet("database is locked".into())),
             0,
-            Some(SlipstreamError::Wallet("database is locked".into())),
         );
         after_deferred(&local, &mut failures, &reporter, 1);
         assert_eq!(failures.total(), 0);
@@ -1755,14 +1747,14 @@ mod tests {
         after_deferred(&unreachable(), &mut failures, &reporter, 1);
         assert_eq!(failures.total(), 1);
         after_deferred(
-            &deferred_run(DeferredEnd::Complete, 0, None),
+            &deferred_run(DeferredEnd::Complete, 0),
             &mut failures,
             &reporter,
             1,
         );
         assert_eq!(failures.total(), 1);
         let probe = after_deferred(
-            &deferred_run(DeferredEnd::NewBlock, 1, None),
+            &deferred_run(DeferredEnd::NewBlock, 1),
             &mut failures,
             &reporter,
             1,
