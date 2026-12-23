@@ -53,11 +53,10 @@ use zcash_client_backend::proto::service::{
     BlockId, BlockRange, RawTransaction, TransparentAddressBlockFilter,
 };
 use zcash_client_backend::util::{Clock, SystemClock};
-use zcash_client_backend::wallet::{LockOwner, OutputRef};
+use zcash_client_backend::wallet::LockOwner;
 use zcash_keys::address::TransparentReceiver;
 use zcash_keys::encoding::AddressCodec;
 use zcash_primitives::transaction::{Transaction, TxId};
-use zcash_protocol::PoolType;
 use zcash_protocol::consensus::{BlockHeight, NU7_DEFAULT_TX_EXPIRY_DELTA};
 use zcash_protocol::constants::MAX_BLOCK_BYTES;
 
@@ -71,7 +70,7 @@ use crate::{
     events::Progress,
     grpc::{self, LwdClient, PqTransparentSupport, TrackedConnection},
     ohttp::OhttpNetworks,
-    wallet_session::WalletSession,
+    wallet_session::{LockedOutput, WalletSession},
 };
 
 /// Where the transaction fetches of a run get their connections with Tor on.
@@ -563,6 +562,14 @@ impl Default for EnhanceOptions {
 /// height ([`WalletSession::transparent_unspent_through`]), every transaction mined at or
 /// below it is safe to defer. A transaction the wallet does not know as mined is never
 /// deferred while the wallet holds such an output.
+///
+/// A transaction's details matter for what is spendable in a second way: storing the full
+/// transaction is what tells the wallet that an output it created is a coinbase output, which
+/// cannot be spent before it has 100 confirmations. An output the UTXO refresh found is stored
+/// without that, and counts as an ordinary output until its transaction is fetched. So the
+/// transaction that created an unspent output of the wallet is not deferred while the wallet
+/// lacks its data and it has fewer than 100 confirmations
+/// ([`WalletSession::transactions_creating_unconfirmed_outputs`]).
 #[derive(Debug, PartialEq, Eq)]
 enum DeferralGate {
     /// None: the run was not asked to defer, or the wallet could not be read.
@@ -572,11 +579,14 @@ enum DeferralGate {
     /// it pays the wallet are recorded by the scan).
     Everything,
     /// The transactions mined at or below `through`, the height through which every unspent
-    /// transparent output of the wallet is known unspent. `mined` is the mined height of each
-    /// transaction the wallet knows as mined.
+    /// transparent output of the wallet is known unspent, except the ones in `creating`.
+    /// `mined` is the mined height of each transaction the wallet knows as mined; `creating`
+    /// are the transactions whose data the wallet needs to tell whether an unspent output they
+    /// created can be spent yet.
     MinedThrough {
-        through: u32,
-        mined: HashMap<[u8; 32], u32>,
+        through: BlockHeight,
+        mined: HashMap<TxId, BlockHeight>,
+        creating: HashSet<TxId>,
     },
 }
 
@@ -584,17 +594,24 @@ impl DeferralGate {
     /// The gate of a run with `options` over the wallet of `session`, decided once for the run:
     /// a transaction the run stores can add a transparent output, and the next run then decides
     /// anew.
-    fn for_run(session: &WalletSession, options: EnhanceOptions) -> Self {
+    fn for_run(session: &mut WalletSession, options: EnhanceOptions) -> Self {
         if !options.defer_display {
             return Self::Nothing;
         }
         let gate = session.transparent_unspent_through().and_then(|through| {
             Ok(match through {
                 None => Self::Everything,
-                Some(through) => Self::MinedThrough {
-                    through,
-                    mined: session.mined_heights()?,
-                },
+                Some(through) => {
+                    let tip = session
+                        .db_mut()
+                        .chain_height()
+                        .map_err(|e| SlipstreamError::wallet("chain_height for the gate", &e))?;
+                    Self::MinedThrough {
+                        through,
+                        mined: session.mined_heights()?,
+                        creating: session.transactions_creating_unconfirmed_outputs(tip)?,
+                    }
+                }
             })
         });
         gate.unwrap_or_else(|err| {
@@ -608,9 +625,13 @@ impl DeferralGate {
         match self {
             Self::Nothing => false,
             Self::Everything => true,
-            Self::MinedThrough { through, mined } => mined
-                .get(txid.as_ref())
-                .is_some_and(|height| height <= through),
+            Self::MinedThrough {
+                through,
+                mined,
+                creating,
+            } => {
+                !creating.contains(txid) && mined.get(txid).is_some_and(|height| height <= through)
+            }
         }
     }
 }
@@ -619,24 +640,34 @@ impl DeferralGate {
 /// known yet ([`lock_unverified_outputs`]).
 const VERIFICATION_LOCK_OWNER: LockOwner = LockOwner::new(*b"slipstream:unverified-transparen");
 
-/// Blocks a verification lock lasts unless it is renewed: it is renewed at the end of every
-/// enhancement run while the output is unverified, so it expires only if no run happens for
-/// this long, after which the output is spendable as it was before the locks existed.
+/// Blocks a verification lock lasts. It is not renewed: an output whose spend status is still
+/// unknown this many blocks after it was locked is spendable again, as it was before the locks
+/// existed, so no lock can outlast this whatever keeps the check from running.
 const VERIFICATION_LOCK_BLOCKS: u32 = 100;
 
-/// Locks the transparent outputs stored since `last`
-/// ([`WalletSession::last_transparent_output`]) whose spend status is unknown, so that the
-/// wallet does not offer them for spending until [`settle_verification_locks`] finds them
-/// verified. Returns how many were locked.
+/// Locks the transparent outputs of the transactions `stored` (the ones this run just stored)
+/// whose spend status is unknown, so that the wallet does not offer them for spending until
+/// [`settle_verification_locks`] finds them verified. Returns how many were locked.
 ///
 /// A transaction fetched after the pass was reported complete can pay a transparent address of
 /// the wallet with an output that was spent long ago in a transaction the wallet has not seen.
 /// Until the spend search of its address has run, the wallet would count it as unspent. Input
 /// selection leaves locked outputs out, and the balance reports them as locked, not spendable.
-/// An output another owner holds a lock on is left to that owner: it is not spendable either.
-fn lock_unverified_outputs(session: &mut WalletSession, last: i64) -> Result<u64, SlipstreamError> {
-    let unverified =
-        session.unverified_transparent_outputs_after(last, VERIFICATION_LOCK_OWNER.as_bytes())?;
+///
+/// Only outputs of `stored` are locked. The host writes to the same wallet while a run is
+/// under way, and an output it stored is its own to judge. An output at a single-use address
+/// is not locked either: no check of the engine covers such an address
+/// ([`WalletSession::unverified_transparent_outputs_of`]). An output another owner holds a lock
+/// on is left to that owner: it is not spendable either.
+fn lock_unverified_outputs(
+    session: &mut WalletSession,
+    stored: &[TxId],
+) -> Result<u64, SlipstreamError> {
+    let mut unverified = Vec::new();
+    for txid in stored {
+        unverified
+            .extend(session.unverified_transparent_outputs_of(txid, VERIFICATION_LOCK_OWNER)?);
+    }
     if unverified.is_empty() {
         return Ok(0);
     }
@@ -648,8 +679,7 @@ fn lock_unverified_outputs(session: &mut WalletSession, last: i64) -> Result<u64
         return Ok(0);
     };
     let mut locked = 0;
-    for (txid, index) in unverified {
-        let output = OutputRef::new(TxId::from_bytes(txid), PoolType::Transparent, index);
+    for output in unverified {
         match session.db_mut().lock_outputs(
             &[output],
             VERIFICATION_LOCK_OWNER,
@@ -666,9 +696,11 @@ fn lock_unverified_outputs(session: &mut WalletSession, last: i64) -> Result<u64
 }
 
 /// Releases the verification locks ([`lock_unverified_outputs`]) of the outputs whose spend
-/// status is known by now (a spend is recorded, or the server showed the output unspent at the
-/// wallet's chain tip), and renews the others. Returns how many were released and how many are
-/// still held.
+/// status is known by now: a spend is recorded, or the server showed the output unspent at or
+/// after the chain tip the lock was taken at. A check at that tip or later is newer than
+/// anything known when the output was locked; it does not have to be at the current tip, so a
+/// block that arrives between the check and this run does not undo it. Locks that ran out are
+/// cleared. Returns how many were released and how many are still held.
 fn settle_verification_locks(session: &mut WalletSession) -> Result<(u64, u64), SlipstreamError> {
     let Some(tip) = session
         .db_mut()
@@ -677,28 +709,23 @@ fn settle_verification_locks(session: &mut WalletSession) -> Result<(u64, u64), 
     else {
         return Ok((0, 0));
     };
-    let locked = session
-        .transparent_outputs_locked_by(VERIFICATION_LOCK_OWNER.as_bytes(), u32::from(tip))?;
+    let locked = session.transparent_outputs_locked_by(
+        VERIFICATION_LOCK_OWNER,
+        VERIFICATION_LOCK_BLOCKS,
+        tip,
+    )?;
     let (mut released, mut held) = (0, 0);
-    for (txid, index, verified) in locked {
-        let output = OutputRef::new(TxId::from_bytes(txid), PoolType::Transparent, index);
-        if verified {
-            session
-                .db_mut()
-                .unlock_output(&output, VERIFICATION_LOCK_OWNER)
-                .map_err(|e| SlipstreamError::wallet("unlock_output", &e))?;
-            released += 1;
-        } else {
-            match session.db_mut().lock_outputs(
-                &[output],
-                VERIFICATION_LOCK_OWNER,
-                tip + VERIFICATION_LOCK_BLOCKS,
-            ) {
-                Err(LockError::Storage(e)) => {
-                    return Err(SlipstreamError::wallet("lock_outputs", &e));
+    for (output, state) in locked {
+        match state {
+            LockedOutput::Unverified => held += 1,
+            LockedOutput::Verified | LockedOutput::Expired => {
+                session
+                    .db_mut()
+                    .unlock_output(&output, VERIFICATION_LOCK_OWNER)
+                    .map_err(|e| SlipstreamError::wallet("unlock_output", &e))?;
+                if state == LockedOutput::Verified {
+                    released += 1;
                 }
-                // Renewed, or held by another owner meanwhile: not spendable either way.
-                Ok(_) | Err(_) => held += 1,
             }
         }
     }
@@ -1196,12 +1223,6 @@ where
         )
     });
     let gate = DeferralGate::for_run(session, options);
-    // The outputs stored from here on are the ones the run may have to lock.
-    let lock_after = if options.lock_unverified_outputs {
-        Some(session.last_transparent_output()?)
-    } else {
-        None
-    };
     let mut deferred: HashSet<TxId> = HashSet::new();
     let mut stats = EnhanceStats {
         runs: 1,
@@ -1348,8 +1369,8 @@ where
                     txid_failures_in_a_row = 0;
                     // Before anything else is awaited: an output the transaction paid the
                     // wallet is not offered for spending until its spend status is known.
-                    if let Some(last) = lock_after.filter(|_| want_enhance) {
-                        stats.outputs_locked += lock_unverified_outputs(session, last)?;
+                    if options.lock_unverified_outputs && want_enhance {
+                        stats.outputs_locked += lock_unverified_outputs(session, &[txid])?;
                     }
                 }
                 Err(e) if e.is_transient() => {
@@ -1506,15 +1527,15 @@ where
             match fetched {
                 AddressFetch::Fetched(history) => {
                     stats.wide_splits += u64::from(history.splits);
-                    store_address_history(
+                    let stored = store_address_history(
                         session,
                         &network,
                         history,
                         &mut stats,
                         progress.as_deref(),
                     )?;
-                    if let Some(last) = lock_after {
-                        stats.outputs_locked += lock_unverified_outputs(session, last)?;
+                    if options.lock_unverified_outputs {
+                        stats.outputs_locked += lock_unverified_outputs(session, &stored)?;
                     }
                     served = served.max(group.serves);
                 }
@@ -2842,13 +2863,14 @@ async fn fetch_address_history(
 /// Stores the transactions of `history` that its request's filter keeps, and notifies the wallet
 /// that the request was checked through the last block of the range the reply covers (steps 4
 /// and 5 of [`fetch_address_history`]). A failed store returns before the notification.
+/// Returns the transactions it stored.
 fn store_address_history(
     session: &mut WalletSession,
     network: &crate::network::SlipstreamNetwork,
     history: AddressHistory,
     stats: &mut EnhanceStats,
     progress: Option<&Progress>,
-) -> Result<(), SlipstreamError> {
+) -> Result<Vec<TxId>, SlipstreamError> {
     let AddressHistory {
         raw_txs,
         request: tia,
@@ -2890,9 +2912,11 @@ fn store_address_history(
         TransparentReceiver::Legacy(_) => fetched,
     };
 
+    let mut stored = Vec::with_capacity(fetched.len());
     for FetchedTx { placement, tx, .. } in fetched {
         decrypt_and_store_transaction(network, session.db_mut(), &tx, placement.mined_height())
             .map_err(|e| SlipstreamError::wallet("decrypt_and_store (taddr)", &e))?;
+        stored.push(tx.txid());
         stats.txs_stored += 1;
         if let Some(p) = progress {
             p.add_enhanced(1);
@@ -2910,7 +2934,7 @@ fn store_address_history(
         .notify_address_checked(tia, as_of)
         .map_err(|e| SlipstreamError::wallet("notify_address_checked", &e))?;
 
-    Ok(())
+    Ok(stored)
 }
 
 /// One address history request fetched over `client` and stored, as one enhancement round does
@@ -2946,7 +2970,7 @@ async fn apply_address_request(
             e
         }
     })?;
-    store_address_history(session, network, history, stats, progress)
+    store_address_history(session, network, history, stats, progress).map(|_| ())
 }
 
 #[cfg(test)]
@@ -6143,7 +6167,7 @@ mod tests {
     #[test]
     fn an_output_spent_only_by_an_unmined_transaction_is_at_stake() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let session = spend_search_wallet(&dir, SPEND_SEARCH_FIRST + 20);
+        let mut session = spend_search_wallet(&dir, SPEND_SEARCH_FIRST + 20);
         queue_spend_search(&dir, 0, 1, SPEND_SEARCH_FIRST);
         let db = rusqlite::Connection::open(dir.path().join("data.db")).expect("side connection");
         db.execute(
@@ -6175,7 +6199,7 @@ mod tests {
         );
         assert_eq!(
             DeferralGate::for_run(
-                &session,
+                &mut session,
                 EnhanceOptions {
                     defer_display: true,
                     ..EnhanceOptions::PLAIN
@@ -6184,7 +6208,7 @@ mod tests {
             DeferralGate::Everything
         );
         assert_eq!(
-            DeferralGate::for_run(&session, EnhanceOptions::PLAIN),
+            DeferralGate::for_run(&mut session, EnhanceOptions::PLAIN),
             DeferralGate::Nothing
         );
     }
@@ -6266,9 +6290,16 @@ mod tests {
     #[test]
     fn the_gate_defers_what_cannot_spend_an_unspent_output() {
         let txid = |byte: u8| TxId::from_bytes([byte; 32]);
+        let height = BlockHeight::from_u32;
         let gate = DeferralGate::MinedThrough {
-            through: 100,
-            mined: HashMap::from([([1; 32], 99), ([2; 32], 100), ([3; 32], 101)]),
+            through: height(100),
+            mined: HashMap::from([
+                (txid(1), height(99)),
+                (txid(2), height(100)),
+                (txid(3), height(101)),
+                (txid(5), height(98)),
+            ]),
+            creating: HashSet::from([txid(5)]),
         };
         assert!(gate.defers(&txid(1)));
         assert!(gate.defers(&txid(2)), "mined at the height itself");
@@ -6277,6 +6308,10 @@ mod tests {
             "mined after it: could spend the output"
         );
         assert!(!gate.defers(&txid(4)), "not known as mined");
+        assert!(
+            !gate.defers(&txid(5)),
+            "it created an output whose kind the wallet does not know yet"
+        );
         assert!(DeferralGate::Everything.defers(&txid(4)));
         assert!(!DeferralGate::Nothing.defers(&txid(1)));
     }
@@ -6287,13 +6322,14 @@ mod tests {
     #[test]
     fn unspent_outputs_are_known_unspent_through_their_lowest_checked_height() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let session = spend_search_wallet(&dir, SPEND_SEARCH_FIRST + 50);
+        let tip = BlockHeight::from_u32(SPEND_SEARCH_FIRST + 50);
+        let mut session = spend_search_wallet(&dir, u32::from(tip));
         assert_eq!(session.transparent_unspent_through().expect("read"), None);
 
         queue_spend_search(&dir, 0, 1, SPEND_SEARCH_FIRST + 7);
         assert_eq!(
             session.transparent_unspent_through().expect("read"),
-            Some(SPEND_SEARCH_FIRST + 6),
+            Some(BlockHeight::from_u32(SPEND_SEARCH_FIRST + 6)),
             "never checked: it cannot be spent before its own block"
         );
         let db = rusqlite::Connection::open(dir.path().join("data.db")).expect("side connection");
@@ -6311,21 +6347,45 @@ mod tests {
         .expect("checked");
         assert_eq!(
             session.transparent_unspent_through().expect("read"),
-            Some(SPEND_SEARCH_FIRST + 30),
+            Some(BlockHeight::from_u32(SPEND_SEARCH_FIRST + 30)),
             "the lowest of the two"
+        );
+        let creating = session
+            .transactions_creating_unconfirmed_outputs(Some(tip))
+            .expect("read");
+        assert_eq!(
+            creating,
+            HashSet::from([TxId::from_bytes([1; 32]), TxId::from_bytes([2; 32])]),
+            "both outputs are young and their transactions were never fetched"
         );
         assert_eq!(
             DeferralGate::for_run(
-                &session,
+                &mut session,
                 EnhanceOptions {
                     defer_display: true,
                     ..EnhanceOptions::PLAIN
                 }
             ),
             DeferralGate::MinedThrough {
-                through: SPEND_SEARCH_FIRST + 30,
+                through: BlockHeight::from_u32(SPEND_SEARCH_FIRST + 30),
                 mined: session.mined_heights().expect("read"),
+                creating,
             }
+        );
+        // With 100 confirmations an output can be spent whatever kind it is.
+        assert!(
+            session
+                .transactions_creating_unconfirmed_outputs(Some(tip + 100))
+                .expect("read")
+                .is_empty()
+        );
+        assert_eq!(
+            session
+                .transactions_creating_unconfirmed_outputs(None)
+                .expect("read")
+                .len(),
+            2,
+            "without a chain tip nothing counts as confirmed"
         );
     }
 
@@ -6487,6 +6547,370 @@ mod tests {
             spendable_values(&mut session, &address),
             [250_000],
             "verified: the output is offered for spending"
+        );
+    }
+
+    /// The first external transparent address of the wallet's account.
+    fn first_transparent_address(dir: &tempfile::TempDir) -> String {
+        rusqlite::Connection::open(dir.path().join("data.db"))
+            .expect("side connection")
+            .query_row(
+                "SELECT cached_transparent_receiver_address FROM addresses
+                 WHERE key_scope = 0 AND cached_transparent_receiver_address IS NOT NULL
+                 ORDER BY transparent_child_index LIMIT 1",
+                [],
+                |row| row.get(0),
+            )
+            .expect("an external transparent address of the account")
+    }
+
+    /// The options of a run after the pass: outputs under verification are locked.
+    fn after_the_pass() -> EnhanceOptions {
+        EnhanceOptions {
+            lock_unverified_outputs: true,
+            slice: Some(SliceLimits {
+                max_enhancements: 256,
+                max_failures_in_a_row: DEFERRED_MAX_TXID_FAILURES_IN_A_ROW,
+            }),
+            ..EnhanceOptions::PLAIN
+        }
+    }
+
+    /// A run after the pass that fetches the queued transactions from `transactions` and whose
+    /// address checks all fail to connect: what it stores stays unverified.
+    async fn run_after_the_pass_without_address_checks(
+        session: &mut WalletSession,
+        transactions: Vec<Vec<u8>>,
+        addresses: &[&str],
+    ) -> EnhanceStats {
+        let (tx_server, _) = serving(transactions).await;
+        let pool = FixtureTxPool::new(1, &[], vec![Ok(tx_server)]);
+        let mut connections = FixtureConnections::default();
+        for address in addresses {
+            for _ in 0..2 {
+                connections.serve(
+                    address,
+                    Err(SlipstreamError::Transport("no circuit in this test".into())),
+                );
+            }
+        }
+        let own_connects = std::cell::Cell::new(0u32);
+        run_enhancement_pass_over(
+            session,
+            &mut no_server(&own_connects),
+            &mut Advertises::new(PqTransparentSupport::Unsupported),
+            &StoppedClock(SystemTime::now()),
+            crate::network::SlipstreamNetwork::MAIN,
+            None,
+            &mut HashSet::new(),
+            &mut None,
+            None,
+            after_the_pass(),
+            Some(&mut connections),
+            Some(TxConnections::Fixture(pool.clone())),
+        )
+        .await
+        .expect("the run ends")
+    }
+
+    /// A run with nothing to fetch, whose check of `address` fails to connect: it only settles
+    /// the verification locks.
+    async fn settling_run(session: &mut WalletSession, address: &str) -> EnhanceStats {
+        run_after_the_pass_without_address_checks(session, Vec::new(), &[address]).await
+    }
+
+    /// Stores, as a run after the pass does, a payment of 250,000 to `address` whose address
+    /// check fails, so that the output stays locked. Returns the run's stats.
+    async fn lock_a_payment(
+        dir: &tempfile::TempDir,
+        session: &mut WalletSession,
+        address: &str,
+    ) -> EnhanceStats {
+        let paying = transaction_paying(&script_of(address), 250_000, 31);
+        let paying_txid = Transaction::read(&paying[..], zcash_protocol::consensus::BranchId::Nu5)
+            .expect("the transaction parses")
+            .txid();
+        queue_transaction_request(dir, paying_txid.as_ref(), false);
+        run_after_the_pass_without_address_checks(session, vec![paying], &[address]).await
+    }
+
+    /// The lock is released by a check at or after the tip it was taken at, not only by one at
+    /// the current tip: a block that arrives between the check and the next run does not keep
+    /// the output locked.
+    #[tokio::test]
+    async fn a_check_at_the_lock_tip_releases_after_a_new_block() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let tip = SPEND_SEARCH_FIRST + 20;
+        let mut session = spend_search_wallet(&dir, tip);
+        let address = first_transparent_address(&dir);
+        let stats = lock_a_payment(&dir, &mut session, &address).await;
+        assert_eq!((stats.outputs_locked, stats.outputs_unverified), (1, 1));
+
+        let db = rusqlite::Connection::open(dir.path().join("data.db")).expect("side connection");
+        // A check below the tip the lock was taken at proves nothing new.
+        db.execute(
+            "UPDATE transparent_received_outputs SET max_observed_unspent_height = ?1",
+            [tip - 1],
+        )
+        .expect("checked");
+        let stats = settling_run(&mut session, &address).await;
+        assert_eq!((stats.outputs_released, stats.outputs_unverified), (0, 1));
+
+        // The host sees it unspent at that tip, and then a block arrives.
+        db.execute(
+            "UPDATE transparent_received_outputs SET max_observed_unspent_height = ?1",
+            [tip],
+        )
+        .expect("checked");
+        session
+            .update_chain_tip(u64::from(tip) + 1)
+            .expect("chain tip");
+        let stats = settling_run(&mut session, &address).await;
+        assert_eq!((stats.outputs_released, stats.outputs_unverified), (1, 0));
+        assert_eq!(spendable_values(&mut session, &address), [250_000]);
+    }
+
+    /// A lock is not renewed. An output that no check reaches is spendable again once the lock
+    /// has run out, whatever runs happen meanwhile: no lock outlasts its 100 blocks.
+    #[tokio::test]
+    async fn a_lock_that_is_never_verified_runs_out() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let tip = SPEND_SEARCH_FIRST + 20;
+        let mut session = spend_search_wallet(&dir, tip);
+        let address = first_transparent_address(&dir);
+        lock_a_payment(&dir, &mut session, &address).await;
+
+        // Runs at later tips do not extend it.
+        for later in [1, 50, VERIFICATION_LOCK_BLOCKS - 1] {
+            session
+                .update_chain_tip(u64::from(tip + later))
+                .expect("chain tip");
+            let stats = settling_run(&mut session, &address).await;
+            assert_eq!(
+                (stats.outputs_released, stats.outputs_unverified),
+                (0, 1),
+                "{later} blocks later"
+            );
+            assert!(spendable_values(&mut session, &address).is_empty());
+        }
+        session
+            .update_chain_tip(u64::from(tip + VERIFICATION_LOCK_BLOCKS))
+            .expect("chain tip");
+        let stats = settling_run(&mut session, &address).await;
+        assert_eq!((stats.outputs_released, stats.outputs_unverified), (0, 0));
+        assert_eq!(
+            spendable_values(&mut session, &address),
+            [250_000],
+            "the lock ran out"
+        );
+        let locks: i64 = rusqlite::Connection::open(dir.path().join("data.db"))
+            .expect("side connection")
+            .query_row(
+                "SELECT COUNT(*) FROM transparent_received_outputs WHERE lock_owner IS NOT NULL",
+                [],
+                |row| row.get(0),
+            )
+            .expect("the locks");
+        assert_eq!(locks, 0, "and it was cleared");
+    }
+
+    /// Only the outputs of the transactions the run itself stores are locked. A payment the
+    /// host stores in the same wallet while the run is under way is the host's to judge, and it
+    /// stays spendable, through this run and the later ones.
+    #[tokio::test]
+    async fn an_output_the_host_stored_is_not_locked() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let tip = SPEND_SEARCH_FIRST + 20;
+        let mut session = spend_search_wallet(&dir, tip);
+        let address = first_transparent_address(&dir);
+
+        // The host's payment: stored over the wallet's own API, never checked.
+        let paying = transaction_paying(&script_of(&address), 250_000, 31);
+        let paying = Transaction::read(&paying[..], zcash_protocol::consensus::BranchId::Nu5)
+            .expect("the transaction parses");
+        decrypt_and_store_transaction(
+            &crate::network::SlipstreamNetwork::MAIN,
+            session.db_mut(),
+            &paying,
+            Some(BlockHeight::from_u32(SPEND_SEARCH_FIRST)),
+        )
+        .expect("the host stores its payment");
+        assert_eq!(spendable_values(&mut session, &address), [250_000]);
+
+        // The run fetches an unrelated transaction and cannot check the address.
+        queue_enhancement(&dir, 41);
+        let stats = run_after_the_pass_without_address_checks(
+            &mut session,
+            vec![transaction_spending(41)],
+            &[&address],
+        )
+        .await;
+        assert_eq!(stats.txs_stored, 1);
+        assert_eq!(
+            (stats.outputs_locked, stats.outputs_unverified),
+            (0, 0),
+            "not this run's output"
+        );
+        assert_eq!(spendable_values(&mut session, &address), [250_000]);
+        for later in [1, 150, 300] {
+            session
+                .update_chain_tip(u64::from(tip + later))
+                .expect("chain tip");
+            settling_run(&mut session, &address).await;
+            assert_eq!(spendable_values(&mut session, &address), [250_000]);
+        }
+    }
+
+    /// An output at a single-use (ephemeral) address is never locked, even when the run itself
+    /// stores its transaction: the wallet issues no spend search for such an address, so no
+    /// check of the engine could release the lock.
+    #[tokio::test]
+    async fn an_output_at_a_single_use_address_is_not_locked() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let tip = SPEND_SEARCH_FIRST + 20;
+        let mut session = spend_search_wallet(&dir, tip);
+        // A single-use address of the account, as the wallet keeps them.
+        let address: String = rusqlite::Connection::open(dir.path().join("data.db"))
+            .expect("side connection")
+            .query_row(
+                "SELECT cached_transparent_receiver_address FROM addresses
+                 WHERE key_scope = 2 AND cached_transparent_receiver_address IS NOT NULL
+                 ORDER BY transparent_child_index LIMIT 1",
+                [],
+                |row| row.get(0),
+            )
+            .expect("a single-use transparent address of the account");
+
+        // No server for an address check: the wallet asks for none.
+        let paying = transaction_paying(&script_of(&address), 250_000, 31);
+        let paying_txid = Transaction::read(&paying[..], zcash_protocol::consensus::BranchId::Nu5)
+            .expect("the transaction parses")
+            .txid();
+        queue_transaction_request(&dir, paying_txid.as_ref(), false);
+        let stats =
+            run_after_the_pass_without_address_checks(&mut session, vec![paying], &[]).await;
+        assert_eq!(stats.txs_stored, 1);
+        let received: i64 = rusqlite::Connection::open(dir.path().join("data.db"))
+            .expect("side connection")
+            .query_row(
+                "SELECT COUNT(*) FROM transparent_received_outputs WHERE address = ?1",
+                [&address],
+                |row| row.get(0),
+            )
+            .expect("the outputs");
+        assert_eq!(received, 1, "the wallet holds the payment");
+        assert_eq!((stats.outputs_locked, stats.outputs_unverified), (0, 0));
+        let locks: i64 = rusqlite::Connection::open(dir.path().join("data.db"))
+            .expect("side connection")
+            .query_row(
+                "SELECT COUNT(*) FROM transparent_received_outputs WHERE lock_owner IS NOT NULL",
+                [],
+                |row| row.get(0),
+            )
+            .expect("the locks");
+        assert_eq!(locks, 0);
+    }
+
+    /// A version 5 coinbase transaction with one output of `value` to `script`.
+    fn coinbase_paying(script: &[u8], value: u64) -> Vec<u8> {
+        let mut tx = Vec::new();
+        tx.extend_from_slice(&0x8000_0005u32.to_le_bytes()); // version 5, overwintered
+        tx.extend_from_slice(&0x26A7_270Au32.to_le_bytes()); // version group id
+        tx.extend_from_slice(&u32::from(zcash_protocol::consensus::BranchId::Nu5).to_le_bytes());
+        tx.extend_from_slice(&0u32.to_le_bytes()); // lock time
+        tx.extend_from_slice(&0u32.to_le_bytes()); // expiry height
+        tx.push(1); // transparent inputs
+        tx.extend_from_slice(&[0; 32]); // the null previous output of a coinbase input
+        tx.extend_from_slice(&u32::MAX.to_le_bytes());
+        tx.extend_from_slice(&[2, 0x51, 0x51]); // its script
+        tx.extend_from_slice(&u32::MAX.to_le_bytes()); // sequence
+        tx.push(1); // transparent outputs
+        tx.extend_from_slice(&value.to_le_bytes());
+        tx.push(u8::try_from(script.len()).expect("a short script"));
+        tx.extend_from_slice(script);
+        tx.extend_from_slice(&[0, 0, 0]); // Sapling spends and outputs, Orchard actions
+        tx
+    }
+
+    /// The UTXO refresh stores a coinbase output without knowing that it is one, and records it
+    /// as unspent at the tip. Only its full transaction tells the wallet that it cannot be spent
+    /// before 100 confirmations, so that transaction is not deferred: when the pass is reported
+    /// complete the immature output is not offered for spending.
+    #[tokio::test]
+    async fn the_transaction_of_an_unconfirmed_output_is_not_deferred() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let tip = SPEND_SEARCH_FIRST + 20;
+        let mut session = spend_search_wallet(&dir, tip);
+        let address = first_transparent_address(&dir);
+        let coinbase = coinbase_paying(&script_of(&address), 500_000);
+        let coinbase_txid =
+            Transaction::read(&coinbase[..], zcash_protocol::consensus::BranchId::Nu5)
+                .expect("the transaction parses")
+                .txid();
+
+        // As the UTXO refresh leaves it: the output, mined 5 blocks below the tip, seen unspent
+        // at the tip, and its transaction queued.
+        let db = rusqlite::Connection::open(dir.path().join("data.db")).expect("side connection");
+        let (address_id, account_id): (i64, i64) = db
+            .query_row(
+                "SELECT id, account_id FROM addresses
+                 WHERE cached_transparent_receiver_address = ?1",
+                [&address],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .expect("the address");
+        db.execute(
+            "INSERT INTO transactions (txid, mined_height, min_observed_height)
+             VALUES (?1, ?2, ?2)",
+            rusqlite::params![coinbase_txid.as_ref(), tip - 5],
+        )
+        .expect("a mined transaction");
+        db.execute(
+            "INSERT INTO transparent_received_outputs
+                 (transaction_id, output_index, account_id, address, script, value_zat,
+                  address_id, max_observed_unspent_height)
+             VALUES (?1, 0, ?2, ?3, ?4, 500000, ?5, ?6)",
+            rusqlite::params![
+                db.last_insert_rowid(),
+                account_id,
+                address,
+                script_of(&address),
+                address_id,
+                tip
+            ],
+        )
+        .expect("an unspent output");
+        queue_transaction_request(&dir, coinbase_txid.as_ref(), false);
+        // An unrelated transaction mined below the tip is still deferred.
+        queue_mined_enhancement(&dir, 21, SPEND_SEARCH_FIRST + 5);
+        assert_eq!(
+            spendable_values(&mut session, &address),
+            [500_000],
+            "before its transaction is stored the wallet takes it for an ordinary output"
+        );
+
+        let (transport, _) = serving(vec![coinbase, transaction_spending(21)]).await;
+        let mut connection = LazyConnection::new(move || {
+            std::future::ready(Ok(TrackedConnection::plain(transport.clone())))
+        });
+        let stats = spend_search_pass(
+            &mut session,
+            &mut connection,
+            None::<&mut FixtureConnections>,
+            EnhanceOptions {
+                defer_display: true,
+                ..EnhanceOptions::PLAIN
+            },
+            &mut HashSet::new(),
+        )
+        .await
+        .expect("the pass");
+
+        assert_eq!(stats.enhancements_deferred, 1, "only the unrelated one");
+        assert_eq!(stats.txs_stored, 1, "the coinbase transaction was fetched");
+        assert!(
+            spendable_values(&mut session, &address).is_empty(),
+            "after the pass the immature coinbase output is not offered"
         );
     }
 }

@@ -427,40 +427,65 @@ pub fn tor_state_dirs(tor_dir: &Path) -> (std::path::PathBuf, std::path::PathBuf
 /// What a Tor client found under its directory when it started.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TorStateAtStart {
-    /// No cache from an earlier run: the directory consensus has to be downloaded.
+    /// No cache from an earlier run.
     Cold,
-    /// A cache from an earlier run.
+    /// A cache directory an earlier run left something in. That is all it says: a run whose
+    /// bootstrap did not finish leaves files too, and the next start still downloads the
+    /// directory consensus. The bootstrap time logged next to it tells the two apart.
     Warm,
     /// Not known: the client was handed over already built ([`TorConn::from_client`]).
     Unknown,
 }
 
-/// Whether `tor_dir` holds the cache of an earlier run of the Tor client
-/// ([`tor_state_dirs`]): [`TorStateAtStart::Warm`] when its cache directory has an entry,
-/// else [`TorStateAtStart::Cold`]. A directory that cannot be read counts as cold.
-pub fn tor_state_at_start(tor_dir: &Path) -> TorStateAtStart {
-    let (_, cache) = tor_state_dirs(tor_dir);
-    match std::fs::read_dir(cache).map(|mut entries| entries.next().is_some()) {
-        Ok(true) => TorStateAtStart::Warm,
-        Ok(false) | Err(_) => TorStateAtStart::Cold,
+impl TorStateAtStart {
+    /// From a look at the cache directory ([`tor_state_dirs`]): `Some(true)` when it has an
+    /// entry, `Some(false)` when it is empty, `None` when it could not be read (it does not
+    /// exist yet). Only a directory with an entry is [`Self::Warm`].
+    pub(crate) fn from_cache(has_entries: Option<bool>) -> Self {
+        match has_entries {
+            Some(true) => Self::Warm,
+            Some(false) | None => Self::Cold,
+        }
     }
 }
 
 /// How a Tor client's start went, for the log ([`TorConn::start_stats`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TorStartStats {
+    state: TorStateAtStart,
+    bootstrap: Duration,
+    first_connection: Option<Duration>,
+    prewarmed: u64,
+    prewarm: Option<Duration>,
+}
+
+impl TorStartStats {
     /// What the client found under its directory.
-    pub state: TorStateAtStart,
+    pub fn state(&self) -> TorStateAtStart {
+        self.state
+    }
+
     /// How long the bootstrap took (zero for a client handed over already built).
-    pub bootstrap: Duration,
+    pub fn bootstrap(&self) -> Duration {
+        self.bootstrap
+    }
+
     /// From the start of the bootstrap to the first connection to a server: for an OHTTP
     /// gateway that includes the first request, for its key configuration. `None` until then.
-    pub first_connection: Option<Duration>,
+    pub fn first_connection(&self) -> Option<Duration> {
+        self.first_connection
+    }
+
     /// Connections opened ahead of the first requests (`EngineConfig::tor_prewarm`), each on a
     /// circuit of its own.
-    pub prewarmed: u64,
+    pub fn prewarmed(&self) -> u64 {
+        self.prewarmed
+    }
+
     /// How long opening them took. `None` until it is done.
-    pub prewarm: Option<Duration>,
+    pub fn prewarm(&self) -> Option<Duration> {
+        self.prewarm
+    }
 }
 
 /// The shared record behind [`TorStartStats`].
@@ -696,7 +721,12 @@ impl TorConn {
         }
         let config =
             tor_client_config(tor_dir, dangerously_trust_everyone).map_err(|e| boot(&e))?;
-        let state = tor_state_at_start(tor_dir);
+        // The one look at the host's directory before the client starts, for the log.
+        let (_, cache) = tor_state_dirs(tor_dir);
+        let cache_has_entries = std::fs::read_dir(cache)
+            .map(|mut entries| entries.next().is_some())
+            .ok();
+        let state = TorStateAtStart::from_cache(cache_has_entries);
         let started = Instant::now();
         tracing::debug!(dir = %tor_dir.display(), ?state, "bootstrapping arti Tor client (engine-owned)");
         let client = with_deadline(
@@ -1853,7 +1883,12 @@ mod tests {
         let (state, cache) = tor_state_dirs(dir.path());
         assert_eq!(state, dir.path().join("arti-data"));
         assert_eq!(cache, dir.path().join("arti-cache"));
-        assert_eq!(tor_state_at_start(dir.path()), TorStateAtStart::Cold);
+        let has_entries = |path: &Path| {
+            std::fs::read_dir(path)
+                .map(|mut entries| entries.next().is_some())
+                .ok()
+        };
+        assert_eq!(has_entries(&cache), None, "no cache directory yet");
 
         let build = || {
             TorClient::with_runtime(PreferredRuntime::current().expect("a runtime"))
@@ -1871,8 +1906,8 @@ mod tests {
         };
         drop(build());
         assert_eq!(
-            tor_state_at_start(dir.path()),
-            TorStateAtStart::Warm,
+            has_entries(&cache),
+            Some(true),
             "the first client left its cache under the host's directory"
         );
         let first = entries(&cache);
@@ -1890,6 +1925,20 @@ mod tests {
                 .all(|name| name == "arti-data" || name == "arti-cache"),
             "nothing is kept outside the two directories"
         );
+    }
+
+    /// A start is warm only when the cache directory has an entry.
+    #[test]
+    fn a_start_is_warm_with_a_cache_entry_only() {
+        assert_eq!(
+            TorStateAtStart::from_cache(Some(true)),
+            TorStateAtStart::Warm
+        );
+        assert_eq!(
+            TorStateAtStart::from_cache(Some(false)),
+            TorStateAtStart::Cold
+        );
+        assert_eq!(TorStateAtStart::from_cache(None), TorStateAtStart::Cold);
     }
 
     /// A start records its bootstrap time and what it found, and its first connection once.

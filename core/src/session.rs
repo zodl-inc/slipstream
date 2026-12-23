@@ -913,8 +913,8 @@ async fn run_session_body(
     let _prewarm = tor_conn.as_ref().and_then(|tc| {
         let stats = tc.start_stats();
         tracing::info!(
-            state = ?stats.state,
-            bootstrap_ms = stats.bootstrap.as_millis(),
+            state = ?stats.state(),
+            bootstrap_ms = stats.bootstrap().as_millis(),
             "tor client ready"
         );
         config.engine.tor_prewarm.then(|| {
@@ -934,7 +934,7 @@ async fn run_session_body(
                 tracing::info!(
                     pool = warmed.pool,
                     block_download = warmed.bulk,
-                    prewarm_ms = stats.prewarm.map(|took| took.as_millis()),
+                    prewarm_ms = stats.prewarm().map(|took| took.as_millis()),
                     "tor connections opened ahead"
                 );
             }))
@@ -1025,11 +1025,11 @@ async fn run_session_body(
     if let Some(tc) = tor_conn.as_ref() {
         let stats = tc.start_stats();
         tracing::info!(
-            state = ?stats.state,
-            bootstrap_ms = stats.bootstrap.as_millis(),
-            first_connection_ms = stats.first_connection.map(|took| took.as_millis()),
-            prewarmed = stats.prewarmed,
-            prewarm_ms = stats.prewarm.map(|took| took.as_millis()),
+            state = ?stats.state(),
+            bootstrap_ms = stats.bootstrap().as_millis(),
+            first_connection_ms = stats.first_connection().map(|took| took.as_millis()),
+            prewarmed = stats.prewarmed(),
+            prewarm_ms = stats.prewarm().map(|took| took.as_millis()),
             pass_s = outcome.elapsed.as_secs_f64(),
             "tor start summary"
         );
