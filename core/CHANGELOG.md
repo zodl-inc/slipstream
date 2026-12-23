@@ -140,8 +140,7 @@ workspace.
   features, so every circuit had the fixed flow-control windows of 1000 cells. A circuit to an
   exit that supports it now negotiates it when the consensus asks for it (the default). An
   onion-service circuit keeps the fixed windows: `arti-client` 0.44 does not negotiate it there.
-  `connector::tor_congestion_control_built` tells whether the build has it, and the bootstrap
-  log line carries it as `congestion_control`.
+  The bootstrap log line tells whether the build has it, as `congestion_control`.
 - Enhancement, address history requests (`GetTaddressTxids`):
   - The requests of one round that are equal (the wallet issues one per output, so several
     outputs of one address with the same unchecked range give equal requests) are fetched once.

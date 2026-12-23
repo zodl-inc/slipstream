@@ -584,7 +584,7 @@ impl TorStateAtStart {
 /// It tells what the build can do, not what a circuit did: a circuit uses congestion control
 /// when the consensus asks for it (it does by default) and its last relay supports it, and the
 /// Tor client has no accessor for that, nor for a circuit's congestion window.
-pub fn tor_congestion_control_built() -> bool {
+fn tor_congestion_control_built() -> bool {
     tor_proto::supported_client_protocols().supports_named_subver(tor_protover::named::FLOWCTRL_CC)
 }
 
