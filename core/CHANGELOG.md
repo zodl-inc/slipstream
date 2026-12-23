@@ -135,6 +135,12 @@ workspace.
 
 ### Changed
 
+- The Tor client is built with congestion control (the `flowctl-cc` feature of `arti-client`,
+  Tor proposal 324). It was compiled out, because `arti-client` is used without its default
+  features, so every circuit had the fixed flow-control windows of 1000 cells. A circuit to an
+  exit that supports it now negotiates it when the consensus asks for it (the default). An
+  onion-service circuit keeps the fixed windows: `arti-client` 0.44 does not negotiate it there.
+  The bootstrap log line tells whether the build has it, as `congestion_control`.
 - Enhancement, address history requests (`GetTaddressTxids`):
   - The requests of one round that are equal (the wallet issues one per output, so several
     outputs of one address with the same unchecked range give equal requests) are fetched once.

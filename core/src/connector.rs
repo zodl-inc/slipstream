@@ -99,10 +99,14 @@ const SHARED_CONN_MAX_AGE: Duration = Duration::from_secs(10 * 60);
 fn tor_mode(purpose: ConnPurpose) -> Option<TorMode> {
     match purpose {
         // Public range data: needs no isolation from itself, but one circuit per fetch worker.
-        // A Tor circuit carries at most one flow-control window (1000 cells, ~500 KB) per round
-        // trip (arti 0.35 has no congestion control), so the workers sharing the default circuit
-        // all ran at that one circuit's rate: 0.3 to 1.6 MB/s on EC2 (2026-10-26), with no gain
-        // from 8 workers over 4. On circuits of their own, 4 workers fetched 230 MB at 2.9 MB/s.
+        // Without congestion control a Tor circuit carries at most one flow-control window
+        // (1000 cells, ~500 KB) per round trip, so workers sharing one circuit all ran at that
+        // one circuit's rate, with no gain from 8 workers over 4; on circuits of their own, 4
+        // workers fetched several times as much. That was measured on a build without the
+        // `flowctl-cc` feature of arti. The build has it now ([`tor_congestion_control_built`]),
+        // so a circuit to an exit that supports it grows its window; an onion-service circuit
+        // still has the fixed windows (arti 0.44 does not negotiate it there). The workers keep
+        // their own circuits: several circuits still spread the load over several paths.
         // The ZIP's circuit isolation policy lets public range data share a circuit; it does
         // not ask for it, and splitting public data over several circuits links nothing more.
         ConnPurpose::BulkFetch => Some(TorMode::OwnCircuit),
@@ -573,6 +577,17 @@ impl TorStateAtStart {
     }
 }
 
+/// Whether this build of the Tor client can negotiate congestion control (proposal 324) with
+/// an exit: whether it lists the `FlowCtrl=2` subprotocol among those it supports. `false`
+/// means every circuit has the fixed flow-control windows.
+///
+/// It tells what the build can do, not what a circuit did: a circuit uses congestion control
+/// when the consensus asks for it (it does by default) and its last relay supports it, and the
+/// Tor client has no accessor for that, nor for a circuit's congestion window.
+fn tor_congestion_control_built() -> bool {
+    tor_proto::supported_client_protocols().supports_named_subver(tor_protover::named::FLOWCTRL_CC)
+}
+
 /// How a Tor client's start went, for the log ([`TorConn::start_stats`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TorStartStats {
@@ -864,6 +879,7 @@ impl TorConn {
         tracing::info!(
             ?state,
             bootstrap_ms = start.bootstrap.as_millis(),
+            congestion_control = tor_congestion_control_built(),
             "arti Tor client bootstrapped"
         );
         Ok(Self {
@@ -2819,5 +2835,14 @@ mod tests {
         assert!(lazy.get().await.is_err(), "the failed connect surfaces");
         assert_eq!(*lazy.get().await.expect("the next use connects again"), 2);
         assert_eq!(calls.get(), 2);
+    }
+
+    #[test]
+    fn the_tor_client_is_built_with_congestion_control() {
+        // Guards the `flowctl-cc` feature of arti-client: without it the client does not list
+        // `FlowCtrl=2`, asks no exit for congestion control, and keeps the fixed windows.
+        assert!(tor_congestion_control_built());
+        let protocols = tor_proto::supported_client_protocols().to_string();
+        assert!(protocols.contains("FlowCtrl=1-2"), "{protocols}");
     }
 }
