@@ -86,6 +86,414 @@ pub struct FetchPlan {
     /// = the fixed plan: `streams` workers, the fixed ahead budget, plan chunks
     /// of `chunk_blocks`.
     pub boost: Option<FetchBoost>,
+    /// Watch every worker's stream and cut the ones that stall or stay slow, so that the
+    /// worker asks for the rest on a fresh connection (see [`StreamHealth`]). `None` = a
+    /// stream is only cut by the idle timeout, by an error, or as a slow head stream of a
+    /// boost.
+    pub health: Option<StreamHealth>,
+}
+
+/// Stream health, armed per fetch by the scheduler (with Tor on by default).
+///
+/// Over Tor every worker's connection is a circuit of its own, and circuits differ: one
+/// through a slow or failing relay delivers a fraction of what the others do, or nothing,
+/// while it holds a plan chunk the scan may be waiting for. The fetch therefore watches
+/// each worker's stream, once a second:
+///
+/// * **Stall.** A stream that has delivered nothing for longer than a deadline while its
+///   worker waits on it is cut. The deadline adapts to what the other streams deliver: four
+///   times the time the median stream takes for 64 KiB, between `stall_min` and
+///   `stall_max` ([`stall_deadline`]). A request whose answer has not begun has a deadline
+///   of its own: three times the median time the fetch's requests took to begin, between
+///   `open_min` and `open_max` ([`open_deadline`]). Both are far below the idle timeout
+///   and the request timeout, which stay as the backstop.
+/// * **Slow.** In windows of [`HEALTH_WINDOW`], each stream's rate while its worker waited
+///   on it is compared with the median of the streams judged in that window. A stream
+///   under `slow_fraction` of the median for `slow_windows` windows in a row is cut. Time
+///   a worker spends holding blocks back (the ahead budget, a busy scanner) is not time
+///   waited on the stream, so a parked worker is never judged slow.
+///
+/// A cut stream hands on the blocks it received, and its worker requests the rest of the
+/// plan chunk from the next height on a fresh connection: over Tor, a fresh circuit. No
+/// block is requested twice and none is skipped, and the release order is the plan's as
+/// before (`PlanChunkCursor`). A cut is not a failed attempt.
+///
+/// At most `max_rotations_per_minute` streams are cut in any minute: on a link that is
+/// slow for every circuit, new circuits do not help and each costs a build.
+///
+/// A worker whose stream fails reconnects before it retries, as it always did, so a
+/// failing circuit is replaced at its first failure.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct StreamHealth {
+    /// A stream under this fraction of the median rate is slow.
+    pub slow_fraction: f64,
+    /// Consecutive slow windows before the stream is cut.
+    pub slow_windows: u32,
+    /// Most streams cut in any minute, stalled and slow ones together.
+    pub max_rotations_per_minute: u32,
+    /// Bounds of the adaptive deadline of a stream that delivers nothing.
+    pub stall_min: Duration,
+    pub stall_max: Duration,
+    /// Bounds of the adaptive deadline of a request whose answer has not begun.
+    pub open_min: Duration,
+    pub open_max: Duration,
+}
+
+impl Default for StreamHealth {
+    fn default() -> Self {
+        Self {
+            slow_fraction: 0.3,
+            slow_windows: 2,
+            max_rotations_per_minute: 6,
+            stall_min: Duration::from_secs(5),
+            stall_max: Duration::from_secs(20),
+            open_min: Duration::from_secs(10),
+            open_max: Duration::from_secs(45),
+        }
+    }
+}
+
+/// How often the stream health is looked at.
+const HEALTH_TICK: Duration = Duration::from_secs(1);
+/// Length of one window of the slow test.
+pub const HEALTH_WINDOW: Duration = Duration::from_secs(10);
+/// A worker that waited on its stream for less than this in a window is not judged in it.
+const HEALTH_MIN_WAITED: Duration = Duration::from_secs(3);
+/// Streams judged in a window below which no median is taken.
+const HEALTH_MIN_PEERS: usize = 3;
+/// The bytes a healthy stream is expected to deliver within a quarter of the stall
+/// deadline.
+const STALL_BYTES: f64 = 64.0 * 1024.0;
+
+/// How long a stream may deliver nothing before it is cut, given the median byte rate of
+/// the fetch's streams in the last window (`None` before one is known): four times the
+/// time the median stream takes for 64 KiB, within the bounds of `cfg`.
+///
+/// A transport that delivers in bursts leaves gaps a steady rate does not predict, so the
+/// deadline is never under three times `typical_gap`, the median over the streams of the
+/// longest wait for a block each one came through in the last window.
+pub fn stall_deadline(
+    cfg: &StreamHealth,
+    median_rate: Option<f64>,
+    typical_gap: Option<Duration>,
+) -> Duration {
+    let by_rate = match median_rate {
+        Some(rate) if rate > 0.0 => Duration::from_secs_f64(4.0 * STALL_BYTES / rate),
+        _ => cfg.stall_max,
+    };
+    let by_gap = typical_gap.map_or(Duration::ZERO, |gap| gap * 3);
+    by_rate.max(by_gap).clamp(cfg.stall_min, cfg.stall_max)
+}
+
+/// How long a request may wait for its answer to begin before it is cut, given the median
+/// time the fetch's requests took to begin (`None` before one did): three times that,
+/// within the bounds of `cfg`.
+pub fn open_deadline(cfg: &StreamHealth, median_open: Option<Duration>) -> Duration {
+    match median_open {
+        Some(open) => (open * 3).clamp(cfg.open_min, cfg.open_max),
+        None => cfg.open_max,
+    }
+}
+
+/// The median of `values` (the upper one of an even count); `None` when empty.
+fn median<T: Copy + PartialOrd>(values: &mut [T]) -> Option<T> {
+    values.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    values.get(values.len() / 2).copied()
+}
+
+/// What a worker is doing, as the stream health sees it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WorkerPhase {
+    /// Connecting, between plan chunks, or handing blocks on (which may wait for the scan).
+    Busy,
+    /// Waiting for the answer to a request to begin.
+    Opening,
+    /// Waiting for the next block of its stream.
+    Receiving,
+}
+
+/// One worker at one look of the stream health.
+#[derive(Clone, Copy, Debug)]
+struct WorkerSample {
+    phase: WorkerPhase,
+    /// How long it has been waiting in `phase`.
+    waiting: Duration,
+    /// Bytes received and time waited on its streams, since the worker started.
+    bytes: u64,
+    waited: Duration,
+    /// How long its last request took to begin.
+    last_open: Option<Duration>,
+    /// The longest wait for a block it came through since the last look.
+    longest_wait: Duration,
+}
+
+/// Why the stream health cuts a stream.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Cut {
+    /// It delivered nothing for longer than its deadline.
+    Stalled,
+    /// It stayed under the slow fraction of the median.
+    Slow,
+}
+
+/// Counters of the stream health over one fetch, or summed over the fetches of a pass.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FetchHealth {
+    /// Streams found stalled (cut or not).
+    pub stalls: u64,
+    /// Stalled streams cut: the rest of their plan chunk was requested again on a fresh
+    /// connection.
+    pub redispatched: u64,
+    /// Slow streams cut: their worker moved to a fresh connection.
+    pub rotated: u64,
+    /// Cuts not made because of the per-minute cap.
+    pub capped: u64,
+    /// Failed attempts of workers, each followed by a fresh connection.
+    pub failures: u64,
+}
+
+impl FetchHealth {
+    /// Adds the counters of another fetch.
+    pub fn merge(&mut self, other: &FetchHealth) {
+        self.stalls += other.stalls;
+        self.redispatched += other.redispatched;
+        self.rotated += other.rotated;
+        self.capped += other.capped;
+        self.failures += other.failures;
+    }
+}
+
+/// What one worker of a fetch received, and how long it waited on its streams for it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct WorkerRate {
+    pub blocks: u64,
+    pub bytes: u64,
+    /// Time the worker spent waiting for a request to begin or for the next block.
+    pub waited: Duration,
+}
+
+impl WorkerRate {
+    /// Blocks per second of time waited on the network; 0 when it waited for none.
+    pub fn blocks_per_sec(&self) -> f64 {
+        let secs = self.waited.as_secs_f64();
+        if secs > 0.0 {
+            self.blocks as f64 / secs
+        } else {
+            0.0
+        }
+    }
+
+    /// Adds what the same worker did in another fetch.
+    pub fn merge(&mut self, other: &WorkerRate) {
+        self.blocks += other.blocks;
+        self.bytes += other.bytes;
+        self.waited += other.waited;
+    }
+}
+
+/// The per-worker state the stream health keeps between looks.
+#[derive(Clone, Copy, Debug, Default)]
+struct HealthWorker {
+    /// `bytes` and `waited` of the worker at the start of the window.
+    window_bytes: u64,
+    window_waited: Duration,
+    /// Consecutive windows in which its stream was slow.
+    slow_windows: u32,
+    /// Whether the stall it is in was counted already.
+    stall_counted: bool,
+    /// The longest wait for a block it came through in the window.
+    longest_wait: Duration,
+    /// Stalled streams of its cut in a row, with nothing received in between, and the
+    /// bytes it had received at the last look.
+    barren_cuts: u32,
+    seen_bytes: u64,
+}
+
+/// The decisions of the stream health (see [`StreamHealth`]), free of clocks and sockets:
+/// `observe` is given the time since the fetch began and what every worker is doing, and
+/// returns the streams to cut.
+struct HealthMonitor {
+    cfg: StreamHealth,
+    workers: Vec<HealthWorker>,
+    window_started: Duration,
+    /// Median byte rate of the streams judged in the last window that had enough of them.
+    median_rate: Option<f64>,
+    /// Median of the streams' longest waits for a block in the last window.
+    typical_gap: Option<Duration>,
+    /// When each cut of the last minute was made.
+    cuts: std::collections::VecDeque<Duration>,
+    counters: FetchHealth,
+}
+
+impl HealthMonitor {
+    fn new(cfg: StreamHealth) -> Self {
+        Self {
+            cfg,
+            workers: Vec::new(),
+            window_started: Duration::ZERO,
+            median_rate: None,
+            typical_gap: None,
+            cuts: std::collections::VecDeque::new(),
+            counters: FetchHealth::default(),
+        }
+    }
+
+    /// Whether one more cut fits under the per-minute cap at `now`; counts it if so.
+    fn allow_cut(&mut self, now: Duration) -> bool {
+        while self
+            .cuts
+            .front()
+            .is_some_and(|at| now.saturating_sub(*at) >= Duration::from_secs(60))
+        {
+            self.cuts.pop_front();
+        }
+        if self.cuts.len() >= self.cfg.max_rotations_per_minute as usize {
+            self.counters.capped += 1;
+            return false;
+        }
+        self.cuts.push_back(now);
+        true
+    }
+
+    /// One look at `now` (since the fetch began): the workers whose stream is to be cut,
+    /// by their place in `samples`, and why.
+    fn observe(&mut self, now: Duration, samples: &[WorkerSample]) -> Vec<(usize, Cut)> {
+        self.workers.resize(samples.len(), HealthWorker::default());
+        let mut cuts = Vec::new();
+
+        // Stalls, at every look.
+        let mut opens: Vec<Duration> = samples.iter().filter_map(|s| s.last_open).collect();
+        let open_limit = open_deadline(&self.cfg, median(&mut opens));
+        let stall_limit = stall_deadline(&self.cfg, self.median_rate, self.typical_gap);
+        for (worker, sample) in self.workers.iter_mut().zip(samples) {
+            worker.longest_wait = worker.longest_wait.max(sample.longest_wait);
+        }
+        for (index, sample) in samples.iter().enumerate() {
+            let Some(worker) = self.workers.get_mut(index) else {
+                continue;
+            };
+            if sample.bytes > worker.seen_bytes {
+                worker.seen_bytes = sample.bytes;
+                worker.barren_cuts = 0;
+            }
+            // A worker whose streams were cut and delivered nothing since is given twice as
+            // long each time: where every request is this slow, cutting it again only starts
+            // it over, and the request and idle timeouts are still there.
+            let patience = 1u32 << worker.barren_cuts.min(3);
+            let limit = match sample.phase {
+                WorkerPhase::Busy => None,
+                WorkerPhase::Opening => Some(open_limit * patience),
+                WorkerPhase::Receiving => Some(stall_limit * patience),
+            };
+            let stalled = limit.is_some_and(|limit| sample.waiting > limit);
+            if !stalled {
+                worker.stall_counted = false;
+                continue;
+            }
+            if !worker.stall_counted {
+                worker.stall_counted = true;
+                self.counters.stalls += 1;
+            }
+            if self.allow_cut(now) {
+                self.counters.redispatched += 1;
+                // The fresh stream starts with a clean record. The stall stays counted until
+                // the worker is seen doing something else: its cut takes a moment to land.
+                if let Some(worker) = self.workers.get_mut(index) {
+                    worker.slow_windows = 0;
+                    worker.barren_cuts += 1;
+                }
+                cuts.push((index, Cut::Stalled));
+            }
+        }
+
+        // Slow streams, at the end of a window.
+        if now.saturating_sub(self.window_started) < HEALTH_WINDOW {
+            return cuts;
+        }
+        self.window_started = now;
+        let mut gaps: Vec<Duration> = self
+            .workers
+            .iter_mut()
+            .map(|worker| std::mem::take(&mut worker.longest_wait))
+            .filter(|gap| !gap.is_zero())
+            .collect();
+        if gaps.len() >= HEALTH_MIN_PEERS {
+            self.typical_gap = median(&mut gaps);
+        }
+        let mut rates: Vec<Option<f64>> = Vec::with_capacity(samples.len());
+        for (sample, worker) in samples.iter().zip(self.workers.iter_mut()) {
+            let bytes = sample.bytes.saturating_sub(worker.window_bytes);
+            let waited = sample.waited.saturating_sub(worker.window_waited);
+            worker.window_bytes = sample.bytes;
+            worker.window_waited = sample.waited;
+            rates.push((waited >= HEALTH_MIN_WAITED).then(|| bytes as f64 / waited.as_secs_f64()));
+        }
+        let mut judged: Vec<f64> = rates.iter().flatten().copied().collect();
+        let window_median = (judged.len() >= HEALTH_MIN_PEERS)
+            .then(|| median(&mut judged))
+            .flatten();
+        let Some(window_median) = window_median else {
+            // Too few streams to compare: nobody is judged, and nobody's record grows.
+            return cuts;
+        };
+        self.median_rate = Some(window_median);
+        for (index, rate) in rates.iter().enumerate() {
+            let slow = rate.is_some_and(|rate| rate < self.cfg.slow_fraction * window_median);
+            let Some(worker) = self.workers.get_mut(index) else {
+                continue;
+            };
+            match rate {
+                // Not judged in this window: its record stands.
+                None => continue,
+                Some(_) if !slow => {
+                    worker.slow_windows = 0;
+                    continue;
+                }
+                Some(_) => worker.slow_windows += 1,
+            }
+            if worker.slow_windows < self.cfg.slow_windows
+                || cuts.iter().any(|(cut, _)| *cut == index)
+            {
+                continue;
+            }
+            if self.allow_cut(now) {
+                self.counters.rotated += 1;
+                if let Some(worker) = self.workers.get_mut(index) {
+                    worker.slow_windows = 0;
+                }
+                cuts.push((index, Cut::Slow));
+            }
+        }
+        cuts
+    }
+}
+
+/// The stream health of one fetch: the monitor, and the workers it watches.
+struct HealthWatch {
+    monitor: HealthMonitor,
+    slots: Arc<std::sync::Mutex<Vec<Arc<WorkerSlot>>>>,
+    started: Instant,
+}
+
+impl HealthWatch {
+    /// One look: cuts the streams the monitor names.
+    fn tick(&mut self) {
+        let slots = self.slots.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let samples: Vec<WorkerSample> = slots.iter().map(|slot| slot.sample()).collect();
+        for (index, why) in self.monitor.observe(self.started.elapsed(), &samples) {
+            let (Some(slot), Some(sample)) = (slots.get(index), samples.get(index)) else {
+                continue;
+            };
+            info!(
+                worker = index,
+                plan_index = slot.plan_index.load(Ordering::Relaxed),
+                waiting_ms = sample.waiting.as_millis(),
+                ?why,
+                "block stream cut; its worker requests the rest on a fresh connection"
+            );
+            slot.kick();
+        }
+    }
 }
 
 /// Adaptive prefetch, armed per fetch by the scheduler.
@@ -229,7 +637,19 @@ impl FetchPlan {
             split_bytes: EngineConfig::DEFAULT_CHUNK_SPLIT_BYTES,
             failover: None,
             boost: None,
+            health: None,
         }
+    }
+
+    /// The most bytes of compact blocks this fetch holds outside the scan's queue, whatever
+    /// the chain delivers: the ahead budget (`AHEAD_BUDGET_FACTOR` sub-chunks, shared by
+    /// every worker that is not the head), plus for each of `workers` workers the sub-chunk
+    /// it is filling and, for the head, the one it is handing on. More workers add one
+    /// sub-chunk each; they do not raise the ahead budget.
+    pub fn buffer_bound_bytes(&self, workers: usize) -> usize {
+        self.split_bytes
+            .saturating_mul(AHEAD_BUDGET_FACTOR)
+            .saturating_add(self.split_bytes.saturating_mul(workers.max(1) + 1))
     }
 
     fn chunk_count(&self) -> u64 {
@@ -525,6 +945,11 @@ pub struct FetchStats {
     /// raw material for windowed throughput (worst-window reporting now, the
     /// P2 collapse detector later). ~1 sample per ≤ split_bytes of wire data.
     pub wire_samples: Vec<(f64, u64)>,
+    /// What the stream health did ([`StreamHealth`]); all zero when it is not armed, apart
+    /// from `failures`.
+    pub health: FetchHealth,
+    /// Each worker's blocks, bytes and time waited on the network, base workers first.
+    pub workers: Vec<WorkerRate>,
 }
 
 impl FetchStats {
@@ -969,6 +1394,11 @@ where
     // tokio Instant (not std) so start_paused tests drive the deadline.
     let mut last_emit = tokio::time::Instant::now();
     loop {
+        // From here until the stream yields, the worker waits on the network: the only
+        // time the stream health counts ([`WorkerSlot::enter`]).
+        if let Some(slot) = slot {
+            slot.enter(WorkerPhase::Receiving);
+        }
         let next = match slot {
             // A kick (see `WorkerSlot`) ends the attempt with `Kicked`, but only
             // while the stream has nothing ready: whatever the stream yields first,
@@ -979,12 +1409,16 @@ where
                 next = grpc::next_with_idle_timeout(stream, &ctx) => next,
                 () = slot.kick.notified() => {
                     slot.kicked.store(false, Ordering::SeqCst);
-                    debug!(plan_index = cursor.plan_index, "{ctx}: cut as a slow head stream");
+                    slot.enter(WorkerPhase::Busy);
+                    debug!(plan_index = cursor.plan_index, "{ctx}: stream cut");
                     return hand_on_then_kicked(splitter.finish(), cursor, gate, out).await;
                 }
             },
             None => grpc::next_with_idle_timeout(stream, &ctx).await,
         };
+        if let Some(slot) = slot {
+            slot.enter(WorkerPhase::Busy);
+        }
         let item = match next {
             Ok(item) => item,
             // Idle timeout: the stream went silent.
@@ -1140,12 +1574,36 @@ async fn open_and_pump(
         grpc::net_stats::record(grpc::net_stats::NetEvent::GetBlockRange);
         let mut rpc = grpc::request_client(client).await?;
         let health = rpc.health.clone();
-        let opened = tokio::time::timeout_at(
+        let open = tokio::time::timeout_at(
             grpc::request_deadline(&health, open_timeout),
             rpc.client.get_block_range(req),
-        )
-        .await
-        .map_err(|_| {
+        );
+        let opened = match slot {
+            // A request whose answer has not begun can be cut like a stream: nothing was
+            // received, so the next request starts where this one did.
+            Some(slot) => {
+                slot.enter(WorkerPhase::Opening);
+                tokio::select! {
+                    biased;
+                    opened = open => opened,
+                    () = slot.kick.notified() => {
+                        slot.kicked.store(false, Ordering::SeqCst);
+                        slot.enter(WorkerPhase::Busy);
+                        debug!(plan_index = cursor.plan_index, "block range request cut");
+                        return Ok(PumpOutcome::Kicked);
+                    }
+                }
+            }
+            None => open.await,
+        };
+        // An answer that began leaves the worker waiting for its first block; the pump
+        // records how long the request took to begin.
+        if let Some(slot) = slot
+            && !matches!(opened, Ok(Ok(_)))
+        {
+            slot.enter(WorkerPhase::Busy);
+        }
+        let opened = opened.map_err(|_| {
             grpc::record_unary_deadline(&health);
             SlipstreamError::Transport(format!(
                 "get_block_range {}..{}: timed out after {}s",
@@ -1212,6 +1670,16 @@ async fn open_and_pump(
     }
 }
 
+/// Each worker's blocks per second of time waited on the network, for the log:
+/// `812/790/15/801`.
+pub fn worker_rates(workers: &[WorkerRate]) -> String {
+    workers
+        .iter()
+        .map(|worker| format!("{:.0}", worker.blocks_per_sec()))
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
 /// What the booster sees of one worker, and how it restarts the worker's stream.
 #[derive(Debug)]
 struct WorkerSlot {
@@ -1226,6 +1694,21 @@ struct WorkerSlot {
     kick: tokio::sync::Notify,
     /// The whole fetch's receive counters (the dispatcher's density estimate).
     fleet: Arc<FleetStats>,
+    /// Blocks received on the worker's streams.
+    blocks: AtomicU64,
+    /// Failed attempts.
+    failures: AtomicU64,
+    /// What the worker waits for ([`WorkerPhase`]), since when (µs since `epoch`), the time
+    /// it has waited on its streams in all (µs), and how long its last request took to
+    /// begin (µs; `u64::MAX` before one did). For the stream health.
+    phase: std::sync::atomic::AtomicU8,
+    phase_since: AtomicU64,
+    waited: AtomicU64,
+    last_open: AtomicU64,
+    /// The longest wait for a block the worker came through since the stream health last
+    /// looked (µs).
+    longest_wait: AtomicU64,
+    epoch: Instant,
 }
 
 impl WorkerSlot {
@@ -1238,6 +1721,70 @@ impl WorkerSlot {
             kicked: AtomicBool::new(false),
             kick: tokio::sync::Notify::new(),
             fleet,
+            blocks: AtomicU64::new(0),
+            failures: AtomicU64::new(0),
+            phase: std::sync::atomic::AtomicU8::new(0),
+            phase_since: AtomicU64::new(0),
+            waited: AtomicU64::new(0),
+            last_open: AtomicU64::new(u64::MAX),
+            longest_wait: AtomicU64::new(0),
+            epoch: Instant::now(),
+        }
+    }
+
+    fn now_micros(&self) -> u64 {
+        u64::try_from(self.epoch.elapsed().as_micros()).unwrap_or(u64::MAX)
+    }
+
+    /// Records what the worker waits for from now on. Leaving a wait on the network adds
+    /// its length to the time waited, and leaving a wait for a request to begin records how
+    /// long that took.
+    fn enter(&self, phase: WorkerPhase) {
+        let now = self.now_micros();
+        let before = self.phase.swap(phase as u8, Ordering::Relaxed);
+        let since = self.phase_since.swap(now, Ordering::Relaxed);
+        if before != WorkerPhase::Busy as u8 {
+            self.waited
+                .fetch_add(now.saturating_sub(since), Ordering::Relaxed);
+        }
+        if before == WorkerPhase::Opening as u8 && phase == WorkerPhase::Receiving {
+            self.last_open
+                .store(now.saturating_sub(since), Ordering::Relaxed);
+        }
+        if before == WorkerPhase::Receiving as u8 {
+            self.longest_wait
+                .fetch_max(now.saturating_sub(since), Ordering::Relaxed);
+        }
+    }
+
+    /// The worker as the stream health sees it now.
+    fn sample(&self) -> WorkerSample {
+        let phase = match self.phase.load(Ordering::Relaxed) {
+            1 => WorkerPhase::Opening,
+            2 => WorkerPhase::Receiving,
+            _ => WorkerPhase::Busy,
+        };
+        let waiting = Duration::from_micros(
+            self.now_micros()
+                .saturating_sub(self.phase_since.load(Ordering::Relaxed)),
+        );
+        let last_open = self.last_open.load(Ordering::Relaxed);
+        WorkerSample {
+            phase,
+            waiting,
+            bytes: self.bytes.load(Ordering::Relaxed),
+            waited: Duration::from_micros(self.waited.load(Ordering::Relaxed)),
+            last_open: (last_open != u64::MAX).then(|| Duration::from_micros(last_open)),
+            longest_wait: Duration::from_micros(self.longest_wait.swap(0, Ordering::Relaxed)),
+        }
+    }
+
+    /// What the worker received, and how long it waited on the network for it.
+    fn rate(&self) -> WorkerRate {
+        WorkerRate {
+            blocks: self.blocks.load(Ordering::Relaxed),
+            bytes: self.bytes.load(Ordering::Relaxed),
+            waited: Duration::from_micros(self.waited.load(Ordering::Relaxed)),
         }
     }
 
@@ -1257,6 +1804,7 @@ impl WorkerSlot {
 
     /// Records one received block of `bytes`.
     fn received(&self, bytes: u64) {
+        self.blocks.fetch_add(1, Ordering::Relaxed);
         self.bytes.fetch_add(bytes, Ordering::Relaxed);
         self.fleet.blocks.fetch_add(1, Ordering::Relaxed);
         self.fleet.bytes.fetch_add(bytes, Ordering::Relaxed);
@@ -1370,8 +1918,9 @@ async fn worker(
                     break;
                 }
                 Ok(PumpOutcome::ConsumerGone) => return Ok(()), // reorder stage gone (abort)
-                // The booster cut a slow head stream: request the rest again on a fresh
-                // connection at once. Not an attempt: the stream was alive, only slow.
+                // The booster cut a slow head stream, or the stream health a stalled or
+                // slow one: request the rest again on a fresh connection at once (over
+                // Tor, a fresh circuit). Not an attempt: the stream did not fail.
                 // Only `Kicked` gets here; every error takes the arms below.
                 Ok(PumpOutcome::Kicked) => {
                     attempt -= 1;
@@ -1379,7 +1928,7 @@ async fn worker(
                         worker_id,
                         index,
                         resume_from = cursor.resume_from,
-                        "slow head stream cut; requesting the rest on a fresh connection"
+                        "stream cut; requesting the rest on a fresh connection"
                     );
                     client =
                         connect_via(&networks, &endpoint, tor.as_ref(), ConnPurpose::BulkFetch)
@@ -1390,6 +1939,7 @@ async fn worker(
                     return Err(err);
                 }
                 Err(err) => {
+                    slot.failures.fetch_add(1, Ordering::Relaxed);
                     let failed_attempt = attempt;
                     if cursor.emitted_this_attempt {
                         attempt = 0; // progress was made — fresh retry budget
@@ -1733,12 +2283,15 @@ where
         unreleased_from,
         plan_end,
         None,
+        &mut None,
     )
     .await
 }
 
 /// `supervise_fetch` with the adaptive prefetch's [`Booster`], when armed:
-/// it is evaluated every [`BOOST_WINDOW`] and may add workers to `workers`.
+/// it is evaluated every [`BOOST_WINDOW`] and may add workers to `workers`. With `health`,
+/// the stream health looks at the workers every [`HEALTH_TICK`].
+#[allow(clippy::too_many_arguments)] // the fetch's two stages, and its two optional watchers
 async fn supervise_fetch_boosted<R>(
     release: R,
     mut workers: JoinSet<Result<(), SlipstreamError>>,
@@ -1747,6 +2300,7 @@ async fn supervise_fetch_boosted<R>(
     unreleased_from: &AtomicU64,
     plan_end: u64,
     mut booster: Option<Booster>,
+    health: &mut Option<HealthWatch>,
 ) -> Result<ReleaseSummary, SlipstreamError>
 where
     R: std::future::Future<Output = Result<ReleaseSummary, SlipstreamError>>,
@@ -1756,6 +2310,9 @@ where
     let mut ticks =
         tokio::time::interval_at(tokio::time::Instant::now() + BOOST_WINDOW, BOOST_WINDOW);
     ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut health_ticks =
+        tokio::time::interval_at(tokio::time::Instant::now() + HEALTH_TICK, HEALTH_TICK);
+    health_ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         if workers.is_empty()
             && let Some(summary) = released.take()
@@ -1802,6 +2359,11 @@ where
             _ = ticks.tick(), if booster.is_some() => {
                 if let Some(b) = booster.as_mut() {
                     b.evaluate(&mut workers);
+                }
+            },
+            _ = health_ticks.tick(), if health.is_some() => {
+                if let Some(watch) = health.as_mut() {
+                    watch.tick();
                 }
             },
         }
@@ -1862,6 +2424,8 @@ struct Booster {
     /// compared with it as well as with this window's other streams, which deliver nothing
     /// once they park on the ahead budget behind a slow head.
     recent_best: u64,
+    /// Every worker of the fetch, for the stream health: the workers a boost adds join it.
+    registry: Option<Arc<std::sync::Mutex<Vec<Arc<WorkerSlot>>>>>,
 }
 
 impl Booster {
@@ -1910,6 +2474,7 @@ impl Booster {
             boost_windows: 0,
             gain_checked: false,
             recent_best: 0,
+            registry: None,
         }
     }
 
@@ -2142,6 +2707,12 @@ impl Booster {
                 spawn.progress.clone(),
             ));
             self.extras.push(handle);
+            if let Some(registry) = &self.registry {
+                registry
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push(Arc::clone(&slot));
+            }
             self.workers.push(TrackedWorker {
                 slot,
                 window_bytes: 0,
@@ -2295,6 +2866,8 @@ pub async fn run_fetch(
         streams = plan.streams,
         workers = worker_count,
         split_bytes = plan.split_bytes,
+        buffer_bound_mb = plan.buffer_bound_bytes(worker_count) / (1024 * 1024),
+        stream_health = plan.health.is_some(),
         "fetch begin"
     );
 
@@ -2338,6 +2911,13 @@ pub async fn run_fetch(
             progress.clone(),
         ));
     }
+    // Every worker's slot, for the stream health and the per-worker rates.
+    let registry = Arc::new(std::sync::Mutex::new(slots.clone()));
+    let mut health = plan.health.map(|cfg| HealthWatch {
+        monitor: HealthMonitor::new(cfg),
+        slots: Arc::clone(&registry),
+        started,
+    });
     // The booster keeps a sender for the workers it may add, until the plan is out.
     let booster = plan.boost.map(|cfg| {
         Booster::new(
@@ -2359,6 +2939,10 @@ pub async fn run_fetch(
             },
         )
     });
+    let booster = booster.map(|mut booster| {
+        booster.registry = Some(Arc::clone(&registry));
+        booster
+    });
     drop(tx); // release loop ends when all workers (and the booster) let go of theirs
 
     // Workers are supervised WHILE the ordered release runs: one that gives up
@@ -2379,6 +2963,7 @@ pub async fn run_fetch(
         &unreleased_from,
         plan.end,
         booster,
+        &mut health,
     )
     .await?;
 
@@ -2389,11 +2974,21 @@ pub async fn run_fetch(
             summary.plans_released
         )));
     }
+    let slots = registry.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let mut health = health
+        .map(|watch| watch.monitor.counters)
+        .unwrap_or_default();
+    health.failures = slots
+        .iter()
+        .map(|slot| slot.failures.load(Ordering::Relaxed))
+        .sum();
     let stats = FetchStats {
         blocks: summary.blocks,
         bytes: summary.bytes,
         elapsed: started.elapsed(),
         wire_samples: summary.wire_samples,
+        health,
+        workers: slots.iter().map(|slot| slot.rate()).collect(),
     };
     info!(
         blocks = stats.blocks,
@@ -2401,6 +2996,12 @@ pub async fn run_fetch(
         elapsed_s = stats.elapsed.as_secs(),
         wire_mbps = format!("{:.1}", stats.megabytes_per_sec()).as_str(),
         wire_worst_5s_mbps = format!("{:.1}", stats.worst_window_mbps(5.0)).as_str(),
+        worker_blocks_per_s = %worker_rates(&stats.workers),
+        stalls = stats.health.stalls,
+        redispatched = stats.health.redispatched,
+        rotated = stats.health.rotated,
+        capped = stats.health.capped,
+        failures = stats.health.failures,
         "fetch done"
     );
     Ok(stats)
@@ -5022,5 +5623,362 @@ mod tests {
             vec![2],
             "the release never reaches block 105 — the run must survive"
         );
+    }
+
+    // ── Stream health: stalls, slow streams, the cap, and what stays bounded ──
+
+    /// A worker waiting for the next block of its stream for `waiting`, with `bytes`
+    /// received over `waited` on its streams so far.
+    fn receiving(waiting: Duration, bytes: u64, waited: Duration) -> WorkerSample {
+        WorkerSample {
+            phase: WorkerPhase::Receiving,
+            waiting,
+            bytes,
+            waited,
+            last_open: None,
+            longest_wait: Duration::ZERO,
+        }
+    }
+
+    const fn secs(secs: u64) -> Duration {
+        Duration::from_secs(secs)
+    }
+
+    /// The stall deadline follows what the other streams deliver, within its bounds, and
+    /// never undercuts the gaps a bursty transport leaves; a request's deadline follows how
+    /// long requests took to begin.
+    #[test]
+    fn the_deadlines_adapt_to_the_fetch() {
+        let cfg = StreamHealth::default();
+        assert_eq!(stall_deadline(&cfg, None, None), cfg.stall_max);
+        // 1 MiB/s: 64 KiB in 62 ms, four times that is under the floor.
+        assert_eq!(
+            stall_deadline(&cfg, Some(1024.0 * 1024.0), None),
+            cfg.stall_min
+        );
+        // 32 KiB/s: 64 KiB in 2 s, so 8 s.
+        assert_eq!(stall_deadline(&cfg, Some(32.0 * 1024.0), None), secs(8));
+        // 4 KiB/s would be 64 s: capped.
+        assert_eq!(
+            stall_deadline(&cfg, Some(4.0 * 1024.0), None),
+            cfg.stall_max
+        );
+        // Streams that came through 4 s gaps: no stream is cut before 12 s.
+        assert_eq!(
+            stall_deadline(&cfg, Some(1024.0 * 1024.0), Some(secs(4))),
+            secs(12)
+        );
+
+        assert_eq!(open_deadline(&cfg, None), cfg.open_max);
+        assert_eq!(open_deadline(&cfg, Some(secs(1))), cfg.open_min);
+        assert_eq!(open_deadline(&cfg, Some(secs(6))), secs(18));
+        assert_eq!(open_deadline(&cfg, Some(secs(60))), cfg.open_max);
+    }
+
+    /// A stream that delivers nothing past its deadline is cut, so that its worker asks for
+    /// the rest elsewhere; a worker that is handing blocks on, however long, is not.
+    #[test]
+    fn a_stalled_stream_is_cut() {
+        let mut monitor = HealthMonitor::new(StreamHealth::default());
+        let healthy = receiving(secs(1), 0, Duration::ZERO);
+        let busy = WorkerSample {
+            phase: WorkerPhase::Busy,
+            waiting: secs(600),
+            ..healthy
+        };
+        // No rate known yet: the deadline is the longest, 20 s.
+        let waiting = receiving(secs(19), 0, Duration::ZERO);
+        assert!(
+            monitor
+                .observe(secs(1), &[healthy, busy, waiting])
+                .is_empty()
+        );
+        let stalled = receiving(secs(21), 0, Duration::ZERO);
+        assert_eq!(
+            monitor.observe(secs(2), &[healthy, busy, stalled]),
+            [(2, Cut::Stalled)]
+        );
+        assert_eq!(monitor.counters.stalls, 1);
+        assert_eq!(monitor.counters.redispatched, 1);
+
+        // A request whose answer does not begin has its own deadline: 45 s unknown, and
+        // three times the median once requests have begun (here 3 × 2 s, floored at 10 s).
+        let mut monitor = HealthMonitor::new(StreamHealth::default());
+        let opening = |waiting| WorkerSample {
+            phase: WorkerPhase::Opening,
+            waiting,
+            ..healthy
+        };
+        assert!(
+            monitor
+                .observe(secs(3), &[healthy, opening(secs(44))])
+                .is_empty()
+        );
+        assert_eq!(
+            monitor.observe(secs(4), &[healthy, opening(secs(46))]),
+            [(1, Cut::Stalled)]
+        );
+        let opened = WorkerSample {
+            last_open: Some(secs(2)),
+            ..healthy
+        };
+        assert_eq!(
+            monitor.observe(secs(5), &[opened, opened, opened, opening(secs(11))]),
+            [(3, Cut::Stalled)]
+        );
+    }
+
+    /// With the fetch's rate known, the stall deadline tightens: a stream silent for six
+    /// seconds beside streams at 1 MiB/s is cut.
+    #[test]
+    fn the_stall_deadline_tightens_once_the_rate_is_known() {
+        let mut monitor = HealthMonitor::new(StreamHealth::default());
+        let mib = 1024 * 1024;
+        let at = |bytes: u64, waited: u64| receiving(secs(0), bytes, secs(waited));
+        assert!(monitor.observe(secs(0), &[at(0, 0); 4]).is_empty());
+        // One window at 1 MiB/s on every stream.
+        assert!(monitor.observe(secs(10), &[at(10 * mib, 10); 4]).is_empty());
+        let silent = receiving(secs(6), 10 * mib, secs(10));
+        assert_eq!(
+            monitor.observe(secs(11), &[at(11 * mib, 11), silent]),
+            [(1, Cut::Stalled)]
+        );
+    }
+
+    /// A stream under 30 % of the median for two windows in a row is cut; one slow window is
+    /// not enough, a good window clears the record, and a worker that hardly waited on its
+    /// stream (it was parked) is not judged.
+    #[test]
+    fn a_slow_stream_rotates_after_two_windows() {
+        let mut monitor = HealthMonitor::new(StreamHealth::default());
+        let kib = 1024u64;
+        // Three streams at 500 KiB/s, one at `slow` KiB/s, one parked: cumulative samples
+        // after `windows` windows of ten seconds.
+        let window = |windows: u64, slow_total: u64| {
+            let fast = receiving(secs(0), windows * 5000 * kib, secs(windows * 10));
+            let slow = receiving(secs(0), slow_total * kib, secs(windows * 10));
+            let parked = receiving(secs(0), windows * kib, secs(windows));
+            [fast, fast, fast, slow, parked]
+        };
+        assert!(monitor.observe(secs(0), &window(0, 0)).is_empty());
+        // 100 KiB/s against a median of 500: slow, once.
+        assert!(monitor.observe(secs(10), &window(1, 1000)).is_empty());
+        // A good window: 400 KiB/s.
+        assert!(monitor.observe(secs(20), &window(2, 5000)).is_empty());
+        // Slow again, twice in a row.
+        assert!(monitor.observe(secs(30), &window(3, 6000)).is_empty());
+        assert_eq!(
+            monitor.observe(secs(40), &window(4, 7000)),
+            [(3, Cut::Slow)]
+        );
+        assert_eq!(monitor.counters.rotated, 1);
+        assert_eq!(monitor.counters.redispatched, 0);
+        // The fresh stream starts with a clean record: one more slow window does not cut it.
+        assert!(monitor.observe(secs(50), &window(5, 8000)).is_empty());
+
+        // With fewer than three streams to compare, nobody is judged.
+        let mut pair = HealthMonitor::new(StreamHealth::default());
+        let two = |windows: u64| {
+            [
+                receiving(secs(0), windows * 5000 * kib, secs(windows * 10)),
+                receiving(secs(0), windows * kib, secs(windows * 10)),
+            ]
+        };
+        for windows in 0..5 {
+            assert!(pair.observe(secs(windows * 10), &two(windows)).is_empty());
+        }
+    }
+
+    /// A worker whose cut streams deliver nothing is given twice as long each time, so a
+    /// link on which every request is slow is not cut over and over; the first block it
+    /// receives restores the deadline.
+    #[test]
+    fn a_worker_that_gets_nothing_is_given_longer_each_time() {
+        let mut monitor = HealthMonitor::new(StreamHealth::default());
+        let silent = |waiting: u64, bytes: u64| receiving(secs(waiting), bytes, Duration::ZERO);
+        // 20 s, then 40 s, then 80 s.
+        assert_eq!(monitor.observe(secs(1), &[silent(21, 0)]).len(), 1);
+        assert!(monitor.observe(secs(2), &[silent(39, 0)]).is_empty());
+        assert_eq!(monitor.observe(secs(3), &[silent(41, 0)]).len(), 1);
+        assert!(monitor.observe(secs(4), &[silent(79, 0)]).is_empty());
+        // It received something: the deadline is 20 s again.
+        assert!(monitor.observe(secs(5), &[silent(1, 4096)]).is_empty());
+        assert_eq!(monitor.observe(secs(6), &[silent(21, 4096)]).len(), 1);
+        assert_eq!(monitor.counters.redispatched, 3);
+    }
+
+    /// At most six streams are cut in any minute; the rest wait, and are counted.
+    #[test]
+    fn cuts_are_capped_per_minute() {
+        let mut monitor = HealthMonitor::new(StreamHealth::default());
+        let stalled = [receiving(secs(30), 0, Duration::ZERO); 8];
+        assert_eq!(monitor.observe(secs(1), &stalled).len(), 6);
+        assert_eq!(monitor.counters.stalls, 8);
+        assert_eq!(monitor.counters.redispatched, 6);
+        assert_eq!(monitor.counters.capped, 2);
+        // Still silent, well past the longer deadline their cut streams get.
+        let stalled = [receiving(secs(90), 0, Duration::ZERO); 8];
+        assert!(monitor.observe(secs(30), &stalled).is_empty());
+        // A minute after the first cuts, the cap has room again.
+        assert_eq!(monitor.observe(secs(62), &stalled).len(), 6);
+        assert_eq!(
+            monitor.counters.stalls, 8,
+            "the same stalls are counted once"
+        );
+    }
+
+    /// A stream the health cuts hands on what it received, and the request that follows
+    /// starts at the next height: the plan chunk comes out whole, in order, with no block
+    /// twice, and only its last sub-chunk closes it.
+    #[tokio::test]
+    async fn a_cut_stream_is_resumed_in_order_without_repeats() {
+        let (tx, mut rx) = mpsc::channel::<SubChunk>(64);
+        let gate = open_gate();
+        let mut cursor = test_cursor(0, 100, 119);
+        let slot = Arc::new(WorkerSlot::new(Arc::default()));
+        let mut watch = HealthWatch {
+            monitor: HealthMonitor::new(StreamHealth {
+                stall_min: Duration::from_millis(100),
+                stall_max: Duration::from_millis(100),
+                ..StreamHealth::default()
+            }),
+            slots: Arc::new(std::sync::Mutex::new(vec![Arc::clone(&slot)])),
+            started: Instant::now(),
+        };
+        let mut refused = false;
+        // Five blocks, then the stream goes silent.
+        let mut stalling = stream::iter(
+            linked(100, 5, 1000)
+                .into_iter()
+                .map(Ok::<_, tonic::Status>)
+                .collect::<Vec<_>>(),
+        )
+        .chain(stream::pending());
+        let pump = pump_block_window(
+            &mut stalling,
+            &mut cursor,
+            119,
+            1 << 30,
+            Duration::from_secs(120),
+            &gate,
+            &tx,
+            None,
+            &mut refused,
+            Some(&slot),
+            None,
+        );
+        let health = async {
+            while watch.monitor.counters.redispatched == 0 {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                watch.tick();
+            }
+        };
+        let (out, ()) = tokio::join!(pump, health);
+        assert!(matches!(out, Ok(PumpOutcome::Kicked)), "{out:?}");
+        assert_eq!(
+            cursor.resume_from, 105,
+            "the rest starts at the next height"
+        );
+        assert_eq!(watch.monitor.counters.stalls, 1);
+        assert_eq!(slot.sample().phase, WorkerPhase::Busy);
+
+        // The request that follows, on a fresh connection.
+        let mut rest = stream::iter(
+            linked(105, 15, 1000)
+                .into_iter()
+                .map(Ok::<_, tonic::Status>)
+                .collect::<Vec<_>>(),
+        );
+        let out = pump_block_window(
+            &mut rest,
+            &mut cursor,
+            119,
+            1 << 30,
+            Duration::from_secs(120),
+            &gate,
+            &tx,
+            None,
+            &mut refused,
+            Some(&slot),
+            None,
+        )
+        .await;
+        assert!(matches!(out, Ok(PumpOutcome::Completed)), "{out:?}");
+        let subs = drain_subs(&mut rx);
+        assert_heights_consecutive(&subs, 100, 119);
+        assert_eq!(
+            subs.iter().filter(|sub| sub.is_last).count(),
+            1,
+            "the plan chunk is closed once"
+        );
+        assert!(subs.last().is_some_and(|sub| sub.is_last));
+        let rate = slot.rate();
+        assert_eq!(rate.blocks, 20, "every block was received once");
+        assert!(rate.waited >= Duration::from_millis(100));
+    }
+
+    /// The ahead budget is one for the whole fetch: six workers ahead of the head get no
+    /// more of it than four, so the blocks held ahead of the scan stay bounded whatever the
+    /// number of workers.
+    #[tokio::test(start_paused = true)]
+    async fn the_ahead_budget_does_not_grow_with_workers() {
+        let cap = 8 * 1024 * 1024;
+        let gate = AheadGate::new(cap, Arc::new(AtomicU64::new(0)));
+        let mut held = Vec::new();
+        let mut parked = 0;
+        // Six workers, none of them the head, each with a 2 MiB sub-chunk.
+        for worker in 0..6u64 {
+            let admit = gate.admit(1_000 + worker * 100, cap / 4);
+            match tokio::time::timeout(Duration::from_secs(5), admit).await {
+                Ok(permit) => held.push(permit.expect("not the head: a permit")),
+                Err(_) => parked += 1,
+            }
+        }
+        assert_eq!(held.len(), 4, "the budget admits four sub-chunks");
+        assert_eq!(parked, 2, "the other two workers wait");
+        assert_eq!(gate.budget.available_permits(), 0);
+
+        let plan = FetchPlan::new(1, 100_000, 2_000, 6);
+        assert_eq!(
+            plan.buffer_bound_bytes(6),
+            (AHEAD_BUDGET_FACTOR + 7) * plan.split_bytes
+        );
+        assert_eq!(
+            plan.buffer_bound_bytes(6) - plan.buffer_bound_bytes(4),
+            2 * plan.split_bytes
+        );
+    }
+
+    /// The health counters and the per-worker rates of a pass's fetches add up, worker by
+    /// worker, and a rate is blocks per second of time waited on the network.
+    #[test]
+    fn fetch_health_sums_over_the_fetches_of_a_pass() {
+        let fetch = |blocks: u64| FetchStats {
+            health: FetchHealth {
+                stalls: 2,
+                redispatched: 1,
+                rotated: 1,
+                capped: 0,
+                failures: 3,
+            },
+            workers: vec![
+                WorkerRate {
+                    blocks,
+                    bytes: blocks * 1000,
+                    waited: secs(10),
+                },
+                WorkerRate::default(),
+            ],
+            ..Default::default()
+        };
+        let mut pass = crate::scheduler::FetchStatsTotals::default();
+        pass.merge_health(&fetch(5_000));
+        pass.merge_health(&fetch(3_000));
+        assert_eq!(pass.health.stalls, 4);
+        assert_eq!(pass.health.redispatched, 2);
+        assert_eq!(pass.health.failures, 6);
+        assert_eq!(pass.workers.len(), 2);
+        assert_eq!(pass.workers.first().map(|w| w.blocks), Some(8_000));
+        assert_eq!(worker_rates(&pass.workers), "400/0");
     }
 }

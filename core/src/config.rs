@@ -362,6 +362,24 @@ pub struct EngineConfig {
     /// shared that was not shared before. A session that then fetches no transaction has built
     /// the pool's circuits for nothing.
     pub tor_prewarm: bool,
+    /// With Tor on: block download workers, each on a circuit of its own, in place of
+    /// [`Self::fetch_streams`]. Default [`Self::DEFAULT_TOR_FETCH_STREAMS`]; at least 1. On a
+    /// device whose memory budget is derated ([`Self::scaled_for_device_memory`]), `fetch_streams`
+    /// is used whatever this is: every worker holds a sub-chunk of its own.
+    pub tor_fetch_streams: usize,
+    /// With Tor on: the most blocks of one `GetBlockRange` request, when lower than the span
+    /// bulk downloads use otherwise (`connector::bulk_chunk_blocks`: 2,000 through an OHTTP
+    /// gateway). `None` (default) keeps that span; at least 100.
+    ///
+    /// The default keeps the span because a smaller one buys little here and costs a round
+    /// trip per request: a cut stream resumes at its next block on a fresh circuit, so a
+    /// stalled circuit loses nothing whatever the span, and chunks in dense ranges are
+    /// sized by bytes already. The value is there to be measured.
+    pub tor_chunk_blocks: Option<u32>,
+    /// With Tor on: watch every block stream and cut the ones that stall or stay slow, so
+    /// that their worker asks for the rest on a fresh circuit (`fetch::StreamHealth`), and
+    /// replace a transaction fetch connection that stays slow. Default `true`.
+    pub tor_fetch_health: bool,
 }
 
 impl EngineConfig {
@@ -386,6 +404,11 @@ impl EngineConfig {
     pub const DEFAULT_TOR_TX_FETCH_POOL_SIZE: usize = 4;
     /// The most a [`TxFetchCircuits::Pool`] and `enhance_fetch_concurrency` may be.
     pub const MAX_ENHANCE_FETCH_CONCURRENCY: usize = 16;
+    /// `tor_fetch_streams`: 6 circuits. A circuit carries a fraction of what a direct
+    /// connection does, so the download over Tor is bound by circuits, not by the link: two
+    /// more add about half again. 6 is also the most block streams a fetch already opened
+    /// through a gateway (4 and the 2 a boost adds), so nothing new is asked of the server.
+    pub const DEFAULT_TOR_FETCH_STREAMS: usize = 6;
     /// `enhance_fetch_concurrency`: 8, the value the gateway's per-host limit was tested at.
     pub const DEFAULT_ENHANCE_FETCH_CONCURRENCY: usize = 8;
     /// Per-attempt timeout of the Tor connect of an isolated enhancement request to an OHTTP
@@ -443,6 +466,9 @@ impl EngineConfig {
             enhance_fetch_concurrency: Self::DEFAULT_ENHANCE_FETCH_CONCURRENCY,
             defer_display_enhancement: DeferDisplayEnhancement::default(),
             tor_prewarm: true,
+            tor_fetch_streams: Self::DEFAULT_TOR_FETCH_STREAMS,
+            tor_chunk_blocks: None,
+            tor_fetch_health: true,
         }
     }
 
@@ -520,6 +546,16 @@ impl EngineConfig {
         if self.enhance_every_chunks == 0 {
             return Err(SlipstreamError::Config(
                 "enhance_every_chunks must be >= 1".into(),
+            ));
+        }
+        if self.tor_fetch_streams == 0 {
+            return Err(SlipstreamError::Config(
+                "tor_fetch_streams must be >= 1".into(),
+            ));
+        }
+        if self.tor_chunk_blocks.is_some_and(|blocks| blocks < 100) {
+            return Err(SlipstreamError::Config(
+                "tor_chunk_blocks must be >= 100".into(),
             ));
         }
         let fetch_range = 1..=Self::MAX_ENHANCE_FETCH_CONCURRENCY;
@@ -889,6 +925,15 @@ mod tests {
             DeferDisplayEnhancement::FollowTor
         );
         assert!(c.tor_prewarm);
+        assert_eq!(c.tor_fetch_streams, 6);
+        assert_eq!(c.tor_chunk_blocks, None);
+        assert!(c.tor_fetch_health);
+        for (streams, blocks) in [(0, None), (6, Some(99))] {
+            let mut bad = c.clone();
+            bad.tor_fetch_streams = streams;
+            bad.tor_chunk_blocks = blocks;
+            assert!(matches!(bad.validate(), Err(SlipstreamError::Config(_))));
+        }
         assert!(c.defer_display_enhancement_enabled(true));
         assert!(!c.defer_display_enhancement_enabled(false));
         c.defer_display_enhancement = DeferDisplayEnhancement::Never;

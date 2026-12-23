@@ -89,6 +89,8 @@ enum TxConnections {
         tor: TorConn,
         endpoint: Endpoint,
         size: usize,
+        /// Replace a connection whose fetches stay slow (`EngineConfig::tor_fetch_health`).
+        health: bool,
     },
     /// A pool over fixture servers.
     #[cfg(test)]
@@ -117,11 +119,11 @@ impl TxLease {
             Self::Own(_) => PoolUse::default(),
             Self::Pooled(lease) if lease.reused => PoolUse {
                 hits: 1,
-                connects: 0,
+                ..PoolUse::default()
             },
             Self::Pooled(_) => PoolUse {
-                hits: 0,
                 connects: 1,
+                ..PoolUse::default()
             },
         }
     }
@@ -133,6 +135,8 @@ impl TxLease {
 struct PoolUse {
     hits: u64,
     connects: u64,
+    /// Connections the pool replaced because their fetches stayed slow.
+    rotations: u64,
 }
 
 impl TxConnections {
@@ -149,6 +153,7 @@ impl TxConnections {
         tor: &TorConn,
         endpoint: &Endpoint,
         pool_size: Option<usize>,
+        health: bool,
     ) -> Self {
         let (networks, tor, endpoint) = (Arc::clone(networks), tor.clone(), endpoint.clone());
         match pooled_size(&networks, &endpoint, pool_size) {
@@ -157,6 +162,7 @@ impl TxConnections {
                 tor,
                 endpoint,
                 size,
+                health,
             },
             None => Self::PerFetch {
                 networks,
@@ -183,6 +189,7 @@ impl TxConnections {
                 tor,
                 endpoint,
                 size,
+                ..
             } => tor
                 .connect_from_tx_pool(networks, endpoint, *size)
                 .await
@@ -205,6 +212,25 @@ impl TxConnections {
             }
             #[cfg(test)]
             Self::Fixture(pool) => pool.forget(lease).await,
+        }
+    }
+
+    /// Tells the pool that a fetch on the connection of `lease` was answered after
+    /// `elapsed`; whether the pool replaced the connection as slow.
+    async fn report(&self, lease: &TxLease, elapsed: Duration) -> bool {
+        let TxLease::Pooled(lease) = lease else {
+            return false;
+        };
+        match self {
+            Self::Pool {
+                tor,
+                endpoint,
+                health: true,
+                ..
+            } => tor.report_tx_pool_fetch(endpoint, lease, elapsed).await,
+            Self::PerFetch { .. } | Self::Pool { .. } => false,
+            #[cfg(test)]
+            Self::Fixture(pool) => pool.report(lease, elapsed).await,
         }
     }
 
@@ -279,6 +305,7 @@ fn fetch_transaction(
                     })?;
                     let lease = connections.lease().await?;
                     pool_use = lease.pool_use();
+                    let asked = Instant::now();
                     let raw = connections
                         .scoped(lease.connection().call(async |client| {
                             grpc::get_transaction(client, *txid.as_ref()).await
@@ -286,6 +313,8 @@ fn fetch_transaction(
                         .await;
                     if raw.is_err() {
                         connections.forget(&lease).await;
+                    } else if connections.report(&lease, asked.elapsed()).await {
+                        pool_use.rotations = 1;
                     }
                     raw
                 }
@@ -332,6 +361,7 @@ async fn fetch_with_retry(
             fetch_transaction(client.clone(), isolate, txid, want_enhance).await;
         pool.hits += pool_use.hits;
         pool.connects += pool_use.connects;
+        pool.rotations += pool_use.rotations;
         match result {
             Ok(raw) => {
                 return TxidFetch {
@@ -465,6 +495,8 @@ pub(crate) struct EnhanceOptions {
     /// With Tor on and an OHTTP gateway: the transaction fetches share a pool of this many
     /// isolated connections (`EngineConfig::tor_tx_fetch_circuits`). `None`: a circuit each.
     pub(crate) tx_pool_size: Option<usize>,
+    /// Replace a pool connection whose fetches stay slow (`EngineConfig::tor_fetch_health`).
+    pub(crate) tx_pool_health: bool,
     /// Transaction fetches in flight at once (`EngineConfig::enhance_fetch_concurrency`).
     pub(crate) fetch_concurrency: usize,
     /// Leave the `Enhancement` requests that only complete what is displayed for a later run
@@ -503,6 +535,7 @@ impl EnhanceOptions {
     pub(crate) const PLAIN: Self = Self {
         wide_spend_search: false,
         tx_pool_size: None,
+        tx_pool_health: false,
         fetch_concurrency: ENHANCE_FETCH_CONCURRENCY,
         defer_display: false,
         lock_unverified_outputs: false,
@@ -514,6 +547,7 @@ impl EnhanceOptions {
         Self {
             wide_spend_search: config.wide_spend_search_enabled(tor_on),
             tx_pool_size: config.tor_tx_fetch_pool_size(),
+            tx_pool_health: config.tor_fetch_health,
             fetch_concurrency: config.enhance_fetch_concurrency,
             defer_display: config.defer_display_enhancement_enabled(tor_on),
             lock_unverified_outputs: false,
@@ -800,6 +834,9 @@ pub struct EnhanceStats {
     pub txid_pool_hits: u64,
     /// Transaction fetches that opened a pool connection.
     pub txid_pool_connects: u64,
+    /// Pool connections replaced because their fetches stayed slow
+    /// (`EngineConfig::tor_fetch_health`).
+    pub txid_pool_rotations: u64,
     /// `Enhancement` requests a run left for after the pass
     /// (`EngineConfig::defer_display_enhancement`); summed runs keep the largest.
     pub enhancements_deferred: u64,
@@ -847,6 +884,7 @@ impl EnhanceStats {
         self.address_latency.merge(&other.address_latency);
         self.txid_pool_hits += other.txid_pool_hits;
         self.txid_pool_connects += other.txid_pool_connects;
+        self.txid_pool_rotations += other.txid_pool_rotations;
         self.enhancements_deferred = self.enhancements_deferred.max(other.enhancements_deferred);
         self.outputs_locked += other.outputs_locked;
         self.outputs_released += other.outputs_released;
@@ -952,6 +990,7 @@ pub async fn run_enhancement_isolated(
         EnhanceOptions {
             wide_spend_search: isolate.is_some(),
             tx_pool_size: Some(crate::config::EngineConfig::DEFAULT_TOR_TX_FETCH_POOL_SIZE),
+            tx_pool_health: true,
             ..EnhanceOptions::PLAIN
         },
     )
@@ -1073,7 +1112,13 @@ where
         endpoint,
     });
     let tx_connections = isolate.map(|(networks, tor, endpoint)| {
-        TxConnections::over_tor(networks, tor, endpoint, options.tx_pool_size)
+        TxConnections::over_tor(
+            networks,
+            tor,
+            endpoint,
+            options.tx_pool_size,
+            options.tx_pool_health,
+        )
     });
     run_enhancement_pass_over(
         session,
@@ -1348,6 +1393,7 @@ where
             stats.txid_retries += u64::from(retries);
             stats.txid_pool_hits += pool.hits;
             stats.txid_pool_connects += pool.connects;
+            stats.txid_pool_rotations += pool.rotations;
             if fetched.is_ok() {
                 // Liveness: each GetTransaction answer is forward progress — over Tor
                 // these take seconds each and most never store a transaction.
@@ -1623,6 +1669,7 @@ where
         address_ms = stats.address.as_millis(),
         txid_pool_hits = stats.txid_pool_hits,
         txid_pool_connects = stats.txid_pool_connects,
+        txid_pool_rotations = stats.txid_pool_rotations,
         enhancements_deferred = stats.enhancements_deferred,
         enhancements_pending = stats.enhancements_pending,
         outputs_locked = stats.outputs_locked,
@@ -5584,6 +5631,12 @@ mod tests {
                 .await
         }
 
+        pub(super) async fn report(&self, lease: &PoolLease, elapsed: Duration) -> bool {
+            self.pool
+                .report(&FixtureConnections::endpoint(), lease, elapsed)
+                .await
+        }
+
         pub(super) async fn forget(&self, lease: &PoolLease) {
             self.forgotten
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -5923,6 +5976,7 @@ mod tests {
         config.enhance_fetch_concurrency = 16;
         config.defer_display_enhancement = crate::config::DeferDisplayEnhancement::Never;
         config.spend_search_range = crate::config::SpendSearchRange::Windows;
+        config.tor_fetch_health = false;
         // The flags off: every request served during the run, a circuit per fetch.
         assert_eq!(
             EnhanceOptions::for_pass(&config, true),

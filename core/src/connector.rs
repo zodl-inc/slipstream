@@ -198,6 +198,72 @@ struct PooledConnection {
     opened: Instant,
     /// Tells this connection from the one that replaces it in its slot.
     id: u64,
+    /// Fetches in a row that were slow on it ([`TxFetchPool::report`]).
+    slow_fetches: u32,
+}
+
+/// Fetch latencies a [`TxFetchPool`] keeps for its median.
+#[cfg(feature = "zcash_client_sqlite")]
+const POOL_LATENCY_SAMPLES: usize = 32;
+/// Latencies below which no fetch is judged slow: too few to know what is usual.
+#[cfg(feature = "zcash_client_sqlite")]
+const POOL_LATENCY_MIN_SAMPLES: usize = 8;
+/// A fetch is slow when it took more than this many times the median, and more than
+/// [`POOL_SLOW_FLOOR`].
+#[cfg(feature = "zcash_client_sqlite")]
+const POOL_SLOW_FACTOR: u32 = 4;
+#[cfg(feature = "zcash_client_sqlite")]
+const POOL_SLOW_FLOOR: Duration = Duration::from_secs(3);
+/// Slow fetches in a row on one connection before it is replaced.
+#[cfg(feature = "zcash_client_sqlite")]
+const POOL_SLOW_FETCHES: u32 = 2;
+/// Most pool connections replaced as slow in any minute.
+#[cfg(feature = "zcash_client_sqlite")]
+const POOL_MAX_ROTATIONS_PER_MINUTE: usize = 6;
+
+/// What a [`TxFetchPool`] knows of how its fetches go.
+#[cfg(feature = "zcash_client_sqlite")]
+#[derive(Default)]
+struct PoolHealth {
+    /// The latencies of the last fetches that were answered.
+    latencies: std::collections::VecDeque<Duration>,
+    /// When each connection replaced as slow in the last minute was replaced.
+    rotations: std::collections::VecDeque<Instant>,
+}
+
+#[cfg(feature = "zcash_client_sqlite")]
+impl PoolHealth {
+    /// Records a fetch answered after `elapsed`; whether it was slow against the fetches
+    /// before it.
+    fn record(&mut self, elapsed: Duration) -> bool {
+        let slow = self.latencies.len() >= POOL_LATENCY_MIN_SAMPLES && {
+            let mut sorted: Vec<Duration> = self.latencies.iter().copied().collect();
+            sorted.sort_unstable();
+            let median = sorted.get(sorted.len() / 2).copied().unwrap_or_default();
+            elapsed > POOL_SLOW_FLOOR && elapsed > median * POOL_SLOW_FACTOR
+        };
+        if self.latencies.len() >= POOL_LATENCY_SAMPLES {
+            self.latencies.pop_front();
+        }
+        self.latencies.push_back(elapsed);
+        slow
+    }
+
+    /// Whether one more replacement fits under the per-minute cap; counts it if so.
+    fn allow_rotation(&mut self, now: Instant) -> bool {
+        while self
+            .rotations
+            .front()
+            .is_some_and(|at| now.duration_since(*at) >= Duration::from_secs(60))
+        {
+            self.rotations.pop_front();
+        }
+        if self.rotations.len() >= POOL_MAX_ROTATIONS_PER_MINUTE {
+            return false;
+        }
+        self.rotations.push_back(now);
+        true
+    }
 }
 
 /// The slots of one endpoint's pool: each holds one connection, or none yet.
@@ -230,6 +296,7 @@ pub(crate) struct TxFetchPool {
     /// By endpoint (`host:port`).
     endpoints: Arc<std::sync::Mutex<HashMap<String, PoolSlots>>>,
     next_id: Arc<std::sync::atomic::AtomicU64>,
+    health: Arc<std::sync::Mutex<PoolHealth>>,
 }
 
 #[cfg(feature = "zcash_client_sqlite")]
@@ -295,6 +362,7 @@ impl TxFetchPool {
             opened_under: configuration,
             opened: Instant::now(),
             id,
+            slow_fetches: 0,
         });
         Ok(PoolLease {
             connection,
@@ -302,6 +370,57 @@ impl TxFetchPool {
             id,
             reused: false,
         })
+    }
+
+    /// Records that a fetch on the connection of `lease` was answered after `elapsed`, and
+    /// replaces the connection when it stays slow: [`POOL_SLOW_FETCHES`] fetches in a row
+    /// that each took more than [`POOL_SLOW_FACTOR`] times the median of the pool's recent
+    /// fetches (and more than [`POOL_SLOW_FLOOR`]). A circuit through a slow relay answers,
+    /// so it never fails, but every fetch that picks it waits. At most
+    /// [`POOL_MAX_ROTATIONS_PER_MINUTE`] connections are replaced this way in a minute: when
+    /// every circuit is slow, new ones do not help. Returns whether it was replaced.
+    pub(crate) async fn report(
+        &self,
+        endpoint: &Endpoint,
+        lease: &PoolLease,
+        elapsed: Duration,
+    ) -> bool {
+        let slow = self
+            .health
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .record(elapsed);
+        let key = format!("{}:{}", endpoint.host, endpoint.port);
+        let slots = self
+            .endpoints
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&key)
+            .cloned();
+        let Some(entry) = slots.as_ref().and_then(|slots| slots.get(lease.slot)) else {
+            return false;
+        };
+        let mut entry = entry.lock().await;
+        let Some(pooled) = entry.as_mut().filter(|pooled| pooled.id == lease.id) else {
+            return false;
+        };
+        if !slow {
+            pooled.slow_fetches = 0;
+            return false;
+        }
+        pooled.slow_fetches += 1;
+        if pooled.slow_fetches < POOL_SLOW_FETCHES {
+            return false;
+        }
+        let allowed = self
+            .health
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .allow_rotation(Instant::now());
+        if allowed {
+            *entry = None;
+        }
+        allowed
     }
 
     /// Drops the connection `lease` came from, after a fetch on it failed, unless its slot
@@ -927,6 +1046,18 @@ impl TorConn {
                 || self.connect_isolated_for_request(networks, endpoint),
             )
             .await
+    }
+
+    /// Records how long a fetch on the pool connection of `lease` took, and replaces the
+    /// connection when it stays slow ([`TxFetchPool::report`]). Returns whether it did.
+    #[cfg(feature = "zcash_client_sqlite")]
+    pub(crate) async fn report_tx_pool_fetch(
+        &self,
+        endpoint: &Endpoint,
+        lease: &PoolLease,
+        elapsed: Duration,
+    ) -> bool {
+        self.tx_fetch_pool.report(endpoint, lease, elapsed).await
     }
 
     /// Drops the pool connection `lease` came from ([`Self::connect_from_tx_pool`]) after a
@@ -2137,6 +2268,69 @@ mod tests {
             .expect("a connection");
         assert!(!reconfigured.reused, "another configuration opens its own");
         assert_eq!(opens.get(), 4);
+    }
+
+    /// A pool connection whose fetches stay slow against the pool's usual latency is
+    /// replaced; one slow fetch is not enough, a fast one clears the record, and the
+    /// replacements are capped per minute.
+    #[cfg(feature = "zcash_client_sqlite")]
+    #[tokio::test]
+    async fn a_slow_pool_connection_is_replaced() {
+        let pool = TxFetchPool::default();
+        let endpoint = ohttp_endpoint();
+        let networks = crate::ohttp::tests::example_networks();
+        let open = || std::future::ready(Ok(idle_connection()));
+        let fast = Duration::from_millis(400);
+        let slow = Duration::from_secs(8);
+
+        let lease = pool
+            .get_or_open(&networks, &endpoint, 2, 0, open)
+            .await
+            .expect("a connection");
+        // Before the pool knows what is usual, nothing is slow.
+        assert!(!pool.report(&endpoint, &lease, slow).await);
+        for _ in 0..POOL_LATENCY_MIN_SAMPLES {
+            assert!(!pool.report(&endpoint, &lease, fast).await);
+        }
+        assert!(
+            !pool.report(&endpoint, &lease, slow).await,
+            "one slow fetch"
+        );
+        assert!(
+            !pool.report(&endpoint, &lease, fast).await,
+            "a fast one clears it"
+        );
+        assert!(!pool.report(&endpoint, &lease, slow).await);
+        assert!(
+            pool.report(&endpoint, &lease, slow).await,
+            "two slow fetches in a row"
+        );
+        let replaced = pool
+            .get_or_open(&networks, &endpoint, 2, 0, open)
+            .await
+            .expect("a connection");
+        assert!(!replaced.reused, "the slow connection was replaced");
+        assert!(
+            !pool.report(&endpoint, &lease, slow).await,
+            "a report for the connection that is gone changes nothing"
+        );
+        // 2 s is not slow whatever the median: under the floor.
+        for _ in 0..4 {
+            assert!(
+                !pool
+                    .report(&endpoint, &replaced, Duration::from_secs(2))
+                    .await
+            );
+        }
+
+        // The cap: no more than six replacements in a minute.
+        let mut health = PoolHealth::default();
+        let now = Instant::now();
+        for _ in 0..POOL_MAX_ROTATIONS_PER_MINUTE {
+            assert!(health.allow_rotation(now));
+        }
+        assert!(!health.allow_rotation(now + Duration::from_secs(30)));
+        assert!(health.allow_rotation(now + Duration::from_secs(61)));
     }
 
     /// A pool never holds more connections than its size, whatever the picks; a failed connect
