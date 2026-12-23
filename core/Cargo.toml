@@ -57,7 +57,12 @@ futures-util = { workspace = true }
 
 
 # Tor and OHTTP transport dependencies
-arti-client = { version = "0.44", default-features = false, features = ["compression", "rustls", "tokio", "onion-service-client"] }
+# `flowctl-cc`: Tor congestion control (proposal 324). It is in arti-client's default features,
+# which are off here; without it every circuit keeps the fixed flow-control windows.
+arti-client = { version = "0.44", default-features = false, features = ["compression", "flowctl-cc", "rustls", "tokio", "onion-service-client"] }
+# Only for `supported_client_protocols`, to tell whether the build has congestion control.
+tor-proto = { version = "0.44", default-features = false }
+tor-protover = "0.44"
 tor-rtcompat = "0.44"
 bytes = "1"
 http = "1"

@@ -8930,6 +8930,8 @@ dependencies = [
  "tokio-stream",
  "tonic",
  "tonic-prost",
+ "tor-proto",
+ "tor-protover",
  "tor-rtcompat",
  "tower-service",
  "tracing",
