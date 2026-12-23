@@ -1442,7 +1442,7 @@ where
                     if slot.take_kick() == Kick::Stalled {
                         grpc::record_stream_stall();
                     }
-                    slot.enter(WorkerPhase::Busy);
+                    slot.leave_cut_stream();
                     debug!(plan_index = cursor.plan_index, "{ctx}: stream cut");
                     return hand_on_then_kicked(splitter.finish(), cursor, gate, out).await;
                 }
@@ -1779,6 +1779,17 @@ impl WorkerSlot {
     /// its length to the time waited, and leaving a wait for a request to begin records how
     /// long that took.
     fn enter(&self, phase: WorkerPhase) {
+        self.transition(phase, true);
+    }
+
+    /// Leaves the wait on a stream that was cut. The time counts as waited, but not as a wait
+    /// for a block the worker came through: the stream brought none, and the stall deadline,
+    /// which is never under three times those waits, must not grow with the stalls it cuts.
+    fn leave_cut_stream(&self) {
+        self.transition(WorkerPhase::Busy, false);
+    }
+
+    fn transition(&self, phase: WorkerPhase, came_through: bool) {
         let now = self.now_micros();
         let before = self.phase.swap(phase as u8, Ordering::Relaxed);
         let since = self.phase_since.swap(now, Ordering::Relaxed);
@@ -1790,7 +1801,7 @@ impl WorkerSlot {
             self.last_open
                 .store(now.saturating_sub(since), Ordering::Relaxed);
         }
-        if before == WorkerPhase::Receiving as u8 {
+        if before == WorkerPhase::Receiving as u8 && came_through {
             self.longest_wait
                 .fetch_max(now.saturating_sub(since), Ordering::Relaxed);
         }
@@ -4221,6 +4232,27 @@ mod tests {
                 assert_eq!(observation.stage, HealthStage::ResponseBody);
             }
         }
+    }
+
+    /// The wait on a stream that is cut is not a gap the worker came through: only a wait
+    /// that ended with a block is.
+    #[test]
+    fn a_cut_wait_is_not_a_gap_the_worker_came_through() {
+        let slot = WorkerSlot::new(Arc::default());
+        slot.enter(WorkerPhase::Receiving);
+        std::thread::sleep(Duration::from_millis(20));
+        slot.leave_cut_stream();
+        let cut = slot.sample();
+        assert_eq!(cut.longest_wait, Duration::ZERO);
+        assert!(
+            cut.waited >= Duration::from_millis(20),
+            "the time still counts as waited"
+        );
+
+        slot.enter(WorkerPhase::Receiving);
+        std::thread::sleep(Duration::from_millis(20));
+        slot.enter(WorkerPhase::Busy);
+        assert!(slot.sample().longest_wait >= Duration::from_millis(20));
     }
 
     /// A stream that goes silent still fails the attempt (idle timeout); the

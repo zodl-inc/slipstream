@@ -400,7 +400,12 @@ impl TxFetchPool {
         let Some(entry) = slots.as_ref().and_then(|slots| slots.get(lease.slot)) else {
             return false;
         };
-        let mut entry = entry.lock().await;
+        // Never waits for the slot: while another fetch is reopening it, which can take
+        // several connect attempts, the connection of this lease is gone already and there is
+        // nothing to record. An answered fetch must not be held back by that connect.
+        let Ok(mut entry) = entry.try_lock() else {
+            return false;
+        };
         let Some(pooled) = entry.as_mut().filter(|pooled| pooled.id == lease.id) else {
             return false;
         };
