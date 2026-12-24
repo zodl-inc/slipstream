@@ -10179,7 +10179,8 @@ pub(crate) mod tests {
         use crate::connector::{ConnPurpose, TorConn, connect_via};
         use zcash_client_backend::proto::service::{BlockId, BlockRange};
 
-        let _ = tracing_subscriber_init();
+        // `RUST_LOG`-driven logging: the engine's own lines show up under `--nocapture`.
+        install_test_subscriber();
         let dir = tempfile::tempdir().expect("tempdir");
         let started = std::time::Instant::now();
         let tor = tokio::time::timeout(
@@ -10276,15 +10277,6 @@ pub(crate) mod tests {
             "ohttp-over-tor: all RPCs ok in {:.1}s total",
             started.elapsed().as_secs_f64()
         );
-    }
-
-    /// `RUST_LOG`-driven logging for the live tests, so the engine's own `tracing::info!` lines
-    /// (Tor dial, key config, pooled h2) show up under `--nocapture`.
-    fn tracing_subscriber_init() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        tracing_subscriber::fmt()
-            .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
-            .with_writer(std::io::stderr)
-            .try_init()
     }
 
     /// Cache hit: a second call to the same gateway reuses the cached client and does not fetch
@@ -12736,7 +12728,7 @@ pub(crate) mod tests {
         )
     }
 
-    /// The INFO+ lines logged on this thread while the guard lives.
+    /// The INFO+ lines logged on this thread while the capture lives.
     #[derive(Clone, Default)]
     struct Lines(Arc<StdMutex<Vec<u8>>>);
     impl std::io::Write for Lines {
@@ -12754,24 +12746,80 @@ pub(crate) mod tests {
         }
     }
 
-    fn capture_info_logs() -> (Lines, tracing::subscriber::DefaultGuard) {
+    thread_local! {
+        /// Where the INFO+ lines logged on this thread go, while a [`Capture`] lives.
+        static CAPTURED: std::cell::RefCell<Option<Lines>> = const { std::cell::RefCell::new(None) };
+    }
+
+    /// Restores the capture of this thread before [`capture_info_logs`] when dropped.
+    struct Capture(Option<Lines>);
+    impl Drop for Capture {
+        fn drop(&mut self) {
+            let previous = self.0.take();
+            CAPTURED.with(|captured| *captured.borrow_mut() = previous);
+        }
+    }
+
+    /// Writes a formatted line to the capture of the thread that logs it, if any.
+    struct ThreadCapture;
+    impl std::io::Write for ThreadCapture {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            CAPTURED.with(|captured| match captured.borrow_mut().as_mut() {
+                Some(lines) => lines.write(buf),
+                None => Ok(buf.len()),
+            })
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// The one subscriber of the test process, installed as the global default by the first
+    /// test that logs through it: INFO+ lines to the capture of the logging thread, and with
+    /// `RUST_LOG` set, the lines it selects to stderr for the live tests.
+    ///
+    /// A capture through a subscriber set as the thread's default is not reliable while other
+    /// tests run in parallel. A callsite caches the interest of the dispatchers alive when it is
+    /// first reached; when that thread-local subscriber is the only one registered, the interest
+    /// is asked of the reaching thread's default, which on another test's thread is no
+    /// subscriber at all. The callsite is then disabled for every thread, and a test misses a
+    /// line its own thread still logs.
+    fn install_test_subscriber() {
         use tracing_subscriber::Layer as _;
         use tracing_subscriber::layer::SubscriberExt as _;
         use tracing_subscriber::util::SubscriberInitExt as _;
 
-        let lines = Lines::default();
-        let guard = tracing_subscriber::registry()
-            .with(
+        static INSTALL: std::sync::Once = std::sync::Once::new();
+        INSTALL.call_once(|| {
+            let capture = tracing_subscriber::fmt::layer()
+                .with_ansi(false)
+                .with_writer(|| ThreadCapture)
+                .with_filter(tracing_subscriber::filter::LevelFilter::INFO);
+            let live_logs = std::env::var_os("RUST_LOG").is_some();
+            let live = live_logs.then(|| {
                 tracing_subscriber::fmt::layer()
-                    .with_ansi(false)
-                    .with_writer({
-                        let lines = lines.clone();
-                        move || lines.clone()
-                    })
-                    .with_filter(tracing_subscriber::filter::LevelFilter::INFO),
-            )
-            .set_default();
-        (lines, guard)
+                    .with_writer(std::io::stderr)
+                    .with_filter(tracing_subscriber::EnvFilter::from_default_env())
+            });
+            let subscriber = tracing_subscriber::registry().with(capture).with(live);
+            // The `log` bridge too only when the live output is asked for.
+            let installed = if live_logs {
+                subscriber.try_init().map_err(|e| e.to_string())
+            } else {
+                tracing::subscriber::set_global_default(subscriber).map_err(|e| e.to_string())
+            };
+            installed.expect("no other global subscriber in the tests");
+        });
+    }
+
+    fn capture_info_logs() -> (Lines, Capture) {
+        install_test_subscriber();
+        // A callsite first reached on another thread while the subscriber was being installed
+        // may have cached the interest of no subscriber; ask the installed one again.
+        tracing::callsite::rebuild_interest_cache();
+        let lines = Lines::default();
+        let previous = CAPTURED.with(|captured| captured.replace(Some(lines.clone())));
+        (lines, Capture(previous))
     }
 
     /// Info-level logs reach the device log in every build, so no INFO+ line may carry an
@@ -14363,12 +14411,32 @@ pub(crate) mod tests {
     const FIXTURE_SIGNING_KEY: &str =
         "a09aa5f47a6759802ff955f8dc2d2a14a5c99d23be97f864127ff9383455a4f0";
 
-    /// An unbootstrapped Tor client. Arti builds its TLS configuration from the process-wide
-    /// default provider, so the test installs it first, as Slipstream does before a bootstrap.
+    /// An unbootstrapped Tor client with state and cache directories of its own, under one
+    /// temporary directory of the test process. Arti builds its TLS configuration from the
+    /// process-wide default provider, so the test installs it first, as Slipstream does before a
+    /// bootstrap.
+    ///
+    /// With arti's default directories, every client of the test process shares one directory
+    /// store. On a machine without that store yet, the first client to take its lock installs
+    /// the schema; a client created meanwhile by a parallel test cannot take the lock, opens the
+    /// store read-only, finds no tables and fails with `ReadOnlyStorage(NoDatabase)`.
     pub(crate) fn unbootstrapped_tor_client()
     -> Arc<arti_client::TorClient<tor_rtcompat::PreferredRuntime>> {
+        static ROOT: std::sync::OnceLock<tempfile::TempDir> = std::sync::OnceLock::new();
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let root = ROOT.get_or_init(|| tempfile::tempdir().expect("Tor test directory"));
+        let dir = root.path().join(
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                .to_string(),
+        );
+        let mut config = arti_client::config::TorClientConfigBuilder::from_directories(
+            dir.join("state"),
+            dir.join("cache"),
+        );
+        config.storage().permissions().dangerously_trust_everyone();
         crate::tls::install_default_crypto_provider();
         arti_client::TorClient::builder()
+            .config(config.build().expect("Tor test configuration"))
             .create_unbootstrapped()
             .expect("unbootstrapped Tor client")
     }
