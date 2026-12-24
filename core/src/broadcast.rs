@@ -200,8 +200,8 @@ impl BroadcastGuardWaiter {
     }
 
     /// Blocks the calling thread until the guard is ready: at most until the deferred
-    /// enhancement slice in flight has ended, or the session is stopped. Call it from a host
-    /// thread, never from a task on a runtime.
+    /// enhancement slice in flight, or the tip probe after it, has ended, or the session is
+    /// stopped. Call it from a host thread, never from a task on a runtime.
     pub fn wait(self) -> BroadcastGuard {
         self.runtime.block_on(self.acquire)
     }

@@ -470,10 +470,11 @@ impl SlipstreamHandle {
 
     /// [`Self::broadcast_guard`] for the C and JNI wrappers: returns at once with the guard
     /// already counted, as a [`crate::BroadcastGuardWaiter`] whose `wait` blocks a host thread
-    /// until the guard is ready (at most the end of the deferred enhancement slice in flight).
-    /// Neither that wait nor dropping the guard goes through the handle, so the host's other
-    /// handle calls (a stop, a snapshot) are not queued behind the wait; a stop ends it. A stop
-    /// or a start of the session while the guard is held does not wait for it.
+    /// until the guard is ready (at most the end of the deferred enhancement slice in flight, or
+    /// of the tip probe after it). Neither that wait nor dropping the guard goes through the
+    /// handle, so the host's other handle calls (a stop, a snapshot) are not queued behind the
+    /// wait; a stop ends it. A stop or a start of the session while the guard is held does not
+    /// wait for it.
     pub fn broadcast_guard_waiter(&self) -> crate::BroadcastGuardWaiter {
         crate::BroadcastGuardWaiter::new(
             self.progress.broadcast_guard(),
