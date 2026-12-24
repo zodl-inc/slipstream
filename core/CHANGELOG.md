@@ -14,6 +14,36 @@ workspace.
 
 ### Added
 
+- Broadcast guard: `Progress::broadcast_guard()` and `SlipstreamHandle::broadcast_guard()`
+  (async) return a `BroadcastGuard`; `SlipstreamHandle::broadcast_guard_waiter()` returns a
+  `BroadcastGuardWaiter` for hosts that cannot await. With Tor on, the deferred enhancement
+  fetches the wallet's own transactions by txid after the session has reported the pass
+  complete, so a broadcast refused only while the state is `Syncing` can go out while those
+  fetches run, and the server can link the new transaction to the wallet's history by their
+  timing. Before a migration transfer, or any other broadcast, take a guard and keep it until
+  the broadcast has returned; drop it afterwards. The guard guarantees:
+  - Taking it waits until the deferred enhancement run in progress has ended. A run stops at
+    its next safe point, after the slice in flight (at most 256 transactions) or the tip probe
+    after it, and leaves the rest queued.
+  - While any guard is held, no deferred enhancement run starts: a pass that would start one
+    leaves the work queued. Sync passes, stops and shutdown are never held back by a guard.
+  - After the last guard is dropped, the queued work resumes, no sooner than
+    `broadcast::DEFERRED_RESUME_DELAY` (5 s) after the release. Guards are counted.
+  - With Tor off nothing is deferred: the guard is ready at once and changes nothing.
+
+  Take the guard first, then check the state: a pass may have started while the guard was
+  being taken, since the guard does not hold passes back. A host that refuses a migration
+  broadcast while the state is `Syncing` makes that check once the guard is ready, and drops
+  the guard when it refuses.
+
+  The C and JNI wrappers call `SlipstreamHandle::broadcast_guard_waiter()`, which returns at
+  once with the guard counted, then `BroadcastGuardWaiter::wait()` on a host thread (never on a
+  task of the handle's runtime), and keep the guard until the broadcast has returned, for
+  example boxed behind an opaque pointer that a release call frees. Neither the wait nor the
+  release needs the handle, so they do not go through the wrapper's one-call-at-a-time handle
+  queue, and a stop or a snapshot is not held up by the wait. A stop ends the wait. Dropping
+  the waiter before it is ready releases the guard.
+
 - `EngineConfig::spend_search_range` (`SpendSearchRange::FollowTor` by default: through the
   tip with Tor on, window by window with Tor off; `ThroughTip` and `Windows` set it whatever Tor
   is) and `EngineConfig::wide_spend_search_enabled`. When it is on, the search for the spend of

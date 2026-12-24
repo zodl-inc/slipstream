@@ -264,6 +264,9 @@ pub struct Progress {
     /// differ. Deliberately NOT reset by [`Self::begin_pass`]: it belongs to the session, not to
     /// one of its passes.
     session_stop_requests: AtomicU64,
+    /// The broadcast guards and the deferred enhancement run they hold back
+    /// ([`Self::broadcast_guard`]).
+    broadcast: Arc<crate::broadcast::BroadcastGate>,
 }
 
 impl Default for Progress {
@@ -286,6 +289,7 @@ impl Default for Progress {
             reorgs_recovered: AtomicU64::new(0),
             deferred_enhancements: AtomicU64::new(0),
             deferred_enhancing: AtomicU64::new(0),
+            broadcast: Arc::default(),
             pass_total_blocks: AtomicU64::new(0),
             pass_total_work: AtomicU64::new(0),
             spendable_hint: AtomicU64::new(0),
@@ -1158,6 +1162,31 @@ impl Progress {
     pub fn stop_requested(&self) -> bool {
         self.stop_requests.load(Ordering::Relaxed)
             != self.session_stop_requests.load(Ordering::Relaxed)
+    }
+
+    /// Takes a [`crate::BroadcastGuard`]: call it before broadcasting a transaction (a
+    /// migration transfer, or any other) and keep the guard until the broadcast has returned.
+    ///
+    /// With Tor on, the session fetches the wallet's own transactions by txid after it has
+    /// reported a pass complete (the deferred enhancement, [`Self::deferred_enhancing`]). A
+    /// broadcast sent while those fetches run reaches the same server close in time to them,
+    /// which lets the server link the new transaction to the wallet's history. The returned
+    /// future is ready once no deferred enhancement run is in progress: a run stops at its next
+    /// safe point, after the slice in flight or the tip probe after it. While the guard is held
+    /// no new run starts (the work stays queued and sync passes go on); after the last guard is
+    /// dropped it resumes, [`crate::broadcast::DEFERRED_RESUME_DELAY`] later at the earliest.
+    /// Check the sync state once the guard is ready: the guard does not hold passes back. With
+    /// Tor off nothing is deferred and the future is ready at once. The guard counts from this
+    /// call, and a future dropped before it is ready releases it. See [`crate::broadcast`].
+    pub fn broadcast_guard(
+        &self,
+    ) -> impl std::future::Future<Output = crate::BroadcastGuard> + Send + 'static {
+        self.broadcast.acquire()
+    }
+
+    /// The gate behind [`Self::broadcast_guard`], for the session's deferred enhancement.
+    pub(crate) fn broadcast_gate(&self) -> &Arc<crate::broadcast::BroadcastGate> {
+        &self.broadcast
     }
 }
 

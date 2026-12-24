@@ -456,6 +456,32 @@ impl SlipstreamHandle {
         derive_snapshot(&self.progress, state)
     }
 
+    /// Takes a [`crate::BroadcastGuard`] for this handle's sessions: call it before broadcasting
+    /// a transaction (a migration transfer, or any other) and keep the guard until the broadcast
+    /// has returned. See [`Progress::broadcast_guard`], which this calls: with Tor on, the
+    /// future is ready once no deferred enhancement run (the wallet's own transactions fetched
+    /// by txid after a pass) is in progress, and no new run starts while the guard is held.
+    /// With Tor off it is ready at once.
+    pub fn broadcast_guard(
+        &self,
+    ) -> impl std::future::Future<Output = crate::BroadcastGuard> + Send + 'static {
+        self.progress.broadcast_guard()
+    }
+
+    /// [`Self::broadcast_guard`] for the C and JNI wrappers: returns at once with the guard
+    /// already counted, as a [`crate::BroadcastGuardWaiter`] whose `wait` blocks a host thread
+    /// until the guard is ready (at most the end of the deferred enhancement slice in flight, or
+    /// of the tip probe after it). Neither that wait nor dropping the guard goes through the
+    /// handle, so the host's other handle calls (a stop, a snapshot) are not queued behind the
+    /// wait; a stop ends it. A stop or a start of the session while the guard is held does not
+    /// wait for it.
+    pub fn broadcast_guard_waiter(&self) -> crate::BroadcastGuardWaiter {
+        crate::BroadcastGuardWaiter::new(
+            self.progress.broadcast_guard(),
+            self.runtime.handle().clone(),
+        )
+    }
+
     /// Stops the sync task and waits, bounded, for the wallet file to fall quiet. The handle
     /// stays live: snapshot and event drain still work, and a later start restarts it.
     ///

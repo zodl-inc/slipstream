@@ -597,6 +597,15 @@ Feed the result into account creation (your `zcash_client_sqlite` calls, or
   both of its waits finished, and start again afterwards. A plain `stop` also ends the scan
   at its next block, but only `stop_for_wallet_change` marks the stop as one for a wallet
   change in the engine's log (`for_wallet_change`).
+- With Tor on, take a broadcast guard before you broadcast a transaction (a migration
+  transfer or any other) and keep it until the broadcast has returned:
+  `Progress::broadcast_guard()` / `SlipstreamHandle::broadcast_guard()` (async), or
+  `SlipstreamHandle::broadcast_guard_waiter()` then `BroadcastGuardWaiter::wait()` on a host
+  thread (C/JNI wrappers: only the first call needs the handle, so the wait and the release
+  stay out of your handle-call queue). It waits for the deferred fetch of the wallet's own
+  transactions to stop and holds new ones back until shortly after the last guard is dropped,
+  so the server cannot link the broadcast to them by timing. Check the sync state after the
+  guard is ready, not before. With Tor off it is ready at once.
 - Apply the two documented rules verbatim: visibility (§7.1) and the tx re-query rule
   (§5.4); use `busy_timeout` on your DB connections (§7.3).
 - Treat `state == 2` as "offer retry" (call `start` again). Transient network trouble
