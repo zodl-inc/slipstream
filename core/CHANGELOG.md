@@ -14,6 +14,28 @@ workspace.
 
 ### Added
 
+- Broadcast guard: `Progress::broadcast_guard()` (async), `SlipstreamHandle::broadcast_guard()`
+  and `SlipstreamHandle::broadcast_guard_blocking()` return a `BroadcastGuard`. With Tor on,
+  the deferred enhancement fetches the wallet's own transactions by txid after the session has
+  reported the pass complete, so a broadcast refused only while the state is `Syncing` can go
+  out while those fetches run, and the server can link the new transaction to the wallet's
+  history by their timing. Before a migration transfer, or any other broadcast, take a guard
+  and keep it until the broadcast has returned; drop it afterwards. The guard guarantees:
+  - Taking it waits until the deferred enhancement run in progress has ended. A run stops at
+    its next safe point, after the slice in flight (at most 256 transactions), and leaves the
+    rest queued.
+  - While any guard is held, no deferred enhancement run starts: a pass that would start one
+    leaves the work queued. Sync passes, stops and shutdown are never held back by a guard.
+  - After the last guard is dropped, the queued work resumes, no sooner than
+    `broadcast::DEFERRED_RESUME_DELAY` (5 s) after the release. Guards are counted.
+  - With Tor off nothing is deferred: the guard is ready at once and changes nothing.
+
+  The C and JNI wrappers call `SlipstreamHandle::broadcast_guard_blocking()` from a host thread
+  (never from a task on the handle's runtime) and keep the guard alive until the broadcast has
+  returned, for example boxed behind an opaque pointer that a release call frees. A migration
+  broadcast should take it after the existing check that refuses one while the state is
+  `Syncing`.
+
 - `EngineConfig::spend_search_range` (`SpendSearchRange::FollowTor` by default: through the
   tip with Tor on, window by window with Tor off; `ThroughTip` and `Windows` set it whatever Tor
   is) and `EngineConfig::wide_spend_search_enabled`. When it is on, the search for the spend of
