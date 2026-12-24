@@ -10,6 +10,8 @@ workspace.
 
 ## [Unreleased]
 
+## [0.10.0] - 2026-12-24
+
 ### Added
 
 - `EngineConfig::spend_search_range` (`SpendSearchRange::FollowTor` by default: through the
