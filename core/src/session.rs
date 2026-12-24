@@ -1148,27 +1148,63 @@ impl DeferredRun {
     }
 }
 
+/// What the deferred enhancement does after a slice that left work queued ([`after_slice`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AfterSlice {
+    /// Runs the next slice.
+    Continue,
+    /// Stops for a broadcast guard ([`DeferredEnd::Held`]).
+    Held,
+    /// Stops for a new block or a host stopping the session ([`DeferredEnd::NewBlock`]).
+    NewBlock,
+}
+
+/// Decides [`AfterSlice`] between two slices, when no fetch of the run is in flight: the safe
+/// point to stop at for a broadcast guard. `stopping` is a host stopping the session, and
+/// `new_block` the tip probe, awaited only when neither a guard nor a stop ends the run first.
+/// The guard is checked again after the probe, which can take seconds over Tor, and wins over
+/// its answer: without a new block the next slice would start after the host asked for the
+/// guard, and with one the guard would be ready right next to the catch-up pass.
+pub(crate) async fn after_slice(
+    gate: &crate::broadcast::BroadcastGate,
+    stopping: bool,
+    new_block: impl std::future::Future<Output = bool>,
+) -> AfterSlice {
+    if gate.held() {
+        return AfterSlice::Held;
+    }
+    if stopping {
+        return AfterSlice::NewBlock;
+    }
+    let moved = new_block.await;
+    if gate.held() {
+        AfterSlice::Held
+    } else if moved {
+        AfterSlice::NewBlock
+    } else {
+        AfterSlice::Continue
+    }
+}
+
 /// Runs slices of the deferred enhancement until none of the `pending` requests is left, a
-/// slice fails or makes no progress, `held` reports a broadcast guard after a slice, or
-/// `new_block` reports a new block after a slice. `pending_now` is told the queue length after
-/// every slice.
+/// slice fails or makes no progress, or `next` ends the run after a slice ([`AfterSlice`]).
+/// `pending_now` is told the queue length after every slice.
 ///
 /// Progress is a stored transaction or a shorter queue (a transaction the server does not know
 /// leaves the queue without being stored). A status answer is not: the wallet asks for the
 /// status of an unmined transaction again in every round, so it would keep a slice that
 /// fetches nothing running back to back.
-pub(crate) async fn drain_deferred<S, SFut, B, BFut>(
+pub(crate) async fn drain_deferred<S, SFut, N, NFut>(
     pending: u64,
     mut slice: S,
-    mut held: impl FnMut() -> bool,
-    mut new_block: B,
+    mut next: N,
     mut pending_now: impl FnMut(u64),
 ) -> DeferredRun
 where
     S: FnMut() -> SFut,
     SFut: std::future::Future<Output = Result<EnhanceStats, SlipstreamError>>,
-    B: FnMut() -> BFut,
-    BFut: std::future::Future<Output = bool>,
+    N: FnMut() -> NFut,
+    NFut: std::future::Future<Output = AfterSlice>,
 {
     let mut run = DeferredRun::nothing(pending);
     while run.pending > 0 {
@@ -1192,14 +1228,16 @@ where
             run.end = DeferredEnd::NoProgress;
             break;
         }
-        // The safe point to stop at for a broadcast: no fetch of this run is in flight.
-        if held() {
-            run.end = DeferredEnd::Held;
-            break;
-        }
-        if new_block().await {
-            run.end = DeferredEnd::NewBlock;
-            break;
+        match next().await {
+            AfterSlice::Continue => {}
+            AfterSlice::Held => {
+                run.end = DeferredEnd::Held;
+                break;
+            }
+            AfterSlice::NewBlock => {
+                run.end = DeferredEnd::NewBlock;
+                break;
+            }
         }
     }
     run
@@ -1253,13 +1291,13 @@ async fn run_deferred_enhancement(
     let run = drain_deferred(
         pending,
         || enhance_deferred(cfg, Some(progress.clone()), tor, DEFERRED_SLICE_TXIDS),
-        || gate.held(),
-        || async {
+        || {
             // A host that is stopping the session is not kept waiting for the rest either. An
             // unreachable server ends the run through the slice that fails on it: a slice ends
             // once a few transaction fetches in a row have failed.
-            progress.stop_requested()
-                || matches!(probe_tip(cfg, tor).await, Ok(observed) if should_resync(tip, observed))
+            after_slice(gate, progress.stop_requested(), async {
+                matches!(probe_tip(cfg, tor).await, Ok(observed) if should_resync(tip, observed))
+            })
         },
         |pending| progress.set_deferred_enhancements(pending),
     )
@@ -1686,10 +1724,13 @@ mod tests {
         let run = drain_deferred(
             pending,
             || std::future::ready(slices.borrow_mut().pop_front().expect("a slice")),
-            || false,
             || {
                 probes.set(probes.get() + 1);
-                std::future::ready(blocks.contains(&probes.get()))
+                std::future::ready(if blocks.contains(&probes.get()) {
+                    AfterSlice::NewBlock
+                } else {
+                    AfterSlice::Continue
+                })
             },
             |pending| reported.borrow_mut().push(pending),
         )
@@ -1820,10 +1861,11 @@ mod tests {
                 }
                 std::future::ready(Ok(slice_stats(256, 600 - 256 * u64::from(slices.get()))))
             },
-            || gate.held(),
             || {
-                probes.set(probes.get() + 1);
-                std::future::ready(false)
+                after_slice(gate, false, async {
+                    probes.set(probes.get() + 1);
+                    false
+                })
             },
             |_| {},
         )
@@ -1840,6 +1882,60 @@ mod tests {
         );
         drop(ticket);
         let _guard = acquire.await;
+    }
+
+    /// A guard taken while the tip is probed between two slices stops the run before the next
+    /// slice, whatever the probe found: with no new block the next slice does not start, and
+    /// with one the run ends `Held`, not `NewBlock`. Without a guard the probe decides.
+    #[tokio::test]
+    async fn a_broadcast_guard_taken_during_the_tip_probe_wins_over_its_answer() {
+        for moved in [false, true] {
+            let progress = Arc::new(Progress::default());
+            let gate = progress.broadcast_gate();
+            let ticket = gate.begin_deferred_run().await.expect("no guard yet");
+            let guard = std::cell::RefCell::new(None);
+            let slices = std::cell::Cell::new(0u32);
+            let run = drain_deferred(
+                600,
+                || {
+                    slices.set(slices.get() + 1);
+                    std::future::ready(Ok(slice_stats(256, 600 - 256 * u64::from(slices.get()))))
+                },
+                || {
+                    after_slice(gate, false, async {
+                        // The host takes a guard while the probe is in flight.
+                        *guard.borrow_mut() = Some(progress.broadcast_guard());
+                        moved
+                    })
+                },
+                |_| {},
+            )
+            .await;
+            assert!(
+                matches!(run.end, DeferredEnd::Held),
+                "{moved}: {:?}",
+                run.end
+            );
+            assert_eq!((run.slices, run.pending), (1, 344), "{moved}");
+            drop(ticket);
+            drop(guard);
+        }
+        let gate = crate::broadcast::BroadcastGate::default();
+        assert_eq!(
+            after_slice(&gate, false, async { true }).await,
+            AfterSlice::NewBlock
+        );
+        assert_eq!(
+            after_slice(&gate, false, async { false }).await,
+            AfterSlice::Continue
+        );
+        assert_eq!(
+            after_slice(&gate, true, async {
+                unreachable!("no probe when stopping")
+            })
+            .await,
+            AfterSlice::NewBlock
+        );
     }
 
     /// A deferred enhancement started while a broadcast guard is held (after a catch-up pass,

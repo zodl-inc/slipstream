@@ -468,12 +468,17 @@ impl SlipstreamHandle {
         self.progress.broadcast_guard()
     }
 
-    /// [`Self::broadcast_guard`] for the C and JNI wrappers: blocks the calling thread until the
-    /// guard is ready, which is at most the end of the deferred enhancement slice in flight.
-    /// Call it from a host thread, never from a task on this handle's runtime. A stop or a
-    /// start of the session while the guard is held does not wait for it.
-    pub fn broadcast_guard_blocking(&self) -> crate::BroadcastGuard {
-        self.runtime.block_on(self.progress.broadcast_guard())
+    /// [`Self::broadcast_guard`] for the C and JNI wrappers: returns at once with the guard
+    /// already counted, as a [`crate::BroadcastGuardWaiter`] whose `wait` blocks a host thread
+    /// until the guard is ready (at most the end of the deferred enhancement slice in flight).
+    /// Neither that wait nor dropping the guard goes through the handle, so the host's other
+    /// handle calls (a stop, a snapshot) are not queued behind the wait; a stop ends it. A stop
+    /// or a start of the session while the guard is held does not wait for it.
+    pub fn broadcast_guard_waiter(&self) -> crate::BroadcastGuardWaiter {
+        crate::BroadcastGuardWaiter::new(
+            self.progress.broadcast_guard(),
+            self.runtime.handle().clone(),
+        )
     }
 
     /// Stops the sync task and waits, bounded, for the wallet file to fall quiet. The handle

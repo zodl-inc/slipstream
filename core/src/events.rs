@@ -1172,11 +1172,12 @@ impl Progress {
     /// broadcast sent while those fetches run reaches the same server close in time to them,
     /// which lets the server link the new transaction to the wallet's history. The returned
     /// future is ready once no deferred enhancement run is in progress: a run stops at its next
-    /// safe point, after the slice in flight. While the guard is held no new run starts (the
-    /// work stays queued and sync passes go on); after the last guard is dropped it resumes,
-    /// [`crate::broadcast::DEFERRED_RESUME_DELAY`] later at the earliest. With Tor off nothing
-    /// is deferred and the future is ready at once. The guard counts from this call, and a
-    /// future dropped before it is ready releases it. See [`crate::broadcast`].
+    /// safe point, after the slice in flight or the tip probe after it. While the guard is held
+    /// no new run starts (the work stays queued and sync passes go on); after the last guard is
+    /// dropped it resumes, [`crate::broadcast::DEFERRED_RESUME_DELAY`] later at the earliest.
+    /// Check the sync state once the guard is ready: the guard does not hold passes back. With
+    /// Tor off nothing is deferred and the future is ready at once. The guard counts from this
+    /// call, and a future dropped before it is ready releases it. See [`crate::broadcast`].
     pub fn broadcast_guard(
         &self,
     ) -> impl std::future::Future<Output = crate::BroadcastGuard> + Send + 'static {

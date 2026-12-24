@@ -99,7 +99,7 @@ pub mod darkside;
 #[path = "grpc_generated/darkside.rs"]
 pub mod darkside_generated;
 
-pub use broadcast::BroadcastGuard;
+pub use broadcast::{BroadcastGuard, BroadcastGuardWaiter};
 pub use config::{
     DeferDisplayEnhancement, Endpoint, EngineConfig, SpendSearchRange, TxFetchCircuits,
 };

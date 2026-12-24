@@ -23,11 +23,13 @@
 //! state is `Syncing` can then send a new transaction while those fetches run. Both go to the
 //! same server, over separate circuits, but their timing lets the server link the new
 //! transaction to the history of the wallet that fetched them. The host takes a
-//! [`BroadcastGuard`] ([`crate::Progress::broadcast_guard`]) before it broadcasts and keeps it
-//! until the broadcast has returned:
+//! [`BroadcastGuard`] ([`crate::Progress::broadcast_guard`], or a [`BroadcastGuardWaiter`] for
+//! hosts that cannot await) before it broadcasts, checks the sync state once the guard is
+//! ready, and keeps the guard until the broadcast has returned:
 //!
 //! - Taking one waits until a deferred enhancement run in progress has ended. A run stops at
-//!   its next safe point, after the slice in flight, and leaves the rest queued.
+//!   its next safe point, after the slice in flight or the tip probe after it, and leaves the
+//!   rest queued.
 //! - While any guard is held, no new deferred enhancement run starts. A pass that would start
 //!   one leaves the work queued, and the sync passes themselves are never held.
 //! - When the last guard is dropped, the queued work resumes, no sooner than
@@ -166,6 +168,45 @@ impl Drop for BroadcastGuard {
     }
 }
 
+/// A [`BroadcastGuard`] that is already counted but may not be ready yet, for hosts that cannot
+/// await: `ffi_handle::SlipstreamHandle::broadcast_guard_waiter` returns one at once, and
+/// [`Self::wait`] blocks the calling thread until the guard is ready. Only the first call needs
+/// the handle, so a host that serializes its handle calls can still stop the session or read a
+/// snapshot while another thread waits; a stop ends the wait, as it ends the run. Dropping the
+/// waiter before it is ready releases the guard.
+#[must_use = "the guard counts from the waiter; drop it to release"]
+pub struct BroadcastGuardWaiter {
+    acquire: std::pin::Pin<Box<dyn Future<Output = BroadcastGuard> + Send>>,
+    runtime: tokio::runtime::Handle,
+}
+
+impl std::fmt::Debug for BroadcastGuardWaiter {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BroadcastGuardWaiter")
+            .finish_non_exhaustive()
+    }
+}
+
+impl BroadcastGuardWaiter {
+    /// Wraps the future of [`crate::Progress::broadcast_guard`], to be waited for on `runtime`.
+    pub fn new(
+        acquire: impl Future<Output = BroadcastGuard> + Send + 'static,
+        runtime: tokio::runtime::Handle,
+    ) -> Self {
+        Self {
+            acquire: Box::pin(acquire),
+            runtime,
+        }
+    }
+
+    /// Blocks the calling thread until the guard is ready: at most until the deferred
+    /// enhancement slice in flight has ended, or the session is stopped. Call it from a host
+    /// thread, never from a task on a runtime.
+    pub fn wait(self) -> BroadcastGuard {
+        self.runtime.block_on(self.acquire)
+    }
+}
+
 /// Marks a deferred enhancement run in progress; dropped when the run ends, including when the
 /// session is aborted in the middle of it, so a waiting guard is never left waiting.
 #[cfg_attr(not(feature = "zcash_client_sqlite"), allow(dead_code))]
@@ -273,6 +314,32 @@ mod tests {
             !run.await.expect("joined"),
             "the new guard wins over the delayed run"
         );
+    }
+
+    /// The waiter counts the guard at once; its blocking wait ends when the run does, on a
+    /// thread of its own, and dropping a waiter releases its guard.
+    #[test]
+    fn a_waiter_counts_at_once_and_waits_on_its_own_thread() {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .build()
+            .expect("runtime");
+        let gate = Arc::new(BroadcastGate::default());
+        let run = runtime.block_on(gate.begin_deferred_run()).expect("starts");
+        let waiter = BroadcastGuardWaiter::new(gate.acquire(), runtime.handle().clone());
+        assert!(gate.held(), "counted before the wait");
+        let waiting = std::thread::spawn(move || waiter.wait());
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(!waiting.is_finished(), "the run is in progress");
+        drop(run);
+        let guard = waiting.join().expect("joined");
+        assert!(gate.held());
+        drop(guard);
+        drop(BroadcastGuardWaiter::new(
+            gate.acquire(),
+            runtime.handle().clone(),
+        ));
+        assert!(!gate.held(), "a dropped waiter holds nothing back");
     }
 
     #[tokio::test]
