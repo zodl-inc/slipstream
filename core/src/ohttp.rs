@@ -7434,6 +7434,7 @@ pub(crate) mod tests {
         }
     }
 
+    #[cfg(feature = "zcash_client_sqlite")]
     #[tokio::test(start_paused = true)]
     async fn health_follow_tip_owner_captures_the_selected_endpoint_deadline() {
         use crate::transport_health::HealthOutcome;
