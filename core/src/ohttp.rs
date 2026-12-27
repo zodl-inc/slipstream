@@ -10732,8 +10732,7 @@ pub(crate) mod tests {
                 kx_groups: vec![rustls::crypto::aws_lc_rs::kx_group::X25519],
                 ..crate::tls::crypto_provider()
             })
-            .err()
-            .expect("no relay provider"),
+            .expect_err("no relay provider"),
         );
         let target = parse_https("https://localhost:9/relay").expect("target");
         let error = client
@@ -11123,8 +11122,7 @@ pub(crate) mod tests {
             let error = client
                 .round_trip(&test_request(), None, || {})
                 .await
-                .err()
-                .expect("relay POST refused")
+                .expect_err("relay POST refused")
                 .into_message();
             assert!(error.contains(HYBRID_ONLY_HINT), "{error}");
 
@@ -11133,8 +11131,7 @@ pub(crate) mod tests {
             let error = client
                 .fetch_signed_keys_via(&signed, &client.pause_key(&relay_url), None)
                 .await
-                .err()
-                .expect("key configuration fetch refused")
+                .expect_err("key configuration fetch refused")
                 .into_message();
             assert!(error.contains(HYBRID_ONLY_HINT), "{error}");
             let refused = handshakes_seen(&seen, 2).await;
@@ -11143,8 +11140,7 @@ pub(crate) mod tests {
             let error = client
                 .fetch_dns_key_config(&format!("https://localhost:{port}/dns-query"), None)
                 .await
-                .err()
-                .expect("an HTTP 404");
+                .expect_err("an HTTP 404");
             assert!(error.contains("404"), "{error}");
             let handshakes = handshakes_seen(&seen, refused.len() + 1).await;
             assert_eq!(

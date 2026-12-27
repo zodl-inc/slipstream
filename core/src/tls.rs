@@ -458,7 +458,7 @@ mod tests {
             ..crypto_provider()
         };
         for provider in [classical, rustls::crypto::ring::default_provider()] {
-            let error = relay_provider_from(provider).err().expect("refused");
+            let error = relay_provider_from(provider).expect_err("refused");
             assert!(error.contains("X25519MLKEM768"), "{error}");
             assert!(error.contains("not available in this build"), "{error}");
         }
