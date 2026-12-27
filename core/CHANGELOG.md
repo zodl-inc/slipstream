@@ -144,13 +144,15 @@ workspace.
   `openssl s_client -connect <relay host>:443 -servername <relay host> -tls1_3 -groups
   X25519MLKEM768`, which must connect and report the group as the negotiated key exchange.
   - A refusal by alert (handshake failure, protocol version or insufficient security) or by
-    the client finding no common version or group is a configuration error (`tls relay: ...`,
-    naming the requirement as a possible cause) with a `ConfigurationFailure` health outcome; a
-    request drawn to that relay moves to another relay of the list, as after a refused
-    certificate. A connection closed or reset without an alert stays a transport error. Such an
-    alert is not authenticated, so the refusal holds the relay out of the next choices exactly
-    as long as a transport failure does (the same failure report); only the health outcome
-    differs.
+    the client finding no common version or group in the server's answer is a transport
+    failure, exactly like a reset connection: the relay is reported failed and held out of the
+    next choices, a request drawn to it moves to another relay of the list, and health records
+    `TransportUnavailable` (outage evidence). Such a refusal comes before the handshake is
+    authenticated, so it is never taken as a configuration fault; its message (`tls relay:
+    ...`) only adds the requirement as a possible cause.
+  - A relay connection that completes on anything but TLS 1.3 with X25519MLKEM768 is refused
+    after the handshake, in release builds too (a configuration error; the relay
+    configuration offers nothing else, so this does not happen with it).
   - A build whose rustls provider has no X25519MLKEM768 (a FIPS build of rustls, for one) gets
     a client whose relay connections fail with "relay TLS requires the key exchange
     X25519MLKEM768, not available in this build"; its DNS fallback still works.
