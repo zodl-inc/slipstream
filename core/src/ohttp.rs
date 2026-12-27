@@ -10665,14 +10665,18 @@ pub(crate) mod tests {
                 SLIPSTREAM_HTTP,
             )
             .expect("OHTTP client");
+            // Names each case by its label only: the messages carry certificate errors.
             let refused = |error: HttpsError, case: &str| {
                 assert!(
                     matches!(error, HttpsError::Configuration(_)),
-                    "{case}: {error:?}"
+                    "{case}: not a configuration error"
                 );
                 let message = error.into_message();
-                assert!(message.contains("certificate"), "{case}: {message}");
-                assert!(!message.contains(HYBRID_ONLY_HINT), "{case}: {message}");
+                assert!(
+                    message.contains("certificate"),
+                    "{case}: not a certificate error"
+                );
+                assert!(!message.contains(HYBRID_ONLY_HINT), "{case}: hint");
             };
             let peers = [HttpsPeer::Relay, HttpsPeer::DnsResolver];
             // The webpki roots only: the fixture CA is not trusted.
@@ -11014,52 +11018,74 @@ pub(crate) mod tests {
         let classify = |error: rustls::Error, hybrid_only: bool| {
             HttpsError::classify_tls_error(io(error), "relay.invalid", "relay", hybrid_only)
         };
+        // Every case is named by a fixed label: no message below prints an error (a
+        // certificate error included) or a classified message.
         let alerts = [
-            AlertDescription::HandshakeFailure,
-            AlertDescription::ProtocolVersion,
-            AlertDescription::InsufficientSecurity,
+            ("handshake failure", AlertDescription::HandshakeFailure),
+            ("protocol version", AlertDescription::ProtocolVersion),
+            (
+                "insufficient security",
+                AlertDescription::InsufficientSecurity,
+            ),
         ]
-        .map(rustls::Error::AlertReceived);
+        .map(|(label, alert)| (label, rustls::Error::AlertReceived(alert)));
         let refusals = [
-            PeerIncompatible::NoKxGroupsInCommon,
-            PeerIncompatible::ServerDoesNotSupportTls12Or13,
-            PeerIncompatible::ServerTlsVersionIsDisabledByOurConfig,
+            ("no common group", PeerIncompatible::NoKxGroupsInCommon),
+            (
+                "no TLS 1.2 or 1.3",
+                PeerIncompatible::ServerDoesNotSupportTls12Or13,
+            ),
+            (
+                "version disabled",
+                PeerIncompatible::ServerTlsVersionIsDisabledByOurConfig,
+            ),
         ]
-        .map(rustls::Error::PeerIncompatible);
-        for error in alerts.iter().chain(refusals.iter()) {
-            match classify(error.clone(), true) {
-                HttpsError::Other(message) => {
-                    assert!(message.ends_with(HYBRID_ONLY_HINT), "{error:?}: {message}")
-                }
-                other => panic!("{error:?}: {other:?}"),
-            }
+        .map(|(label, refusal)| (label, rustls::Error::PeerIncompatible(refusal)));
+        let kind = |error: &HttpsError| match error {
+            HttpsError::Other(_) => "Other",
+            HttpsError::Configuration(_) => "Configuration",
+            _ => "another kind",
+        };
+        for (label, error) in alerts.iter().chain(refusals.iter()) {
+            let classified = classify(error.clone(), true);
+            assert_eq!(kind(&classified), "Other", "{label}, hybrid-only");
+            assert!(
+                classified.into_message().ends_with(HYBRID_ONLY_HINT),
+                "{label}, hybrid-only: no hint"
+            );
         }
-        for error in &alerts {
-            match classify(error.clone(), false) {
-                HttpsError::Other(message) => {
-                    assert!(!message.contains(HYBRID_ONLY_HINT), "{error:?}: {message}")
-                }
-                other => panic!("{error:?}: {other:?}"),
-            }
+        for (label, error) in &alerts {
+            let classified = classify(error.clone(), false);
+            assert_eq!(kind(&classified), "Other", "{label}");
+            assert!(
+                !classified.into_message().contains(HYBRID_ONLY_HINT),
+                "{label}: hint"
+            );
         }
-        for error in &refusals {
-            match classify(error.clone(), false) {
-                HttpsError::Configuration(message) => {
-                    assert!(!message.contains(HYBRID_ONLY_HINT), "{error:?}: {message}")
-                }
-                other => panic!("{error:?}: {other:?}"),
-            }
+        for (label, error) in &refusals {
+            let classified = classify(error.clone(), false);
+            assert_eq!(kind(&classified), "Configuration", "{label}");
+            assert!(
+                !classified.into_message().contains(HYBRID_ONLY_HINT),
+                "{label}: hint"
+            );
         }
-        for error in [
-            rustls::Error::InvalidCertificate(rustls::CertificateError::UnknownIssuer),
-            rustls::Error::PeerIncompatible(PeerIncompatible::NoSignatureSchemesInCommon),
+        for (label, error) in [
+            (
+                "unknown issuer",
+                rustls::Error::InvalidCertificate(rustls::CertificateError::UnknownIssuer),
+            ),
+            (
+                "no common signature scheme",
+                rustls::Error::PeerIncompatible(PeerIncompatible::NoSignatureSchemesInCommon),
+            ),
         ] {
-            match classify(error.clone(), true) {
-                HttpsError::Configuration(message) => {
-                    assert!(!message.contains(HYBRID_ONLY_HINT), "{error:?}: {message}")
-                }
-                other => panic!("{error:?}: {other:?}"),
-            }
+            let classified = classify(error, true);
+            assert_eq!(kind(&classified), "Configuration", "{label}, hybrid-only");
+            assert!(
+                !classified.into_message().contains(HYBRID_ONLY_HINT),
+                "{label}, hybrid-only: hint"
+            );
         }
         let eof = std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "TLS peer closed");
         assert!(matches!(
