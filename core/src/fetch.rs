@@ -447,7 +447,8 @@ impl HealthMonitor {
             let waited = sample.waited.saturating_sub(worker.window_waited);
             worker.window_bytes = sample.bytes;
             worker.window_waited = sample.waited;
-            rates.push((waited >= HEALTH_MIN_WAITED).then(|| bytes as f64 / waited.as_secs_f64()));
+            rates
+                .push((waited >= HEALTH_MIN_WAITED).then_some(bytes as f64 / waited.as_secs_f64()));
         }
         let mut judged: Vec<f64> = rates.iter().flatten().copied().collect();
         let window_median = (judged.len() >= HEALTH_MIN_PEERS)
@@ -6189,6 +6190,7 @@ mod tests {
 
     /// The health counters and the per-worker rates of a pass's fetches add up, worker by
     /// worker, and a rate is blocks per second of time waited on the network.
+    #[cfg(feature = "zcash_client_sqlite")]
     #[test]
     fn fetch_health_sums_over_the_fetches_of_a_pass() {
         let fetch = |blocks: u64| FetchStats {
