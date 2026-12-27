@@ -882,7 +882,7 @@ impl OhttpConnector {
         }
         if self
             .client
-            .h2_sender(&self.client.relay)
+            .h2_sender(&self.client.relay, HttpsPeer::Relay)
             .await
             .map_err(|error| {
                 if matches!(error, HttpsError::Configuration(_)) {
@@ -1600,6 +1600,10 @@ enum HttpsError {
     TooLarge(String),
 }
 
+/// What a refused relay handshake's message adds ([`HttpsError::classify_tls_error`]).
+const HYBRID_ONLY_HINT: &str =
+    " (the relay connection requires TLS 1.3 with X25519MLKEM768; the server may not support it)";
+
 impl HttpsError {
     fn into_message(self) -> String {
         match self {
@@ -1615,21 +1619,54 @@ impl HttpsError {
     }
 
     /// `label` names the peer; `target_host` is only redacted out of the inner error.
-    fn classify_tls_error(error: std::io::Error, target_host: &str, label: &str) -> Self {
-        let rejected = error
+    /// `hybrid_only`: the connection offered TLS 1.3 with X25519MLKEM768 only (a relay's). The
+    /// alerts and refusals a server or the client gives when they share no version or key
+    /// exchange group then add a hint that names that possible cause, and stay
+    /// [`HttpsError::Other`], a transport failure: they come before the handshake is
+    /// authenticated, so anyone on the path can forge them, and they must count as a failed
+    /// relay exactly as a reset does. The message does not assert the cause either.
+    fn classify_tls_error(
+        error: std::io::Error,
+        target_host: &str,
+        label: &str,
+        hybrid_only: bool,
+    ) -> Self {
+        let cause = error
             .get_ref()
-            .and_then(|cause| cause.downcast_ref::<rustls::Error>())
-            .is_some_and(|error| {
+            .and_then(|cause| cause.downcast_ref::<rustls::Error>());
+        let rejected = cause.is_some_and(|error| {
+            matches!(
+                error,
+                rustls::Error::InvalidCertificate(_)
+                    | rustls::Error::NoCertificatesPresented
+                    | rustls::Error::UnsupportedNameType
+                    | rustls::Error::PeerIncompatible(_)
+            )
+        });
+        let hybrid_refused = hybrid_only
+            && cause.is_some_and(|error| {
                 matches!(
                     error,
-                    rustls::Error::InvalidCertificate(_)
-                        | rustls::Error::NoCertificatesPresented
-                        | rustls::Error::UnsupportedNameType
-                        | rustls::Error::PeerIncompatible(_)
+                    rustls::Error::AlertReceived(
+                        rustls::AlertDescription::HandshakeFailure
+                            | rustls::AlertDescription::ProtocolVersion
+                            | rustls::AlertDescription::InsufficientSecurity
+                    ) | rustls::Error::PeerIncompatible(
+                        rustls::PeerIncompatible::NoKxGroupsInCommon
+                            | rustls::PeerIncompatible::ServerDoesNotSupportTls12Or13
+                            | rustls::PeerIncompatible::ServerTlsVersionIsDisabledByOurConfig
+                    )
                 )
             });
         tracing::debug!(host = target_host, err = %error, "ohttp: tls failed");
-        let message = format!("tls {label}: {}", redact_host(&error, target_host, label));
+        let mut message = format!("tls {label}: {}", redact_host(&error, target_host, label));
+        if hybrid_refused {
+            // A transport failure like any other (failover, relay hold-out, health): the
+            // refusal is unauthenticated, so it must not read as a configuration fault that
+            // could hide an outage. Only the message names the possible cause.
+            message.push_str(HYBRID_ONLY_HINT);
+            return Self::Other(message);
+        }
         if rejected {
             Self::Configuration(message)
         } else {
@@ -1966,6 +2003,49 @@ enum HttpsHealthRole {
     RelayPost,
     KeyConfiguration,
     KeyFallback,
+}
+
+impl HttpsHealthRole {
+    /// The kind of peer an exchange of this role goes to: relay posts and key configuration
+    /// fetches go to a relay (the signed configuration is on the relay's origin), DNS fallback
+    /// queries to a DNS-over-HTTPS resolver.
+    fn peer(self) -> HttpsPeer {
+        match self {
+            HttpsHealthRole::RelayPost | HttpsHealthRole::KeyConfiguration => HttpsPeer::Relay,
+            HttpsHealthRole::KeyFallback => HttpsPeer::DnsResolver,
+        }
+    }
+}
+
+/// The kind of peer an HTTPS connection of the OHTTP client goes to. It picks the connection's
+/// TLS configuration ([`OhttpClient::tls_config_for`]) and its pool, and names the peer in error
+/// messages. The client opens no other connection: a gateway is reached only through a relay.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum HttpsPeer {
+    /// A relay of the client's relay list: relay posts and key configuration fetches.
+    Relay,
+    /// A DNS-over-HTTPS resolver: the DNS fallback of the key configuration.
+    DnsResolver,
+}
+
+impl HttpsPeer {
+    /// How error messages name the peer (its host is redacted out of them).
+    fn label(self) -> &'static str {
+        match self {
+            HttpsPeer::Relay => "relay",
+            HttpsPeer::DnsResolver => "dns-resolver",
+        }
+    }
+}
+
+/// The key of a pooled connection to `target`, a peer of kind `peer`: `host:port` for a relay,
+/// the same behind a `dns-resolver/` prefix for a resolver, so that a resolver and a relay at the
+/// same address never share a connection (each has its own TLS configuration).
+fn pool_key(target: &HttpsTarget, peer: HttpsPeer) -> String {
+    match peer {
+        HttpsPeer::Relay => format!("{}:{}", target.host, target.port),
+        HttpsPeer::DnsResolver => format!("dns-resolver/{}:{}", target.host, target.port),
+    }
 }
 
 /// Why a whole OHTTP round trip failed; the gRPC bridge maps each differently.
@@ -2924,7 +3004,15 @@ struct OhttpClient {
     /// ([`envelope_v2::install`]) before this client was created: the client then reads the
     /// version 2 envelope only.
     envelope_v2: Option<Arc<envelope_v2::Installation>>,
-    tls: Arc<rustls::ClientConfig>,
+    /// TLS of the connections to DNS-over-HTTPS resolvers ([`HttpsPeer::DnsResolver`]):
+    /// Slipstream's provider, hybrid post-quantum key exchange first with the classical
+    /// fallback. Read only through [`Self::tls_config_for`].
+    dns_resolver_tls: Arc<rustls::ClientConfig>,
+    /// TLS of the connections to the relays ([`HttpsPeer::Relay`]): TLS 1.3 with the hybrid
+    /// post-quantum key exchange X25519MLKEM768 only ([`crate::tls::relay_crypto_provider`]).
+    /// An error when this build's provider lacks that group: relay connections then fail with
+    /// it, while the DNS fallback keeps working. Read only through [`Self::tls_config_for`].
+    relay_tls: Result<Arc<rustls::ClientConfig>, String>,
     dialer: Dialer,
     /// One multiplexed HTTP/2 connection per `host:port`, shared by all concurrent RPCs. Opening a
     /// TCP+TLS connection per call is both slow and, on the Android emulator's user-mode network
@@ -3053,6 +3141,25 @@ fn forward_header(name: &HeaderName) -> bool {
     n == "content-type" || n == "te" || n == "user-agent" || n.starts_with("grpc-")
 }
 
+/// A rustls configuration of the OHTTP client on `provider` and `versions`: the webpki `roots`
+/// with normal certificate and hostname verification, ALPN h2 then http/1.1, no resumption.
+fn ohttp_tls_config(
+    provider: rustls::crypto::CryptoProvider,
+    versions: &[&'static rustls::SupportedProtocolVersion],
+    roots: Arc<rustls::RootCertStore>,
+) -> Result<rustls::ClientConfig, String> {
+    let mut tls = rustls::ClientConfig::builder_with_provider(Arc::new(provider))
+        .with_protocol_versions(versions)
+        .map_err(|e| format!("tls versions: {e}"))?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    tls.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+    // Fresh connections must not carry a TLS session identity across connection rotations
+    // or isolated Tor circuits. Keep normal certificate and hostname verification.
+    tls.resumption = rustls::client::Resumption::disabled();
+    Ok(tls)
+}
+
 impl OhttpClient {
     fn new(
         networks: &OhttpNetworks,
@@ -3065,18 +3172,20 @@ impl OhttpClient {
         // Without `client-trace` the prefix is dropped: release builds never send the header.
         #[cfg(not(feature = "client-trace"))]
         drop(client_trace_prefix);
-        let roots =
-            rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-        let mut tls =
-            rustls::ClientConfig::builder_with_provider(Arc::new(crate::tls::crypto_provider()))
-                .with_safe_default_protocol_versions()
-                .map_err(|e| format!("tls versions: {e}"))?
-                .with_root_certificates(roots)
-                .with_no_client_auth();
-        tls.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
-        // Fresh connections must not carry a TLS session identity across connection rotations
-        // or isolated Tor circuits. Keep normal certificate and hostname verification.
-        tls.resumption = rustls::client::Resumption::disabled();
+        let roots = Arc::new(rustls::RootCertStore::from_iter(
+            webpki_roots::TLS_SERVER_ROOTS.iter().cloned(),
+        ));
+        // The relays: TLS 1.3 with the hybrid post-quantum key exchange only, no classical
+        // fallback. Anything else (DNS-over-HTTPS resolvers) keeps the fallback.
+        let relay_tls = crate::tls::relay_crypto_provider().and_then(|provider| {
+            ohttp_tls_config(provider, crate::tls::RELAY_TLS_VERSIONS, Arc::clone(&roots))
+                .map(Arc::new)
+        });
+        let dns_resolver_tls = ohttp_tls_config(
+            crate::tls::crypto_provider(),
+            rustls::DEFAULT_VERSIONS,
+            roots,
+        )?;
         // The rest of the relay list, when `relay_url` is the first relay of the gateway's
         // network (as `relay_for` gives it); any other relay URL is a client of that relay alone.
         let other_relays = gateway_network(networks, gateway_host)
@@ -3111,7 +3220,8 @@ impl OhttpClient {
                 .ok()
                 .filter(|network| networks.get(*network).is_some())
                 .and_then(envelope_v2::installation),
-            tls: Arc::new(tls),
+            dns_resolver_tls: Arc::new(dns_resolver_tls),
+            relay_tls,
             dialer,
             h2_pool: Arc::new(Mutex::new(HashMap::new())),
             dial_locks: Mutex::new(HashMap::new()),
@@ -3121,12 +3231,16 @@ impl OhttpClient {
         })
     }
 
-    /// TCP (direct or via Tor, per the dialer) + TLS (ALPN h2 preferred) to `target`.
+    /// TCP (direct or via Tor, per the dialer) + TLS (ALPN h2 preferred) to `target`, a peer
+    /// of kind `peer`, on that kind's TLS configuration ([`Self::tls_config_for`]).
     async fn tls_connect(
         &self,
         target: &HttpsTarget,
+        peer: HttpsPeer,
     ) -> Result<(tokio_rustls::client::TlsStream<BoxedIo>, bool), HttpsError> {
-        let label = self.peer_label(target);
+        let label = peer.label();
+        // A relay connection without its configuration fails before any byte goes out.
+        let config = self.tls_config_for(peer)?;
         let io = self
             .dialer
             .dial(&target.host, target.port, label)
@@ -3134,10 +3248,29 @@ impl OhttpClient {
             .map_err(HttpsError::Other)?;
         let server_name = rustls::pki_types::ServerName::try_from(target.host.clone())
             .map_err(|e| HttpsError::Configuration(format!("server name: {e}")))?;
-        let tls = tokio_rustls::TlsConnector::from(Arc::clone(&self.tls))
+        let hybrid_only = peer == HttpsPeer::Relay;
+        let tls = tokio_rustls::TlsConnector::from(config)
             .connect(server_name, io)
             .await
-            .map_err(|e| HttpsError::classify_tls_error(e, &target.host, label))?;
+            .map_err(|e| HttpsError::classify_tls_error(e, &target.host, label, hybrid_only))?;
+        // The relay configuration offers nothing else, so this never refuses; it holds the
+        // property on the live connection whatever configuration was used.
+        if hybrid_only {
+            let connection = tls.get_ref().1;
+            let version = connection.protocol_version();
+            let group = connection
+                .negotiated_key_exchange_group()
+                .map(|group| group.name());
+            if version != Some(rustls::ProtocolVersion::TLSv1_3)
+                || group != Some(rustls::NamedGroup::X25519MLKEM768)
+            {
+                // The connection is dropped unused.
+                return Err(HttpsError::Configuration(format!(
+                    "tls relay: negotiated {version:?} with {group:?}, not TLS 1.3 with \
+                     X25519MLKEM768"
+                )));
+            }
+        }
         tracing::debug!(
             key_exchange = ?tls.get_ref().1.negotiated_key_exchange_group().map(|g| g.name()),
             "OHTTP TLS established"
@@ -3152,8 +3285,14 @@ impl OhttpClient {
     /// one in-progress dial to complete and share its resulting sender (no connection storm).
     /// Tor-dialer clients are never cached across calls (fresh client per call) to preserve
     /// circuit isolation — this single-flight applies WITHIN one client's concurrent calls only.
-    async fn h2_sender(&self, target: &HttpsTarget) -> Result<Option<PooledH2>, HttpsError> {
-        let key = format!("{}:{}", target.host, target.port);
+    async fn h2_sender(
+        &self,
+        target: &HttpsTarget,
+        peer: HttpsPeer,
+    ) -> Result<Option<PooledH2>, HttpsError> {
+        // The pool key carries the peer kind: a connection made with one TLS configuration is
+        // never handed to a request for the other kind of peer.
+        let key = pool_key(target, peer);
 
         // Fast path: check the pool without holding the dial lock.
         {
@@ -3191,7 +3330,7 @@ impl OhttpClient {
         }
 
         // No live connection found: dial. The guard ensures only one caller per key reaches here.
-        let (tls, is_h2) = self.tls_connect(target).await?;
+        let (tls, is_h2) = self.tls_connect(target, peer).await?;
         if !is_h2 {
             return Ok(None);
         }
@@ -3217,7 +3356,7 @@ impl OhttpClient {
             .handshake::<_, Full<Bytes>>(TokioIo::new(tls))
             .await
             .map_err(|e| {
-                let label = self.peer_label(target);
+                let label = peer.label();
                 HttpsError::Other(format!(
                     "h2 handshake {label}: {}",
                     redact_host(e, &target.host, label)
@@ -3305,16 +3444,17 @@ impl OhttpClient {
         role: HttpsHealthRole,
         pause_key: Option<&str>,
     ) -> Result<RelayAnswer, HttpsError> {
+        let peer = role.peer();
         let head_wait = HeadWait::Prompt;
         let req = self
             .build_request(target, method, headers, body)
             .map_err(HttpsError::Configuration)?;
-        let pool_key = format!("{}:{}", target.host, target.port);
-        let resp = match self.h2_sender(target).await? {
+        let pool_key = pool_key(target, peer);
+        let resp = match self.h2_sender(target, peer).await? {
             Some(mut entry) => {
                 if let Err(e) = entry.sender.ready().await {
                     self.unpool(&pool_key, entry.id).await;
-                    let label = self.peer_label(target);
+                    let label = peer.label();
                     return Err(HttpsError::PreSend(format!(
                         "h2 ready {label}: {}",
                         redact_host(e, &target.host, label)
@@ -3326,7 +3466,7 @@ impl OhttpClient {
                 // closed too.
                 #[cfg(test)]
                 if self.take_injected_pre_send() {
-                    let label = self.peer_label(target);
+                    let label = peer.label();
                     return Err(HttpsError::PreSend(format!("h2 ready {label}: closed")));
                 }
                 on_send();
@@ -3337,13 +3477,13 @@ impl OhttpClient {
                         return Err(HttpsError::classify_send_error(
                             e,
                             &target.host,
-                            self.peer_label(target),
+                            peer.label(),
                         ));
                     }
                 }
             }
             None => {
-                let (tls, _) = self.tls_connect(target).await?;
+                let (tls, _) = self.tls_connect(target, peer).await?;
                 let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(tls))
                     .await
                     .map_err(|e| HttpsError::Other(format!("http1 handshake: {e}")))?;
@@ -3355,7 +3495,7 @@ impl OhttpClient {
                     .send_request(req)
                     .await
                     .map_err(|e| {
-                        let label = self.peer_label(target);
+                        let label = peer.label();
                         HttpsError::Other(format!(
                             "send {label}: {}",
                             redact_host(e, &target.host, label)
@@ -3422,7 +3562,7 @@ impl OhttpClient {
         // within the fixed small guard of `read_error_body`, so that its status, not its length,
         // is what the caller learns.
         let bytes = if parts.status.is_success() {
-            read_body_capped(body, declared_len, guard, self.peer_label(target)).await?
+            read_body_capped(body, declared_len, guard, peer.label()).await?
         } else {
             read_error_body(body, &target.host).await
         };
@@ -3946,16 +4086,18 @@ impl OhttpClient {
         head_wait: HeadWait,
         pause_key: &str,
     ) -> Result<RelayStream, HttpsError> {
+        // Relay posts only.
+        let peer = HttpsPeer::Relay;
         let req = self
             .build_request(target, method, headers, body)
             .map_err(HttpsError::Configuration)?;
-        let pool_key = format!("{}:{}", target.host, target.port);
-        let (resp, activity) = match self.h2_sender(target).await? {
+        let pool_key = pool_key(target, peer);
+        let (resp, activity) = match self.h2_sender(target, peer).await? {
             Some(mut entry) => {
                 let act = Some(Arc::clone(&entry.activity));
                 if let Err(e) = entry.sender.ready().await {
                     self.unpool(&pool_key, entry.id).await;
-                    let label = self.peer_label(target);
+                    let label = peer.label();
                     return Err(HttpsError::PreSend(format!(
                         "h2 ready {label}: {}",
                         redact_host(e, &target.host, label)
@@ -3969,13 +4111,13 @@ impl OhttpClient {
                         return Err(HttpsError::classify_send_error(
                             e,
                             &target.host,
-                            self.peer_label(target),
+                            peer.label(),
                         ));
                     }
                 }
             }
             None => {
-                let (tls, _) = self.tls_connect(target).await?;
+                let (tls, _) = self.tls_connect(target, peer).await?;
                 let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(tls))
                     .await
                     .map_err(|e| HttpsError::Other(format!("http1 handshake: {e}")))?;
@@ -3987,7 +4129,7 @@ impl OhttpClient {
                     .send_request(req)
                     .await
                     .map_err(|e| {
-                        let label = self.peer_label(target);
+                        let label = peer.label();
                         HttpsError::Other(format!(
                             "send {label}: {}",
                             redact_host(e, &target.host, label)
@@ -4520,21 +4662,17 @@ impl OhttpClient {
         Ok(answer.body)
     }
 
-    /// How an error message names the peer of `target`: `relay` for this client's relay, its
-    /// configured gateway as [`gateway_label`], any other host (a DNS resolver) as `dns-resolver`.
-    /// The host is an endpoint value of the configuration and goes to debug lines only.
-    fn peer_label(&self, target: &HttpsTarget) -> &'static str {
-        if target.host.eq_ignore_ascii_case(&self.relay.host)
-            || self
-                .other_relays
-                .iter()
-                .any(|other| target.host.eq_ignore_ascii_case(&other.target.host))
-        {
-            "relay"
-        } else if relay_for(&self.ohttp, &target.host).is_some() {
-            gateway_label(&self.ohttp, &target.host)
-        } else {
-            "dns-resolver"
+    /// The TLS configuration of a connection to a peer of kind `peer`: the relays' (TLS 1.3,
+    /// X25519MLKEM768 only) or the other one (DNS-over-HTTPS resolvers, classical fallback).
+    /// Every connection takes its configuration here, by the kind its caller names, never by
+    /// matching the host.
+    fn tls_config_for(&self, peer: HttpsPeer) -> Result<Arc<rustls::ClientConfig>, HttpsError> {
+        match peer {
+            HttpsPeer::Relay => self
+                .relay_tls
+                .clone()
+                .map_err(|e| HttpsError::Configuration(format!("tls relay: {e}"))),
+            HttpsPeer::DnsResolver => Ok(Arc::clone(&self.dns_resolver_tls)),
         }
     }
 
@@ -7453,7 +7591,11 @@ pub(crate) mod tests {
             .await;
             let key = format!("{}:{}", target.host, target.port);
             let sender = peer.h2_pool.lock().await.remove(&key).unwrap();
-            client.h2_pool.lock().await.insert(key, sender);
+            client
+                .h2_pool
+                .lock()
+                .await
+                .insert(pool_key(&target, HttpsPeer::DnsResolver), sender);
         }
         assert!(
             client
@@ -7632,12 +7774,12 @@ pub(crate) mod tests {
             rustls::Error::InvalidCertificate(rustls::CertificateError::UnknownIssuer),
         );
         assert!(matches!(
-            HttpsError::classify_tls_error(error, "relay.invalid", "relay"),
+            HttpsError::classify_tls_error(error, "relay.invalid", "relay", false),
             HttpsError::Configuration(_)
         ));
         let error = std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "TLS peer closed");
         assert!(matches!(
-            HttpsError::classify_tls_error(error, "relay.invalid", "relay"),
+            HttpsError::classify_tls_error(error, "relay.invalid", "relay", false),
             HttpsError::Other(_)
         ));
     }
@@ -10393,7 +10535,12 @@ pub(crate) mod tests {
             let tor = unbootstrapped_tor_client();
             let mut observed = Vec::new();
             for version in [&rustls::version::TLS13, &rustls::version::TLS12] {
-                for via_tor in [false, true] {
+                for (via_tor, relay) in [(false, false), (true, false), (false, true), (true, true)]
+                {
+                    // The relay TLS is TLS 1.3 only.
+                    if relay && version.version != rustls::ProtocolVersion::TLSv1_3 {
+                        continue;
+                    }
                     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind TLS");
                     let address = listener.local_addr().expect("TLS address");
                     let acceptor = loopback_tls_acceptor(version);
@@ -10428,9 +10575,14 @@ pub(crate) mod tests {
                     )
                     .await
                     .expect("construct OHTTP client");
-                    let connector = tokio_rustls::TlsConnector::from(Arc::new(
-                        trust_loopback_tls_ca(&client.tls),
-                    ));
+                    let peer = if relay {
+                        HttpsPeer::Relay
+                    } else {
+                        HttpsPeer::DnsResolver
+                    };
+                    let config = client.tls_config_for(peer).expect("TLS configuration");
+                    let connector =
+                        tokio_rustls::TlsConnector::from(Arc::new(trust_loopback_tls_ca(&config)));
                     let mut handshakes = Vec::new();
                     for _ in 0..2 {
                         // Exercise each constructor's actual TLS config over loopback instead
@@ -10456,6 +10608,7 @@ pub(crate) mod tests {
                     observed.push((
                         version.version,
                         via_tor,
+                        relay,
                         handshakes,
                         server.await.expect("TLS server"),
                     ));
@@ -10463,16 +10616,17 @@ pub(crate) mod tests {
             }
             // Collect every path before asserting so a failing run diagnoses both constructors.
             eprintln!("rotated TLS handshakes: {observed:?}");
-            for (version, via_tor, client, server) in observed {
+            assert_eq!(observed.len(), 6, "{observed:?}");
+            for (version, via_tor, relay, client, server) in observed {
                 assert_eq!(
                     client,
                     [HandshakeKind::Full, HandshakeKind::Full],
-                    "client {version:?}, Tor={via_tor}"
+                    "client {version:?}, Tor={via_tor}, relay={relay}"
                 );
                 assert_eq!(
                     server,
                     [HandshakeKind::Full, HandshakeKind::Full],
-                    "server {version:?}, Tor={via_tor}"
+                    "server {version:?}, Tor={via_tor}, relay={relay}"
                 );
             }
         })
@@ -10480,6 +10634,10 @@ pub(crate) mod tests {
         .expect("loopback TLS regression deadline");
     }
 
+    /// Both TLS configurations of the OHTTP client (a relay's and a resolver's) refuse a
+    /// certificate of an untrusted CA and one whose name does not match, against a server that
+    /// offers X25519MLKEM768 (so the relay's handshake reaches the certificate check). The
+    /// error is a configuration error that does not blame the key exchange.
     #[tokio::test]
     async fn ohttp_tls_rejects_untrusted_certificates_and_wrong_hostnames() {
         use tokio::net::TcpListener;
@@ -10487,9 +10645,10 @@ pub(crate) mod tests {
         tokio::time::timeout(Duration::from_secs(10), async {
             let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind TLS");
             let port = listener.local_addr().expect("TLS address").port();
+            // Slipstream's provider: X25519MLKEM768 first.
             let acceptor = loopback_tls_acceptor(&rustls::version::TLS13);
             let server = tokio::spawn(async move {
-                for _ in 0..2 {
+                for _ in 0..4 {
                     let (tcp, _) = listener.accept().await.expect("accept TLS TCP");
                     assert!(
                         acceptor.accept(tcp).await.is_err(),
@@ -10506,41 +10665,53 @@ pub(crate) mod tests {
                 SLIPSTREAM_HTTP,
             )
             .expect("OHTTP client");
+            // Names each case by its label only: the messages carry certificate errors.
+            let refused = |error: HttpsError, case: &str| {
+                assert!(
+                    matches!(error, HttpsError::Configuration(_)),
+                    "{case}: not a configuration error"
+                );
+                let message = error.into_message();
+                assert!(
+                    message.contains("certificate"),
+                    "{case}: not a certificate error"
+                );
+                assert!(!message.contains(HYBRID_ONLY_HINT), "{case}: hint");
+            };
+            let peers = [HttpsPeer::Relay, HttpsPeer::DnsResolver];
+            // The webpki roots only: the fixture CA is not trusted.
             let target = parse_https(&format!("https://localhost:{port}/relay")).expect("target");
-            let error = client
-                .tls_connect(&target)
-                .await
-                .err()
-                .expect("untrusted CA rejected");
-            assert!(
-                matches!(error, HttpsError::Configuration(_)),
-                "{}",
-                error.into_message()
-            );
-
-            client.tls = Arc::new(trust_loopback_tls_ca(&client.tls));
+            for peer in peers {
+                let error = client
+                    .tls_connect(&target, peer)
+                    .await
+                    .err()
+                    .expect("untrusted CA rejected");
+                refused(error, &format!("{peer:?} untrusted CA"));
+            }
+            trust_fixture_ca(&mut client);
             // The fixture is trusted, but its SAN authorizes localhost, not the loopback IP.
             let target = parse_https(&format!("https://127.0.0.1:{port}/relay")).expect("target");
-            let error = client
-                .tls_connect(&target)
-                .await
-                .err()
-                .expect("wrong hostname rejected");
-            assert!(
-                matches!(error, HttpsError::Configuration(_)),
-                "{}",
-                error.into_message()
-            );
+            for peer in peers {
+                let error = client
+                    .tls_connect(&target, peer)
+                    .await
+                    .err()
+                    .expect("wrong hostname rejected");
+                refused(error, &format!("{peer:?} wrong hostname"));
+            }
             server.await.expect("TLS rejection server");
         })
         .await
         .expect("loopback certificate rejection deadline");
     }
 
-    /// The OHTTP client's TLS offers the hybrid post-quantum group first, with X25519 kept for
-    /// servers without it.
+    /// The OHTTP client's TLS to a DNS-over-HTTPS resolver offers the hybrid post-quantum group
+    /// first, with X25519 kept for servers without it. Its relay TLS offers X25519MLKEM768 and
+    /// nothing else. Each kind of peer gets its own configuration and its own pooled connection,
+    /// whatever the host and port.
     #[test]
-    fn ohttp_tls_prefers_post_quantum_key_exchange() {
+    fn ohttp_tls_key_exchange_groups() {
         use rustls::NamedGroup;
 
         let client = OhttpClient::new(
@@ -10552,33 +10723,97 @@ pub(crate) mod tests {
             SLIPSTREAM_HTTP,
         )
         .expect("OHTTP client");
-        let groups: Vec<NamedGroup> = client
-            .tls
-            .crypto_provider()
-            .kx_groups
-            .iter()
-            .map(|group| group.name())
-            .collect();
+        let groups = |peer: HttpsPeer| -> Vec<NamedGroup> {
+            client
+                .tls_config_for(peer)
+                .unwrap_or_else(|e| panic!("{peer:?}: {}", e.into_message()))
+                .crypto_provider()
+                .kx_groups
+                .iter()
+                .map(|group| group.name())
+                .collect()
+        };
+        let resolver = groups(HttpsPeer::DnsResolver);
         assert_eq!(
-            groups.first(),
+            resolver.first(),
             Some(&NamedGroup::X25519MLKEM768),
-            "{groups:?}"
+            "{resolver:?}"
         );
-        assert!(groups.contains(&NamedGroup::X25519), "{groups:?}");
+        assert!(resolver.contains(&NamedGroup::X25519), "{resolver:?}");
+        assert_eq!(groups(HttpsPeer::Relay), [NamedGroup::X25519MLKEM768]);
+        let target = parse_https("https://localhost/relay").expect("target");
+        assert_ne!(
+            pool_key(&target, HttpsPeer::Relay),
+            pool_key(&target, HttpsPeer::DnsResolver)
+        );
+        assert_eq!(HttpsHealthRole::RelayPost.peer(), HttpsPeer::Relay);
+        assert_eq!(HttpsHealthRole::KeyConfiguration.peer(), HttpsPeer::Relay);
+        assert_eq!(HttpsHealthRole::KeyFallback.peer(), HttpsPeer::DnsResolver);
     }
 
-    /// One handshake of the OHTTP client's TLS (`OhttpClient::tls_connect`, the relay POST's
-    /// path) against a loopback server on `version` with `provider`. Returns the key exchange
-    /// group each side negotiated, and the client's protocol version and handshake kind.
+    /// A client whose build has no X25519MLKEM768 is still made: its relay connections fail
+    /// before any byte goes out, with the error that names the missing group, and its DNS
+    /// fallback keeps its configuration.
+    #[tokio::test]
+    async fn a_relay_connection_without_the_hybrid_group_fails_closed() {
+        let mut client = OhttpClient::new(
+            &example_networks(),
+            "tls-kx.example",
+            "https://localhost:9/relay",
+            Dialer::Direct,
+            None,
+            SLIPSTREAM_HTTP,
+        )
+        .expect("OHTTP client");
+        client.relay_tls = Err(
+            crate::tls::relay_provider_from(rustls::crypto::CryptoProvider {
+                kx_groups: vec![rustls::crypto::aws_lc_rs::kx_group::X25519],
+                ..crate::tls::crypto_provider()
+            })
+            .expect_err("no relay provider"),
+        );
+        let target = parse_https("https://localhost:9/relay").expect("target");
+        let error = client
+            .tls_connect(&target, HttpsPeer::Relay)
+            .await
+            .err()
+            .expect("refused");
+        assert!(matches!(error, HttpsError::Configuration(_)), "{error:?}");
+        let message = error.into_message();
+        assert!(
+            message.starts_with("tls relay: ") && message.contains("not available in this build"),
+            "{message}"
+        );
+        assert!(client.tls_config_for(HttpsPeer::DnsResolver).is_ok());
+    }
+
+    /// Makes both TLS configurations of `client` trust the fixture CA (normal certificate,
+    /// signature and hostname checks).
+    fn trust_fixture_ca(client: &mut OhttpClient) {
+        client.dns_resolver_tls = Arc::new(trust_loopback_tls_ca(&client.dns_resolver_tls));
+        let relay = Arc::new(trust_loopback_tls_ca(
+            client.relay_tls.as_ref().expect("relay TLS"),
+        ));
+        client.relay_tls = Ok(relay);
+    }
+
+    /// One handshake of the OHTTP client's TLS (`OhttpClient::tls_connect`, the path of every
+    /// relay POST, key configuration fetch and DNS-over-HTTPS query) to a peer of kind `peer`, a
+    /// loopback server on `version` with `provider`. Returns the key exchange group each side
+    /// negotiated, and the client's protocol version and handshake kind, or the client's error.
     async fn ohttp_tls_handshake(
+        peer: HttpsPeer,
         version: &'static rustls::SupportedProtocolVersion,
         provider: rustls::crypto::CryptoProvider,
-    ) -> (
-        Option<rustls::NamedGroup>,
-        Option<rustls::NamedGroup>,
-        Option<rustls::ProtocolVersion>,
-        Option<rustls::HandshakeKind>,
-    ) {
+    ) -> Result<
+        (
+            Option<rustls::NamedGroup>,
+            Option<rustls::NamedGroup>,
+            Option<rustls::ProtocolVersion>,
+            Option<rustls::HandshakeKind>,
+        ),
+        HttpsError,
+    > {
         use tokio::io::AsyncReadExt;
         use tokio::net::TcpListener;
 
@@ -10587,7 +10822,7 @@ pub(crate) mod tests {
         let acceptor = loopback_tls_acceptor_with(version, provider);
         let server = tokio::spawn(async move {
             let (tcp, _) = listener.accept().await.expect("accept TLS TCP");
-            let mut tls = acceptor.accept(tcp).await.expect("server handshake");
+            let mut tls = acceptor.accept(tcp).await.ok()?;
             let group = tls
                 .get_ref()
                 .1
@@ -10606,91 +10841,119 @@ pub(crate) mod tests {
             SLIPSTREAM_HTTP,
         )
         .expect("OHTTP client");
-        client.tls = Arc::new(trust_loopback_tls_ca(&client.tls));
-        let target = parse_https(&format!("https://localhost:{port}/relay")).expect("target");
-        let (tls, _) = client
-            .tls_connect(&target)
-            .await
-            .unwrap_or_else(|e| panic!("client handshake: {}", e.into_message()));
-        let connection = tls.get_ref().1;
-        let client_group = connection
-            .negotiated_key_exchange_group()
-            .map(|group| group.name());
-        let protocol = connection.protocol_version();
-        let kind = connection.handshake_kind();
-        drop(tls);
-        (
-            client_group,
-            server.await.expect("TLS server"),
-            protocol,
-            kind,
-        )
+        trust_fixture_ca(&mut client);
+        let target = parse_https(&format!("https://localhost:{port}/dns-query")).expect("target");
+        let result = client.tls_connect(&target, peer).await;
+        let outcome = result.map(|(tls, _)| {
+            let connection = tls.get_ref().1;
+            (
+                connection
+                    .negotiated_key_exchange_group()
+                    .map(|group| group.name()),
+                connection.protocol_version(),
+                connection.handshake_kind(),
+            )
+        });
+        let server_group = server.await.expect("TLS server");
+        outcome.map(|(client_group, protocol, kind)| (client_group, server_group, protocol, kind))
     }
 
-    /// The OHTTP client's TLS negotiates `expected` against a loopback server that offers
-    /// X25519MLKEM768, whatever the process-wide default provider is.
-    pub(crate) async fn assert_ohttp_tls_negotiates(expected: rustls::NamedGroup) {
-        let (client, server, _, kind) =
-            ohttp_tls_handshake(&rustls::version::TLS13, crate::tls::crypto_provider()).await;
-        assert_eq!((client, server), (Some(expected), Some(expected)));
-        assert_eq!(kind, Some(rustls::HandshakeKind::Full));
+    /// The OHTTP client's TLS to a peer of kind `peer` negotiates `expected` against a loopback
+    /// server that offers X25519MLKEM768 (and X25519), whatever the process-wide default
+    /// provider is.
+    pub(crate) async fn assert_ohttp_tls_negotiates(peer: HttpsPeer, expected: rustls::NamedGroup) {
+        let (client, server, protocol, kind) =
+            ohttp_tls_handshake(peer, &rustls::version::TLS13, crate::tls::crypto_provider())
+                .await
+                .unwrap_or_else(|e| panic!("{peer:?}: client handshake: {}", e.into_message()));
+        assert_eq!(
+            (client, server),
+            (Some(expected), Some(expected)),
+            "{peer:?}"
+        );
+        assert_eq!(protocol, Some(rustls::ProtocolVersion::TLSv1_3), "{peer:?}");
+        assert_eq!(kind, Some(rustls::HandshakeKind::Full), "{peer:?}");
     }
 
-    /// A handshake of the OHTTP client's TLS against a local server negotiates X25519MLKEM768
-    /// when the server offers it. Against an X25519-only server, a ring server (no post-quantum
-    /// groups) and a TLS 1.2 server it negotiates X25519 in one round trip: the client sends an
-    /// X25519 share alongside. A server with neither (P-256 only) costs a HelloRetryRequest.
-    #[tokio::test]
+    /// aws-lc-rs with `groups` as its only key exchange groups.
+    fn provider_with_groups(
+        groups: Vec<&'static dyn rustls::crypto::SupportedKxGroup>,
+    ) -> rustls::crypto::CryptoProvider {
+        rustls::crypto::CryptoProvider {
+            kx_groups: groups,
+            ..crate::tls::crypto_provider()
+        }
+    }
+
+    /// Loopback servers of the key exchange tests: a hybrid one (Slipstream's provider), an
+    /// X25519-only one, a ring one (no post-quantum groups), a P-256-only one, a TLS 1.2 one, and
+    /// a TLS 1.3 server offering X25519MLKEM768 alone.
     #[allow(clippy::disallowed_methods)] // the ring server case
-    async fn ohttp_tls_negotiates_post_quantum_and_falls_back() {
-        use rustls::{HandshakeKind, NamedGroup};
-
-        let only =
-            |group: &'static dyn rustls::crypto::SupportedKxGroup| rustls::crypto::CryptoProvider {
-                kx_groups: vec![group],
-                ..crate::tls::crypto_provider()
-            };
-        let cases = [
+    fn key_exchange_servers() -> Vec<(
+        &'static str,
+        &'static rustls::SupportedProtocolVersion,
+        rustls::crypto::CryptoProvider,
+    )> {
+        use rustls::crypto::aws_lc_rs::kx_group;
+        vec![
             (
                 "hybrid",
                 &rustls::version::TLS13,
                 crate::tls::crypto_provider(),
-                NamedGroup::X25519MLKEM768,
-                HandshakeKind::Full,
             ),
             (
                 "x25519-only",
                 &rustls::version::TLS13,
-                only(rustls::crypto::aws_lc_rs::kx_group::X25519),
-                NamedGroup::X25519,
-                HandshakeKind::Full,
+                provider_with_groups(vec![kx_group::X25519]),
             ),
             // ring is in the graph through zcash_client_backend's Tor support.
             (
                 "ring",
                 &rustls::version::TLS13,
                 rustls::crypto::ring::default_provider(),
-                NamedGroup::X25519,
-                HandshakeKind::Full,
             ),
             (
                 "p256-only",
                 &rustls::version::TLS13,
-                only(rustls::crypto::aws_lc_rs::kx_group::SECP256R1),
-                NamedGroup::secp256r1,
-                HandshakeKind::FullWithHelloRetryRequest,
+                provider_with_groups(vec![kx_group::SECP256R1]),
             ),
             (
                 "tls12",
                 &rustls::version::TLS12,
                 crate::tls::crypto_provider(),
-                NamedGroup::X25519,
-                HandshakeKind::Full,
             ),
-        ];
+            (
+                "hybrid-only",
+                &rustls::version::TLS13,
+                crate::tls::relay_crypto_provider().expect("relay provider"),
+            ),
+        ]
+    }
+
+    /// The OHTTP client's TLS to a DNS-over-HTTPS resolver negotiates X25519MLKEM768 when the
+    /// server offers it. Against an X25519-only server, a ring server (no post-quantum groups)
+    /// and a TLS 1.2 server it negotiates X25519 in one round trip: the client sends an X25519
+    /// share alongside. A server with neither (P-256 only) costs a HelloRetryRequest.
+    #[tokio::test]
+    async fn ohttp_tls_to_resolvers_negotiates_post_quantum_and_falls_back() {
+        use rustls::{HandshakeKind, NamedGroup};
+
+        let expected = |label: &str| match label {
+            "hybrid" | "hybrid-only" => (NamedGroup::X25519MLKEM768, HandshakeKind::Full),
+            "x25519-only" | "ring" | "tls12" => (NamedGroup::X25519, HandshakeKind::Full),
+            "p256-only" => (
+                NamedGroup::secp256r1,
+                HandshakeKind::FullWithHelloRetryRequest,
+            ),
+            other => panic!("unknown case {other}"),
+        };
         tokio::time::timeout(Duration::from_secs(10), async {
-            for (label, version, provider, expected, expected_kind) in cases {
-                let (client, server, protocol, kind) = ohttp_tls_handshake(version, provider).await;
+            for (label, version, provider) in key_exchange_servers() {
+                let (expected, expected_kind) = expected(label);
+                let (client, server, protocol, kind) =
+                    ohttp_tls_handshake(HttpsPeer::DnsResolver, version, provider)
+                        .await
+                        .unwrap_or_else(|e| panic!("{label}: {}", e.into_message()));
                 assert_eq!(client, Some(expected), "{label}: client");
                 assert_eq!(server, Some(expected), "{label}: server");
                 assert_eq!(protocol, Some(version.version), "{label}: protocol version");
@@ -10699,6 +10962,606 @@ pub(crate) mod tests {
         })
         .await
         .expect("loopback key exchange deadline");
+    }
+
+    /// The OHTTP client's TLS to its relays is TLS 1.3 with X25519MLKEM768 only: a server that
+    /// offers the hybrid group completes a full handshake on it in one round trip; a classical
+    /// server (X25519-only, ring, P-256-only) and a TLS 1.2 server are refused before anything is
+    /// sent, with a transport error that names the requirement as the possible cause.
+    #[tokio::test]
+    async fn ohttp_tls_to_relays_is_post_quantum_only() {
+        use rustls::{HandshakeKind, NamedGroup};
+
+        tokio::time::timeout(Duration::from_secs(10), async {
+            for (label, version, provider) in key_exchange_servers() {
+                let result = ohttp_tls_handshake(HttpsPeer::Relay, version, provider).await;
+                match label {
+                    "hybrid" | "hybrid-only" => {
+                        let (client, server, protocol, kind) =
+                            result.unwrap_or_else(|e| panic!("{label}: {}", e.into_message()));
+                        assert_eq!(client, Some(NamedGroup::X25519MLKEM768), "{label}: client");
+                        assert_eq!(server, Some(NamedGroup::X25519MLKEM768), "{label}: server");
+                        assert_eq!(
+                            protocol,
+                            Some(rustls::ProtocolVersion::TLSv1_3),
+                            "{label}: protocol version"
+                        );
+                        assert_eq!(kind, Some(HandshakeKind::Full), "{label}: handshake kind");
+                    }
+                    _ => {
+                        let error = result.err().unwrap_or_else(|| panic!("{label}: accepted"));
+                        // A transport failure, as a reset is (the refusal is unauthenticated).
+                        assert!(matches!(error, HttpsError::Other(_)), "{label}: {error:?}");
+                        let message = error.into_message();
+                        assert!(message.starts_with("tls relay: "), "{label}: {message}");
+                        assert!(message.ends_with(HYBRID_ONLY_HINT), "{label}: {message}");
+                    }
+                }
+            }
+        })
+        .await
+        .expect("loopback key exchange deadline");
+    }
+
+    /// The classification of a relay's TLS failure. On a hybrid-only connection the three alerts
+    /// of a refused version or group, and the three refusals the client finds in a ServerHello
+    /// (no common group, no TLS 1.2 or 1.3, a version it does not enable), are transport failures
+    /// (`Other`, as a reset is) with the hint. On any other connection the alerts stay `Other`
+    /// and the refusals `Configuration`, both without the hint. A refused certificate, and any
+    /// other refusal, is a configuration failure without the hint; a connection closed without
+    /// an alert stays `Other`.
+    #[test]
+    fn hybrid_only_tls_refusals_are_classified() {
+        use rustls::{AlertDescription, PeerIncompatible};
+
+        let io = |error: rustls::Error| std::io::Error::new(std::io::ErrorKind::InvalidData, error);
+        let classify = |error: rustls::Error, hybrid_only: bool| {
+            HttpsError::classify_tls_error(io(error), "relay.invalid", "relay", hybrid_only)
+        };
+        // Every case is named by a fixed label: no message below prints an error (a
+        // certificate error included) or a classified message.
+        let alerts = [
+            ("handshake failure", AlertDescription::HandshakeFailure),
+            ("protocol version", AlertDescription::ProtocolVersion),
+            (
+                "insufficient security",
+                AlertDescription::InsufficientSecurity,
+            ),
+        ]
+        .map(|(label, alert)| (label, rustls::Error::AlertReceived(alert)));
+        let refusals = [
+            ("no common group", PeerIncompatible::NoKxGroupsInCommon),
+            (
+                "no TLS 1.2 or 1.3",
+                PeerIncompatible::ServerDoesNotSupportTls12Or13,
+            ),
+            (
+                "version disabled",
+                PeerIncompatible::ServerTlsVersionIsDisabledByOurConfig,
+            ),
+        ]
+        .map(|(label, refusal)| (label, rustls::Error::PeerIncompatible(refusal)));
+        let kind = |error: &HttpsError| match error {
+            HttpsError::Other(_) => "Other",
+            HttpsError::Configuration(_) => "Configuration",
+            _ => "another kind",
+        };
+        for (label, error) in alerts.iter().chain(refusals.iter()) {
+            let classified = classify(error.clone(), true);
+            assert_eq!(kind(&classified), "Other", "{label}, hybrid-only");
+            assert!(
+                classified.into_message().ends_with(HYBRID_ONLY_HINT),
+                "{label}, hybrid-only: no hint"
+            );
+        }
+        for (label, error) in &alerts {
+            let classified = classify(error.clone(), false);
+            assert_eq!(kind(&classified), "Other", "{label}");
+            assert!(
+                !classified.into_message().contains(HYBRID_ONLY_HINT),
+                "{label}: hint"
+            );
+        }
+        for (label, error) in &refusals {
+            let classified = classify(error.clone(), false);
+            assert_eq!(kind(&classified), "Configuration", "{label}");
+            assert!(
+                !classified.into_message().contains(HYBRID_ONLY_HINT),
+                "{label}: hint"
+            );
+        }
+        for (label, error) in [
+            (
+                "unknown issuer",
+                rustls::Error::InvalidCertificate(rustls::CertificateError::UnknownIssuer),
+            ),
+            (
+                "no common signature scheme",
+                rustls::Error::PeerIncompatible(PeerIncompatible::NoSignatureSchemesInCommon),
+            ),
+        ] {
+            let classified = classify(error, true);
+            assert_eq!(kind(&classified), "Configuration", "{label}, hybrid-only");
+            assert!(
+                !classified.into_message().contains(HYBRID_ONLY_HINT),
+                "{label}, hybrid-only: hint"
+            );
+        }
+        let eof = std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "TLS peer closed");
+        assert!(matches!(
+            HttpsError::classify_tls_error(eof, "relay.invalid", "relay", true),
+            HttpsError::Other(_)
+        ));
+    }
+
+    /// The key exchange groups of the handshakes a [`loopback_https_server`] saw (`None` for one
+    /// it refused).
+    type SeenHandshakes = Arc<std::sync::Mutex<Vec<Option<rustls::NamedGroup>>>>;
+
+    /// A loopback HTTPS server (fixture certificate for `localhost`, TLS 1.3, ALPN h2) on
+    /// `provider` that answers each request with `handler`. Returns its port and the handshakes
+    /// it saw.
+    async fn loopback_https_server<H, Fut>(
+        provider: rustls::crypto::CryptoProvider,
+        handler: H,
+    ) -> (u16, SeenHandshakes)
+    where
+        H: Fn(Request<Incoming>) -> Fut + Clone + Send + Sync + 'static,
+        Fut: Future<Output = Response<BoxBody<Bytes, Infallible>>> + Send + 'static,
+    {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind HTTPS");
+        let port = listener.local_addr().expect("HTTPS address").port();
+        let acceptor = loopback_tls_acceptor_with(&rustls::version::TLS13, provider);
+        let seen = SeenHandshakes::default();
+        let handshakes = seen.clone();
+        tokio::spawn(async move {
+            while let Ok((tcp, _)) = listener.accept().await {
+                let (acceptor, seen, handler) = (acceptor.clone(), seen.clone(), handler.clone());
+                tokio::spawn(async move {
+                    let Ok(tls) = acceptor.accept(tcp).await else {
+                        seen.lock().unwrap().push(None);
+                        return;
+                    };
+                    let group = tls
+                        .get_ref()
+                        .1
+                        .negotiated_key_exchange_group()
+                        .map(|group| group.name());
+                    seen.lock().unwrap().push(group);
+                    let service = hyper::service::service_fn(move |request| {
+                        let answer = handler(request);
+                        async move { Ok::<_, Infallible>(answer.await) }
+                    });
+                    let _ = hyper::server::conn::http2::Builder::new(TokioExecutor::new())
+                        .serve_connection(TokioIo::new(tls), service)
+                        .await;
+                });
+            }
+        });
+        (port, handshakes)
+    }
+
+    /// The handshakes `seen` saw once there are `n` (the server records a refused one after the
+    /// client has given up).
+    async fn handshakes_seen(seen: &SeenHandshakes, n: usize) -> Vec<Option<rustls::NamedGroup>> {
+        for _ in 0..200 {
+            let handshakes = seen.lock().unwrap().clone();
+            if handshakes.len() >= n {
+                return handshakes;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        seen.lock().unwrap().clone()
+    }
+
+    /// A server with X25519 alone: classical only.
+    fn classical_provider() -> rustls::crypto::CryptoProvider {
+        provider_with_groups(vec![rustls::crypto::aws_lc_rs::kx_group::X25519])
+    }
+
+    /// Through the real entry points, over TLS, against one classical server that is both the
+    /// client's relay and a DNS-over-HTTPS resolver: the DNS query (`fetch_dns_key_config`)
+    /// completes its handshake on X25519 and leaves that connection pooled; a relay POST
+    /// (`round_trip`) and a key configuration fetch (`fetch_signed_keys_via`) to the same
+    /// host and port then take no pooled connection, make new handshakes that the server refuses,
+    /// and fail with the hint; a warm-up to the relay records `TransportUnavailable`, as for a
+    /// relay that cannot be reached.
+    #[tokio::test]
+    async fn classical_relays_are_refused_through_the_entry_points() {
+        use crate::transport_health::{HealthOutcome, HealthStage};
+
+        tokio::time::timeout(Duration::from_secs(20), async {
+            let (port, seen) = loopback_https_server(classical_provider(), |_| async {
+                bare_answer(StatusCode::NOT_FOUND)
+            })
+            .await;
+            let relay_url = format!("https://localhost:{port}/relay");
+            let networks = testnet_with_relays(std::slice::from_ref(&relay_url));
+            let mut client = list_client(&networks, SLIPSTREAM_HTTP);
+            trust_fixture_ca(&mut client);
+            cache_fixture_key(&client).await;
+
+            let resolver = format!("https://localhost:{port}/dns-query");
+            let error = client
+                .fetch_dns_key_config(&resolver, None)
+                .await
+                .expect_err("an HTTP 404");
+            assert!(error.contains("404"), "{error}");
+            assert_eq!(
+                handshakes_seen(&seen, 1).await,
+                [Some(rustls::NamedGroup::X25519)]
+            );
+            let resolver = parse_https(&resolver).expect("resolver target");
+            {
+                let pool = client.h2_pool.lock().await;
+                assert!(pool.contains_key(&pool_key(&resolver, HttpsPeer::DnsResolver)));
+                assert!(!pool.contains_key(&pool_key(&resolver, HttpsPeer::Relay)));
+            }
+
+            let error = client
+                .round_trip(&test_request(), None, || {})
+                .await
+                .expect_err("relay POST refused")
+                .into_message();
+            assert!(error.contains(HYBRID_ONLY_HINT), "{error}");
+
+            let signed = parse_https(&format!("https://localhost:{port}/ohttp-configs/signed"))
+                .expect("signed config target");
+            let error = client
+                .fetch_signed_keys_via(&signed, &client.pause_key(&relay_url), None)
+                .await
+                .expect_err("key configuration fetch refused")
+                .into_message();
+            assert!(error.contains(HYBRID_ONLY_HINT), "{error}");
+            let handshakes = handshakes_seen(&seen, 3).await;
+            assert!(
+                handshakes.len() >= 3 && handshakes[1..].iter().all(Option::is_none),
+                "{handshakes:?}"
+            );
+
+            let client = Arc::new(client);
+            let subscription = health_subscription(&client);
+            assert!(
+                OhttpConnector {
+                    client,
+                    health: None
+                }
+                .warm_up_typed()
+                .await
+                .is_err()
+            );
+            assert!(
+                subscription
+                    .snapshot()
+                    .observations
+                    .iter()
+                    .any(|o| o.outcome == HealthOutcome::TransportUnavailable
+                        && o.stage == HealthStage::Connection)
+            );
+        })
+        .await
+        .expect("entry point deadline");
+    }
+
+    /// A relay list over TLS with one classical relay and one hybrid relay: a request drawn to
+    /// the classical one (the first relay, or one of `other_relays`) is refused there before
+    /// anything is sent, reported as that relay's failure, and moves to the hybrid relay, which
+    /// answers it on X25519MLKEM768.
+    #[tokio::test]
+    async fn a_classical_relay_hands_the_request_to_a_hybrid_one() {
+        tokio::time::timeout(Duration::from_secs(20), async {
+            for classical_first in [true, false] {
+                let (classical_port, classical_seen) =
+                    loopback_https_server(classical_provider(), |_| async {
+                        bare_answer(StatusCode::INTERNAL_SERVER_ERROR)
+                    })
+                    .await;
+                let posts = Arc::new(AtomicUsize::new(0));
+                let (hybrid_port, hybrid_seen) =
+                    loopback_https_server(crate::tls::crypto_provider(), {
+                        let posts = posts.clone();
+                        move |request: Request<Incoming>| {
+                            posts.fetch_add(1, Ordering::SeqCst);
+                            async move {
+                                let request =
+                                    request.into_body().collect().await.unwrap().to_bytes();
+                                sealed_ok(&request)
+                            }
+                        }
+                    })
+                    .await;
+                let classical = format!("https://localhost:{classical_port}/relay");
+                let hybrid = format!("https://localhost:{hybrid_port}/relay");
+                let relays = if classical_first {
+                    vec![classical.clone(), hybrid.clone()]
+                } else {
+                    vec![hybrid.clone(), classical.clone()]
+                };
+                let networks = testnet_with_relays(&relays);
+                let mut client = list_client(&networks, SLIPSTREAM_HTTP);
+                trust_fixture_ca(&mut client);
+                cache_fixture_key(&client).await;
+                // The hybrid relay held out: every draw is the classical one.
+                RelaySelector::global().note_failure(&hybrid);
+                let response = client
+                    .round_trip(&test_request(), None, || {})
+                    .await
+                    .unwrap_or_else(|e| panic!("first={classical_first}: {}", e.into_message()));
+                assert_eq!(response.status, 200, "first={classical_first}");
+                assert_eq!(posts.load(Ordering::SeqCst), 1, "first={classical_first}");
+                let (classical_reports, _) = reports_and_choices_of(&classical);
+                assert!(
+                    classical_reports.iter().any(|(kind, _)| *kind == "failure"),
+                    "first={classical_first}: {classical_reports:?}"
+                );
+                let (hybrid_reports, _) = reports_and_choices_of(&hybrid);
+                assert!(
+                    hybrid_reports.iter().any(|(kind, _)| *kind == "success"),
+                    "first={classical_first}: {hybrid_reports:?}"
+                );
+                let refused = handshakes_seen(&classical_seen, 1).await;
+                assert!(
+                    !refused.is_empty() && refused.iter().all(Option::is_none),
+                    "first={classical_first}: {refused:?}"
+                );
+                let accepted = handshakes_seen(&hybrid_seen, 1).await;
+                assert!(
+                    !accepted.is_empty()
+                        && accepted
+                            .iter()
+                            .all(|group| *group == Some(rustls::NamedGroup::X25519MLKEM768)),
+                    "first={classical_first}: {accepted:?}"
+                );
+            }
+        })
+        .await
+        .expect("relay list deadline");
+    }
+
+    /// A relay connection that completes on anything but TLS 1.3 with X25519MLKEM768 (here: a
+    /// classical configuration put in place of the relay's) is refused after the handshake, in
+    /// release builds too, and dropped unused.
+    #[tokio::test]
+    async fn a_relay_connection_off_the_hybrid_group_is_refused() {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let (port, seen) = loopback_https_server(classical_provider(), |_| async {
+                bare_answer(StatusCode::NOT_FOUND)
+            })
+            .await;
+            let mut client = OhttpClient::new(
+                &example_networks(),
+                "tls-kx.example",
+                &format!("https://localhost:{port}/relay"),
+                Dialer::Direct,
+                None,
+                SLIPSTREAM_HTTP,
+            )
+            .expect("OHTTP client");
+            trust_fixture_ca(&mut client);
+            // The resolvers' configuration: X25519 offered, which the server takes.
+            client.relay_tls = Ok(Arc::clone(&client.dns_resolver_tls));
+            let target = parse_https(&format!("https://localhost:{port}/relay")).expect("target");
+            let error = client
+                .tls_connect(&target, HttpsPeer::Relay)
+                .await
+                .err()
+                .expect("refused after the handshake");
+            assert!(matches!(error, HttpsError::Configuration(_)), "{error:?}");
+            let message = error.into_message();
+            assert!(
+                message.starts_with("tls relay: negotiated ")
+                    && message.ends_with("not TLS 1.3 with X25519MLKEM768"),
+                "{message}"
+            );
+            assert_eq!(
+                handshakes_seen(&seen, 1).await,
+                [Some(rustls::NamedGroup::X25519)]
+            );
+        })
+        .await
+        .expect("relay group check deadline");
+    }
+
+    /// A loopback server that closes every connection it accepts before any TLS: a relay that
+    /// resets the connection.
+    async fn loopback_reset_server() -> u16 {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind reset");
+        let port = listener.local_addr().expect("reset address").port();
+        tokio::spawn(async move {
+            while let Ok((tcp, _)) = listener.accept().await {
+                drop(tcp);
+            }
+        });
+        port
+    }
+
+    /// A relay that refuses the hybrid-only handshake counts exactly as a relay that resets the
+    /// connection: on the relay post path (the failure reported for the relay, the request
+    /// moved to the next relay, no pause), on the key configuration path (a transport error, the
+    /// same health state, no pause) and in health (the same warm-up observations). An
+    /// unauthenticated refusal cannot make an unreachable relay look like a configuration fault.
+    #[tokio::test]
+    async fn a_refused_relay_counts_as_a_reset_one() {
+        use crate::transport_health::HealthStage;
+
+        tokio::time::timeout(Duration::from_secs(30), async {
+            let (refused_port, _) = loopback_https_server(classical_provider(), |_| async {
+                bare_answer(StatusCode::INTERNAL_SERVER_ERROR)
+            })
+            .await;
+            let reset_port = loopback_reset_server().await;
+            let mut states = Vec::new();
+            for (label, port) in [("refused", refused_port), ("reset", reset_port)] {
+                let relay = format!("https://localhost:{port}/relay");
+                let spare = format!("https://spare-{label}-{port}.invalid/relay");
+
+                // The relay post path, with a spare relay that answers (held out of the draw).
+                let networks = testnet_with_relays(&[relay.clone(), spare.clone()]);
+                let mut client = list_client(&networks, SLIPSTREAM_HTTP);
+                trust_fixture_ca(&mut client);
+                cache_fixture_key(&client).await;
+                serve_in_process_relay_at(
+                    &client,
+                    &spare,
+                    |request: Request<Incoming>| async move {
+                        let request = request.into_body().collect().await.unwrap().to_bytes();
+                        sealed_ok(&request)
+                    },
+                )
+                .await;
+                RelaySelector::global().note_failure(&spare);
+                let post = client
+                    .round_trip(&test_request(), None, || {})
+                    .await
+                    .map(|response| response.status)
+                    .map_err(|e| e.into_message());
+                let reports: Vec<&'static str> = reports_and_choices_of(&relay)
+                    .0
+                    .into_iter()
+                    .map(|(kind, _)| kind)
+                    .collect();
+                let post_paused = RelayBackoff::global()
+                    .remaining(&client.pause_key(&relay))
+                    .is_some();
+
+                // The key configuration path.
+                let health = RequestHealth::new(&client);
+                health.boundary(HealthStage::KeyConfiguration);
+                let signed = parse_https(&format!("https://localhost:{port}/ohttp-configs/signed"))
+                    .expect("signed config target");
+                let key = client
+                    .fetch_signed_keys_via(&signed, &client.pause_key(&relay), Some(&health))
+                    .await;
+                let key_transport = matches!(key, Err(RoundTripError::Transport(_)));
+                let key_health = *health.state.lock().unwrap();
+                let key_paused = RelayBackoff::global()
+                    .remaining(&client.pause_key(&relay))
+                    .is_some();
+
+                // Health: a warm-up of a client of this relay alone.
+                let single_networks = testnet_with_relays(std::slice::from_ref(&relay));
+                let mut single = list_client(&single_networks, SLIPSTREAM_HTTP);
+                trust_fixture_ca(&mut single);
+                cache_fixture_key(&single).await;
+                let single = Arc::new(single);
+                let subscription = health_subscription(&single);
+                let warmed = OhttpConnector {
+                    client: single,
+                    health: None,
+                }
+                .warm_up_typed()
+                .await
+                .is_ok();
+                let observed: Vec<_> = subscription
+                    .snapshot()
+                    .observations
+                    .iter()
+                    .filter(|o| !o.historical)
+                    .map(|o| (o.outcome, o.stage))
+                    .collect();
+                states.push((
+                    label,
+                    post,
+                    reports,
+                    post_paused,
+                    key_transport,
+                    key_health,
+                    key_paused,
+                    warmed,
+                    observed,
+                ));
+            }
+            let (refused, reset) = (&states[0], &states[1]);
+            assert_eq!(refused.1, Ok(200), "{refused:?}");
+            assert_eq!(refused.2, ["failure"], "{refused:?}");
+            assert!(refused.4, "{refused:?}");
+            assert!(!refused.8.is_empty(), "{refused:?}");
+            assert_eq!(
+                (
+                    &refused.1, &refused.2, refused.3, refused.4, refused.5, refused.6, refused.7,
+                    &refused.8
+                ),
+                (
+                    &reset.1, &reset.2, reset.3, reset.4, reset.5, reset.6, reset.7, &reset.8
+                ),
+                "refused {refused:?} reset {reset:?}"
+            );
+        })
+        .await
+        .expect("parity deadline");
+    }
+
+    /// The streaming request entry point (`round_trip_stream`) to a classical relay: refused
+    /// with the hint, and the relay serves no request.
+    #[tokio::test]
+    async fn a_classical_relay_refuses_the_streaming_entry_point() {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let served = Arc::new(AtomicUsize::new(0));
+            let (port, seen) = loopback_https_server(classical_provider(), {
+                let served = served.clone();
+                move |_| {
+                    served.fetch_add(1, Ordering::SeqCst);
+                    async { bare_answer(StatusCode::INTERNAL_SERVER_ERROR) }
+                }
+            })
+            .await;
+            let relay = format!("https://localhost:{port}/relay");
+            let networks = testnet_with_relays(std::slice::from_ref(&relay));
+            let mut client = list_client(&networks, SLIPSTREAM_HTTP);
+            trust_fixture_ca(&mut client);
+            cache_fixture_key(&client).await;
+            let error = client
+                .round_trip_stream(test_request(), || {})
+                .await
+                .err()
+                .expect("refused")
+                .into_message();
+            assert!(error.contains(HYBRID_ONLY_HINT), "{error}");
+            assert_eq!(served.load(Ordering::SeqCst), 0);
+            let refused = handshakes_seen(&seen, 1).await;
+            assert!(
+                !refused.is_empty() && refused.iter().all(Option::is_none),
+                "{refused:?}"
+            );
+        })
+        .await
+        .expect("streaming deadline");
+    }
+
+    /// `key_config` end to end with a classical relay: the relay fetch is refused, the DNS
+    /// fallback asks every resolver (in process here), and the error returned is the relay's,
+    /// with the hint.
+    #[tokio::test]
+    async fn a_classical_relay_key_fetch_falls_back_to_dns() {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let (port, seen) = loopback_https_server(classical_provider(), |_| async {
+                bare_answer(StatusCode::INTERNAL_SERVER_ERROR)
+            })
+            .await;
+            let relay = format!("https://localhost:{port}/relay");
+            let networks = testnet_with_relays(std::slice::from_ref(&relay));
+            let mut client = list_client(&networks, SLIPSTREAM_HTTP);
+            trust_fixture_ca(&mut client);
+            let dns_queries = refuse_dns_queries(&client).await;
+            let error = client
+                .key_config(false)
+                .await
+                .expect_err("no key configuration")
+                .into_message();
+            assert!(error.contains(HYBRID_ONLY_HINT), "{error}");
+            assert_eq!(dns_queries.load(Ordering::SeqCst), DOH_RESOLVERS.len());
+            let refused = handshakes_seen(&seen, 1).await;
+            assert!(
+                !refused.is_empty() && refused.iter().all(Option::is_none),
+                "{refused:?}"
+            );
+        })
+        .await
+        .expect("key fallback deadline");
     }
 
     /// Privacy: Tor-dialer clients are NEVER cached. A cached Direct client must not be returned
@@ -11010,7 +11873,11 @@ pub(crate) mod tests {
             .await;
             let key = format!("{}:{}", target.host, target.port);
             let sender = peer.h2_pool.lock().await.remove(&key).unwrap();
-            client.h2_pool.lock().await.insert(key, sender);
+            client
+                .h2_pool
+                .lock()
+                .await
+                .insert(pool_key(&target, HttpsPeer::DnsResolver), sender);
         }
         requests
     }
@@ -12445,7 +13312,11 @@ pub(crate) mod tests {
             .await;
             let key = format!("{}:{}", target.host, target.port);
             let sender = peer.h2_pool.lock().await.remove(&key).unwrap();
-            client.h2_pool.lock().await.insert(key, sender);
+            client
+                .h2_pool
+                .lock()
+                .await
+                .insert(pool_key(&target, HttpsPeer::DnsResolver), sender);
         }
         (client, calls)
     }
@@ -12851,12 +13722,21 @@ pub(crate) mod tests {
         )
         .expect("client");
         *client.key_config.lock().await = Some(CachedKey::classic(test_key(), 0));
-        let refuse = |_req: Request<Incoming>| async {
-            let mut answer = Response::new(Full::new(Bytes::new()).boxed());
-            *answer.status_mut() = StatusCode::SERVICE_UNAVAILABLE;
-            answer
+        // Each refusal counts its peer: the relay (a relay fetch, pooled as a relay) and the
+        // resolvers (DNS fallback queries, pooled as resolvers).
+        let refuse_counted = |hits: Arc<AtomicUsize>| {
+            move |_req: Request<Incoming>| {
+                hits.fetch_add(1, Ordering::SeqCst);
+                async {
+                    let mut answer = Response::new(Full::new(Bytes::new()).boxed());
+                    *answer.status_mut() = StatusCode::SERVICE_UNAVAILABLE;
+                    answer
+                }
+            }
         };
-        serve_in_process_relay(&client, refuse).await;
+        let relay_hits = Arc::new(AtomicUsize::new(0));
+        let dns_hits = Arc::new(AtomicUsize::new(0));
+        serve_in_process_relay(&client, refuse_counted(relay_hits.clone())).await;
         for resolver in DOH_RESOLVERS {
             let peer = OhttpClient::new(
                 &example_networks(),
@@ -12867,15 +13747,25 @@ pub(crate) mod tests {
                 SLIPSTREAM,
             )
             .expect("resolver client");
-            serve_in_process_relay(&peer, refuse).await;
+            serve_in_process_relay(&peer, refuse_counted(dns_hits.clone())).await;
             let key = format!("{}:{}", peer.relay.host, peer.relay.port);
             let sender = peer.h2_pool.lock().await.remove(&key).expect("pooled");
-            client.h2_pool.lock().await.insert(key, sender);
+            client
+                .h2_pool
+                .lock()
+                .await
+                .insert(pool_key(&peer.relay, HttpsPeer::DnsResolver), sender);
         }
         let _ = client
             .key_config(false)
             .await
             .expect_err("the fetch is refused");
+        assert!(relay_hits.load(Ordering::SeqCst) >= 1, "the relay is asked");
+        assert_eq!(
+            dns_hits.load(Ordering::SeqCst),
+            DOH_RESOLVERS.len(),
+            "every resolver is asked"
+        );
         assert_eq!(log_host(&example_networks(), gateway), "ohttp-gateway");
 
         let logs = lines.text();
@@ -12919,10 +13809,18 @@ pub(crate) mod tests {
             SLIPSTREAM,
         )
         .expect("client");
-        let refuse = |_req: Request<Incoming>| async {
-            let mut answer = Response::new(Full::new(Bytes::new()).boxed());
-            *answer.status_mut() = StatusCode::SERVICE_UNAVAILABLE;
-            answer
+        // The DNS fallback queries go to these in-process resolvers, pooled as resolvers.
+        let dns_hits = Arc::new(AtomicUsize::new(0));
+        let refuse = {
+            let dns_hits = dns_hits.clone();
+            move |_req: Request<Incoming>| {
+                dns_hits.fetch_add(1, Ordering::SeqCst);
+                async {
+                    let mut answer = Response::new(Full::new(Bytes::new()).boxed());
+                    *answer.status_mut() = StatusCode::SERVICE_UNAVAILABLE;
+                    answer
+                }
+            }
         };
         for resolver in DOH_RESOLVERS {
             let peer = OhttpClient::new(
@@ -12934,10 +13832,14 @@ pub(crate) mod tests {
                 SLIPSTREAM,
             )
             .expect("resolver client");
-            serve_in_process_relay(&peer, refuse).await;
+            serve_in_process_relay(&peer, refuse.clone()).await;
             let key = format!("{}:{}", peer.relay.host, peer.relay.port);
             let sender = peer.h2_pool.lock().await.remove(&key).expect("pooled");
-            client.h2_pool.lock().await.insert(key, sender);
+            client
+                .h2_pool
+                .lock()
+                .await
+                .insert(pool_key(&peer.relay, HttpsPeer::DnsResolver), sender);
         }
         let err = client
             .key_config(false)
@@ -12945,6 +13847,11 @@ pub(crate) mod tests {
             .expect_err("the relay is unreachable")
             .into_message();
         assert!(err.starts_with("connect relay: "), "{err}");
+        assert_eq!(
+            dns_hits.load(Ordering::SeqCst),
+            DOH_RESOLVERS.len(),
+            "every resolver is asked"
+        );
         assert!(
             !err.contains(relay_host),
             "the error carries the relay host"
@@ -15113,7 +16020,11 @@ pub(crate) mod tests {
             .await;
             let key = format!("{}:{}", target.host, target.port);
             let sender = peer.h2_pool.lock().await.remove(&key).unwrap();
-            client.h2_pool.lock().await.insert(key, sender);
+            client
+                .h2_pool
+                .lock()
+                .await
+                .insert(pool_key(&target, HttpsPeer::DnsResolver), sender);
         }
         queries
     }
@@ -15682,7 +16593,7 @@ pub(crate) mod tests {
             let (records, asked) = (records.clone(), asked.clone());
             serve_in_process_peer(
                 &client,
-                format!("{}:{}", resolver.host, resolver.port),
+                pool_key(&resolver, HttpsPeer::DnsResolver),
                 move |req: Request<Incoming>| {
                     let name = req
                         .uri()
