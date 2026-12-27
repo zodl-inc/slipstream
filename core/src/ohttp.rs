@@ -3002,7 +3002,7 @@ struct OhttpClient {
     /// TLS of the connections to DNS-over-HTTPS resolvers ([`HttpsPeer::DnsResolver`]):
     /// Slipstream's provider, hybrid post-quantum key exchange first with the classical
     /// fallback. Read only through [`Self::tls_config_for`].
-    tls: Arc<rustls::ClientConfig>,
+    dns_resolver_tls: Arc<rustls::ClientConfig>,
     /// TLS of the connections to the relays ([`HttpsPeer::Relay`]): TLS 1.3 with the hybrid
     /// post-quantum key exchange X25519MLKEM768 only ([`crate::tls::relay_crypto_provider`]).
     /// An error when this build's provider lacks that group: relay connections then fail with
@@ -3176,7 +3176,7 @@ impl OhttpClient {
             ohttp_tls_config(provider, crate::tls::RELAY_TLS_VERSIONS, Arc::clone(&roots))
                 .map(Arc::new)
         });
-        let tls = ohttp_tls_config(
+        let dns_resolver_tls = ohttp_tls_config(
             crate::tls::crypto_provider(),
             rustls::DEFAULT_VERSIONS,
             roots,
@@ -3215,7 +3215,7 @@ impl OhttpClient {
                 .ok()
                 .filter(|network| networks.get(*network).is_some())
                 .and_then(envelope_v2::installation),
-            tls: Arc::new(tls),
+            dns_resolver_tls: Arc::new(dns_resolver_tls),
             relay_tls,
             dialer,
             h2_pool: Arc::new(Mutex::new(HashMap::new())),
@@ -3248,6 +3248,17 @@ impl OhttpClient {
             .connect(server_name, io)
             .await
             .map_err(|e| HttpsError::classify_tls_error(e, &target.host, label, hybrid_only))?;
+        // The relay configuration offers no other group, so a relay connection is on it.
+        debug_assert!(
+            !hybrid_only
+                || tls
+                    .get_ref()
+                    .1
+                    .negotiated_key_exchange_group()
+                    .map(|g| g.name())
+                    == Some(rustls::NamedGroup::X25519MLKEM768),
+            "a relay connection off X25519MLKEM768"
+        );
         tracing::debug!(
             key_exchange = ?tls.get_ref().1.negotiated_key_exchange_group().map(|g| g.name()),
             "OHTTP TLS established"
@@ -4649,7 +4660,7 @@ impl OhttpClient {
                 .relay_tls
                 .clone()
                 .map_err(|e| HttpsError::Configuration(format!("tls relay: {e}"))),
-            HttpsPeer::DnsResolver => Ok(Arc::clone(&self.tls)),
+            HttpsPeer::DnsResolver => Ok(Arc::clone(&self.dns_resolver_tls)),
         }
     }
 
@@ -10611,6 +10622,10 @@ pub(crate) mod tests {
         .expect("loopback TLS regression deadline");
     }
 
+    /// Both TLS configurations of the OHTTP client (a relay's and a resolver's) refuse a
+    /// certificate of an untrusted CA and one whose name does not match, against a server that
+    /// offers X25519MLKEM768 (so the relay's handshake reaches the certificate check). The
+    /// error is a configuration error that does not blame the key exchange.
     #[tokio::test]
     async fn ohttp_tls_rejects_untrusted_certificates_and_wrong_hostnames() {
         use tokio::net::TcpListener;
@@ -10618,9 +10633,10 @@ pub(crate) mod tests {
         tokio::time::timeout(Duration::from_secs(10), async {
             let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind TLS");
             let port = listener.local_addr().expect("TLS address").port();
+            // Slipstream's provider: X25519MLKEM768 first.
             let acceptor = loopback_tls_acceptor(&rustls::version::TLS13);
             let server = tokio::spawn(async move {
-                for _ in 0..2 {
+                for _ in 0..4 {
                     let (tcp, _) = listener.accept().await.expect("accept TLS TCP");
                     assert!(
                         acceptor.accept(tcp).await.is_err(),
@@ -10637,31 +10653,37 @@ pub(crate) mod tests {
                 SLIPSTREAM_HTTP,
             )
             .expect("OHTTP client");
+            let refused = |error: HttpsError, case: &str| {
+                assert!(
+                    matches!(error, HttpsError::Configuration(_)),
+                    "{case}: {error:?}"
+                );
+                let message = error.into_message();
+                assert!(message.contains("certificate"), "{case}: {message}");
+                assert!(!message.contains(HYBRID_ONLY_HINT), "{case}: {message}");
+            };
+            let peers = [HttpsPeer::Relay, HttpsPeer::DnsResolver];
+            // The webpki roots only: the fixture CA is not trusted.
             let target = parse_https(&format!("https://localhost:{port}/relay")).expect("target");
-            let error = client
-                .tls_connect(&target, HttpsPeer::Relay)
-                .await
-                .err()
-                .expect("untrusted CA rejected");
-            assert!(
-                matches!(error, HttpsError::Configuration(_)),
-                "{}",
-                error.into_message()
-            );
-
+            for peer in peers {
+                let error = client
+                    .tls_connect(&target, peer)
+                    .await
+                    .err()
+                    .expect("untrusted CA rejected");
+                refused(error, &format!("{peer:?} untrusted CA"));
+            }
             trust_fixture_ca(&mut client);
             // The fixture is trusted, but its SAN authorizes localhost, not the loopback IP.
             let target = parse_https(&format!("https://127.0.0.1:{port}/relay")).expect("target");
-            let error = client
-                .tls_connect(&target, HttpsPeer::DnsResolver)
-                .await
-                .err()
-                .expect("wrong hostname rejected");
-            assert!(
-                matches!(error, HttpsError::Configuration(_)),
-                "{}",
-                error.into_message()
-            );
+            for peer in peers {
+                let error = client
+                    .tls_connect(&target, peer)
+                    .await
+                    .err()
+                    .expect("wrong hostname rejected");
+                refused(error, &format!("{peer:?} wrong hostname"));
+            }
             server.await.expect("TLS rejection server");
         })
         .await
@@ -10752,7 +10774,7 @@ pub(crate) mod tests {
     /// Makes both TLS configurations of `client` trust the fixture CA (normal certificate,
     /// signature and hostname checks).
     fn trust_fixture_ca(client: &mut OhttpClient) {
-        client.tls = Arc::new(trust_loopback_tls_ca(&client.tls));
+        client.dns_resolver_tls = Arc::new(trust_loopback_tls_ca(&client.dns_resolver_tls));
         let relay = Arc::new(trust_loopback_tls_ca(
             client.relay_tls.as_ref().expect("relay TLS"),
         ));
@@ -11099,11 +11121,12 @@ pub(crate) mod tests {
         provider_with_groups(vec![rustls::crypto::aws_lc_rs::kx_group::X25519])
     }
 
-    /// Through the real entry points, over TLS: a relay POST (`round_trip`) and a key
-    /// configuration fetch (`fetch_signed_keys_via`) to a classical relay are refused with the
-    /// hint and complete no handshake; a warm-up to it records `ConfigurationFailure`. A
-    /// DNS-over-HTTPS query (`fetch_dns_key_config`) to the same classical server completes its
-    /// handshake on X25519.
+    /// Through the real entry points, over TLS, against one classical server that is both the
+    /// client's relay and a DNS-over-HTTPS resolver: the DNS query (`fetch_dns_key_config`)
+    /// completes its handshake on X25519 and leaves that connection pooled; a relay POST
+    /// (`round_trip`) and a key configuration fetch (`fetch_signed_keys_via`) to the same
+    /// host and port then take no pooled connection, make new handshakes that the server refuses,
+    /// and fail with the hint; a warm-up to the relay records `ConfigurationFailure`.
     #[tokio::test]
     async fn classical_relays_are_refused_through_the_entry_points() {
         use crate::transport_health::{HealthOutcome, HealthStage};
@@ -11118,6 +11141,23 @@ pub(crate) mod tests {
             let mut client = list_client(&networks, SLIPSTREAM_HTTP);
             trust_fixture_ca(&mut client);
             cache_fixture_key(&client).await;
+
+            let resolver = format!("https://localhost:{port}/dns-query");
+            let error = client
+                .fetch_dns_key_config(&resolver, None)
+                .await
+                .expect_err("an HTTP 404");
+            assert!(error.contains("404"), "{error}");
+            assert_eq!(
+                handshakes_seen(&seen, 1).await,
+                [Some(rustls::NamedGroup::X25519)]
+            );
+            let resolver = parse_https(&resolver).expect("resolver target");
+            {
+                let pool = client.h2_pool.lock().await;
+                assert!(pool.contains_key(&pool_key(&resolver, HttpsPeer::DnsResolver)));
+                assert!(!pool.contains_key(&pool_key(&resolver, HttpsPeer::Relay)));
+            }
 
             let error = client
                 .round_trip(&test_request(), None, || {})
@@ -11134,18 +11174,9 @@ pub(crate) mod tests {
                 .expect_err("key configuration fetch refused")
                 .into_message();
             assert!(error.contains(HYBRID_ONLY_HINT), "{error}");
-            let refused = handshakes_seen(&seen, 2).await;
-            assert!(refused.iter().all(Option::is_none), "{refused:?}");
-
-            let error = client
-                .fetch_dns_key_config(&format!("https://localhost:{port}/dns-query"), None)
-                .await
-                .expect_err("an HTTP 404");
-            assert!(error.contains("404"), "{error}");
-            let handshakes = handshakes_seen(&seen, refused.len() + 1).await;
-            assert_eq!(
-                handshakes[refused.len()..],
-                [Some(rustls::NamedGroup::X25519)],
+            let handshakes = handshakes_seen(&seen, 3).await;
+            assert!(
+                handshakes.len() >= 3 && handshakes[1..].iter().all(Option::is_none),
                 "{handshakes:?}"
             );
 
@@ -13406,12 +13437,21 @@ pub(crate) mod tests {
         )
         .expect("client");
         *client.key_config.lock().await = Some(CachedKey::classic(test_key(), 0));
-        let refuse = |_req: Request<Incoming>| async {
-            let mut answer = Response::new(Full::new(Bytes::new()).boxed());
-            *answer.status_mut() = StatusCode::SERVICE_UNAVAILABLE;
-            answer
+        // Each refusal counts its peer: the relay (a relay fetch, pooled as a relay) and the
+        // resolvers (DNS fallback queries, pooled as resolvers).
+        let refuse_counted = |hits: Arc<AtomicUsize>| {
+            move |_req: Request<Incoming>| {
+                hits.fetch_add(1, Ordering::SeqCst);
+                async {
+                    let mut answer = Response::new(Full::new(Bytes::new()).boxed());
+                    *answer.status_mut() = StatusCode::SERVICE_UNAVAILABLE;
+                    answer
+                }
+            }
         };
-        serve_in_process_relay(&client, refuse).await;
+        let relay_hits = Arc::new(AtomicUsize::new(0));
+        let dns_hits = Arc::new(AtomicUsize::new(0));
+        serve_in_process_relay(&client, refuse_counted(relay_hits.clone())).await;
         for resolver in DOH_RESOLVERS {
             let peer = OhttpClient::new(
                 &example_networks(),
@@ -13422,7 +13462,7 @@ pub(crate) mod tests {
                 SLIPSTREAM,
             )
             .expect("resolver client");
-            serve_in_process_relay(&peer, refuse).await;
+            serve_in_process_relay(&peer, refuse_counted(dns_hits.clone())).await;
             let key = format!("{}:{}", peer.relay.host, peer.relay.port);
             let sender = peer.h2_pool.lock().await.remove(&key).expect("pooled");
             client
@@ -13435,6 +13475,12 @@ pub(crate) mod tests {
             .key_config(false)
             .await
             .expect_err("the fetch is refused");
+        assert!(relay_hits.load(Ordering::SeqCst) >= 1, "the relay is asked");
+        assert_eq!(
+            dns_hits.load(Ordering::SeqCst),
+            DOH_RESOLVERS.len(),
+            "every resolver is asked"
+        );
         assert_eq!(log_host(&example_networks(), gateway), "ohttp-gateway");
 
         let logs = lines.text();
@@ -13478,10 +13524,18 @@ pub(crate) mod tests {
             SLIPSTREAM,
         )
         .expect("client");
-        let refuse = |_req: Request<Incoming>| async {
-            let mut answer = Response::new(Full::new(Bytes::new()).boxed());
-            *answer.status_mut() = StatusCode::SERVICE_UNAVAILABLE;
-            answer
+        // The DNS fallback queries go to these in-process resolvers, pooled as resolvers.
+        let dns_hits = Arc::new(AtomicUsize::new(0));
+        let refuse = {
+            let dns_hits = dns_hits.clone();
+            move |_req: Request<Incoming>| {
+                dns_hits.fetch_add(1, Ordering::SeqCst);
+                async {
+                    let mut answer = Response::new(Full::new(Bytes::new()).boxed());
+                    *answer.status_mut() = StatusCode::SERVICE_UNAVAILABLE;
+                    answer
+                }
+            }
         };
         for resolver in DOH_RESOLVERS {
             let peer = OhttpClient::new(
@@ -13493,7 +13547,7 @@ pub(crate) mod tests {
                 SLIPSTREAM,
             )
             .expect("resolver client");
-            serve_in_process_relay(&peer, refuse).await;
+            serve_in_process_relay(&peer, refuse.clone()).await;
             let key = format!("{}:{}", peer.relay.host, peer.relay.port);
             let sender = peer.h2_pool.lock().await.remove(&key).expect("pooled");
             client
@@ -13508,6 +13562,11 @@ pub(crate) mod tests {
             .expect_err("the relay is unreachable")
             .into_message();
         assert!(err.starts_with("connect relay: "), "{err}");
+        assert_eq!(
+            dns_hits.load(Ordering::SeqCst),
+            DOH_RESOLVERS.len(),
+            "every resolver is asked"
+        );
         assert!(
             !err.contains(relay_host),
             "the error carries the relay host"

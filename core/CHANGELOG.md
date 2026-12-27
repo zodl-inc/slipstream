@@ -147,7 +147,10 @@ workspace.
     the client finding no common version or group is a configuration error (`tls relay: ...`,
     naming the requirement as a possible cause) with a `ConfigurationFailure` health outcome; a
     request drawn to that relay moves to another relay of the list, as after a refused
-    certificate. A connection closed or reset without an alert stays a transport error.
+    certificate. A connection closed or reset without an alert stays a transport error. Such an
+    alert is not authenticated, so the refusal holds the relay out of the next choices exactly
+    as long as a transport failure does (the same failure report); only the health outcome
+    differs.
   - A build whose rustls provider has no X25519MLKEM768 (a FIPS build of rustls, for one) gets
     a client whose relay connections fail with "relay TLS requires the key exchange
     X25519MLKEM768, not available in this build"; its DNS fallback still works.
