@@ -135,6 +135,16 @@ workspace.
 
 ### Changed
 
+- The OHTTP client's TLS connections to its relays (relay requests and key configuration
+  fetches) are post-quantum only: TLS 1.3 with the hybrid key exchange X25519MLKEM768 as the
+  only group offered, with no classical fallback. A relay that does not negotiate it is refused
+  before anything is sent, with a configuration error (`tls relay: ...` naming the requirement)
+  and a `ConfigurationFailure` health outcome; a request drawn to it moves to another relay of
+  the list, as after a refused certificate. Cipher suites, ALPN, trust anchors, hostname checks
+  and the disabled resumption are unchanged. Every other TLS connection is unchanged: the OHTTP
+  client's DNS-over-HTTPS queries and lightwalletd gRPC (direct and over Tor) offer
+  X25519MLKEM768 first with the classical fallback, and the process-wide default provider
+  (`install_default_crypto_provider`, used by Arti for its TLS to Tor relays) is not changed.
 - The Tor client is built with congestion control (the `flowctl-cc` feature of `arti-client`,
   Tor proposal 324). It was compiled out, because `arti-client` is used without its default
   features, so every circuit had the fixed flow-control windows of 1000 cells. A circuit to an

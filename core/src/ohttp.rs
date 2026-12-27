@@ -1615,22 +1615,48 @@ impl HttpsError {
     }
 
     /// `label` names the peer; `target_host` is only redacted out of the inner error.
-    fn classify_tls_error(error: std::io::Error, target_host: &str, label: &str) -> Self {
-        let rejected = error
+    /// `hybrid_only`: the connection offered TLS 1.3 with X25519MLKEM768 only (a relay's); a
+    /// server that refuses that handshake is then a configuration failure, told as such.
+    fn classify_tls_error(
+        error: std::io::Error,
+        target_host: &str,
+        label: &str,
+        hybrid_only: bool,
+    ) -> Self {
+        let cause = error
             .get_ref()
-            .and_then(|cause| cause.downcast_ref::<rustls::Error>())
-            .is_some_and(|error| {
+            .and_then(|cause| cause.downcast_ref::<rustls::Error>());
+        let rejected = cause.is_some_and(|error| {
+            matches!(
+                error,
+                rustls::Error::InvalidCertificate(_)
+                    | rustls::Error::NoCertificatesPresented
+                    | rustls::Error::UnsupportedNameType
+                    | rustls::Error::PeerIncompatible(_)
+            )
+        });
+        // Without a common group or version the server answers with one of these alerts.
+        let hybrid_refused = hybrid_only
+            && cause.is_some_and(|error| {
                 matches!(
                     error,
-                    rustls::Error::InvalidCertificate(_)
-                        | rustls::Error::NoCertificatesPresented
-                        | rustls::Error::UnsupportedNameType
-                        | rustls::Error::PeerIncompatible(_)
+                    rustls::Error::PeerIncompatible(_)
+                        | rustls::Error::AlertReceived(
+                            rustls::AlertDescription::HandshakeFailure
+                                | rustls::AlertDescription::ProtocolVersion
+                                | rustls::AlertDescription::InsufficientSecurity
+                        )
                 )
             });
         tracing::debug!(host = target_host, err = %error, "ohttp: tls failed");
-        let message = format!("tls {label}: {}", redact_host(&error, target_host, label));
-        if rejected {
+        let mut message = format!("tls {label}: {}", redact_host(&error, target_host, label));
+        if hybrid_refused {
+            message.push_str(
+                " (the connection requires TLS 1.3 with the post-quantum key exchange \
+                 X25519MLKEM768, which the server did not accept)",
+            );
+        }
+        if rejected || hybrid_refused {
             Self::Configuration(message)
         } else {
             Self::Other(message)
@@ -2924,7 +2950,12 @@ struct OhttpClient {
     /// ([`envelope_v2::install`]) before this client was created: the client then reads the
     /// version 2 envelope only.
     envelope_v2: Option<Arc<envelope_v2::Installation>>,
+    /// TLS of every connection but the relays' (DNS-over-HTTPS resolvers): Slipstream's
+    /// provider, hybrid post-quantum key exchange first with the classical fallback.
     tls: Arc<rustls::ClientConfig>,
+    /// TLS of the connections to the relays ([`Self::is_relay_host`]): TLS 1.3 with the hybrid
+    /// post-quantum key exchange X25519MLKEM768 only ([`crate::tls::relay_crypto_provider`]).
+    relay_tls: Arc<rustls::ClientConfig>,
     dialer: Dialer,
     /// One multiplexed HTTP/2 connection per `host:port`, shared by all concurrent RPCs. Opening a
     /// TCP+TLS connection per call is both slow and, on the Android emulator's user-mode network
@@ -3053,6 +3084,25 @@ fn forward_header(name: &HeaderName) -> bool {
     n == "content-type" || n == "te" || n == "user-agent" || n.starts_with("grpc-")
 }
 
+/// A rustls configuration of the OHTTP client on `provider` and `versions`: the webpki `roots`
+/// with normal certificate and hostname verification, ALPN h2 then http/1.1, no resumption.
+fn ohttp_tls_config(
+    provider: rustls::crypto::CryptoProvider,
+    versions: &[&'static rustls::SupportedProtocolVersion],
+    roots: Arc<rustls::RootCertStore>,
+) -> Result<rustls::ClientConfig, String> {
+    let mut tls = rustls::ClientConfig::builder_with_provider(Arc::new(provider))
+        .with_protocol_versions(versions)
+        .map_err(|e| format!("tls versions: {e}"))?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    tls.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+    // Fresh connections must not carry a TLS session identity across connection rotations
+    // or isolated Tor circuits. Keep normal certificate and hostname verification.
+    tls.resumption = rustls::client::Resumption::disabled();
+    Ok(tls)
+}
+
 impl OhttpClient {
     fn new(
         networks: &OhttpNetworks,
@@ -3065,18 +3115,21 @@ impl OhttpClient {
         // Without `client-trace` the prefix is dropped: release builds never send the header.
         #[cfg(not(feature = "client-trace"))]
         drop(client_trace_prefix);
-        let roots =
-            rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-        let mut tls =
-            rustls::ClientConfig::builder_with_provider(Arc::new(crate::tls::crypto_provider()))
-                .with_safe_default_protocol_versions()
-                .map_err(|e| format!("tls versions: {e}"))?
-                .with_root_certificates(roots)
-                .with_no_client_auth();
-        tls.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
-        // Fresh connections must not carry a TLS session identity across connection rotations
-        // or isolated Tor circuits. Keep normal certificate and hostname verification.
-        tls.resumption = rustls::client::Resumption::disabled();
+        let roots = Arc::new(rustls::RootCertStore::from_iter(
+            webpki_roots::TLS_SERVER_ROOTS.iter().cloned(),
+        ));
+        // The relays: TLS 1.3 with the hybrid post-quantum key exchange only, no classical
+        // fallback. Anything else (DNS-over-HTTPS resolvers) keeps the fallback.
+        let relay_tls = ohttp_tls_config(
+            crate::tls::relay_crypto_provider(),
+            crate::tls::RELAY_TLS_VERSIONS,
+            Arc::clone(&roots),
+        )?;
+        let tls = ohttp_tls_config(
+            crate::tls::crypto_provider(),
+            rustls::DEFAULT_VERSIONS,
+            roots,
+        )?;
         // The rest of the relay list, when `relay_url` is the first relay of the gateway's
         // network (as `relay_for` gives it); any other relay URL is a client of that relay alone.
         let other_relays = gateway_network(networks, gateway_host)
@@ -3112,6 +3165,7 @@ impl OhttpClient {
                 .filter(|network| networks.get(*network).is_some())
                 .and_then(envelope_v2::installation),
             tls: Arc::new(tls),
+            relay_tls: Arc::new(relay_tls),
             dialer,
             h2_pool: Arc::new(Mutex::new(HashMap::new())),
             dial_locks: Mutex::new(HashMap::new()),
@@ -3134,10 +3188,12 @@ impl OhttpClient {
             .map_err(HttpsError::Other)?;
         let server_name = rustls::pki_types::ServerName::try_from(target.host.clone())
             .map_err(|e| HttpsError::Configuration(format!("server name: {e}")))?;
-        let tls = tokio_rustls::TlsConnector::from(Arc::clone(&self.tls))
+        let relay = self.is_relay_host(&target.host);
+        let config = if relay { &self.relay_tls } else { &self.tls };
+        let tls = tokio_rustls::TlsConnector::from(Arc::clone(config))
             .connect(server_name, io)
             .await
-            .map_err(|e| HttpsError::classify_tls_error(e, &target.host, label))?;
+            .map_err(|e| HttpsError::classify_tls_error(e, &target.host, label, relay))?;
         tracing::debug!(
             key_exchange = ?tls.get_ref().1.negotiated_key_exchange_group().map(|g| g.name()),
             "OHTTP TLS established"
@@ -4524,18 +4580,23 @@ impl OhttpClient {
     /// configured gateway as [`gateway_label`], any other host (a DNS resolver) as `dns-resolver`.
     /// The host is an endpoint value of the configuration and goes to debug lines only.
     fn peer_label(&self, target: &HttpsTarget) -> &'static str {
-        if target.host.eq_ignore_ascii_case(&self.relay.host)
-            || self
-                .other_relays
-                .iter()
-                .any(|other| target.host.eq_ignore_ascii_case(&other.target.host))
-        {
+        if self.is_relay_host(&target.host) {
             "relay"
         } else if relay_for(&self.ohttp, &target.host).is_some() {
             gateway_label(&self.ohttp, &target.host)
         } else {
             "dns-resolver"
         }
+    }
+
+    /// Whether `host` is one of this client's relays (its relay or another relay of its list).
+    /// Connections to it use [`Self::relay_tls`].
+    fn is_relay_host(&self, host: &str) -> bool {
+        host.eq_ignore_ascii_case(&self.relay.host)
+            || self
+                .other_relays
+                .iter()
+                .any(|other| host.eq_ignore_ascii_case(&other.target.host))
     }
 
     /// Key of this relay in the shared key cache and the relay pause: fetches over Tor and outside
@@ -7632,12 +7693,12 @@ pub(crate) mod tests {
             rustls::Error::InvalidCertificate(rustls::CertificateError::UnknownIssuer),
         );
         assert!(matches!(
-            HttpsError::classify_tls_error(error, "relay.invalid", "relay"),
+            HttpsError::classify_tls_error(error, "relay.invalid", "relay", false),
             HttpsError::Configuration(_)
         ));
         let error = std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "TLS peer closed");
         assert!(matches!(
-            HttpsError::classify_tls_error(error, "relay.invalid", "relay"),
+            HttpsError::classify_tls_error(error, "relay.invalid", "relay", false),
             HttpsError::Other(_)
         ));
     }
@@ -10393,7 +10454,12 @@ pub(crate) mod tests {
             let tor = unbootstrapped_tor_client();
             let mut observed = Vec::new();
             for version in [&rustls::version::TLS13, &rustls::version::TLS12] {
-                for via_tor in [false, true] {
+                for (via_tor, relay) in [(false, false), (true, false), (false, true), (true, true)]
+                {
+                    // The relay TLS is TLS 1.3 only.
+                    if relay && version.version != rustls::ProtocolVersion::TLSv1_3 {
+                        continue;
+                    }
                     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind TLS");
                     let address = listener.local_addr().expect("TLS address");
                     let acceptor = loopback_tls_acceptor(version);
@@ -10428,9 +10494,13 @@ pub(crate) mod tests {
                     )
                     .await
                     .expect("construct OHTTP client");
-                    let connector = tokio_rustls::TlsConnector::from(Arc::new(
-                        trust_loopback_tls_ca(&client.tls),
-                    ));
+                    let config = if relay {
+                        &client.relay_tls
+                    } else {
+                        &client.tls
+                    };
+                    let connector =
+                        tokio_rustls::TlsConnector::from(Arc::new(trust_loopback_tls_ca(config)));
                     let mut handshakes = Vec::new();
                     for _ in 0..2 {
                         // Exercise each constructor's actual TLS config over loopback instead
@@ -10456,6 +10526,7 @@ pub(crate) mod tests {
                     observed.push((
                         version.version,
                         via_tor,
+                        relay,
                         handshakes,
                         server.await.expect("TLS server"),
                     ));
@@ -10463,16 +10534,17 @@ pub(crate) mod tests {
             }
             // Collect every path before asserting so a failing run diagnoses both constructors.
             eprintln!("rotated TLS handshakes: {observed:?}");
-            for (version, via_tor, client, server) in observed {
+            assert_eq!(observed.len(), 6, "{observed:?}");
+            for (version, via_tor, relay, client, server) in observed {
                 assert_eq!(
                     client,
                     [HandshakeKind::Full, HandshakeKind::Full],
-                    "client {version:?}, Tor={via_tor}"
+                    "client {version:?}, Tor={via_tor}, relay={relay}"
                 );
                 assert_eq!(
                     server,
                     [HandshakeKind::Full, HandshakeKind::Full],
-                    "server {version:?}, Tor={via_tor}"
+                    "server {version:?}, Tor={via_tor}, relay={relay}"
                 );
             }
         })
@@ -10519,6 +10591,7 @@ pub(crate) mod tests {
             );
 
             client.tls = Arc::new(trust_loopback_tls_ca(&client.tls));
+            client.relay_tls = Arc::new(trust_loopback_tls_ca(&client.relay_tls));
             // The fixture is trusted, but its SAN authorizes localhost, not the loopback IP.
             let target = parse_https(&format!("https://127.0.0.1:{port}/relay")).expect("target");
             let error = client
@@ -10537,10 +10610,11 @@ pub(crate) mod tests {
         .expect("loopback certificate rejection deadline");
     }
 
-    /// The OHTTP client's TLS offers the hybrid post-quantum group first, with X25519 kept for
-    /// servers without it.
+    /// The OHTTP client's TLS to anything but its relays (DNS-over-HTTPS resolvers) offers the
+    /// hybrid post-quantum group first, with X25519 kept for servers without it. Its relay TLS
+    /// offers X25519MLKEM768 and nothing else.
     #[test]
-    fn ohttp_tls_prefers_post_quantum_key_exchange() {
+    fn ohttp_tls_key_exchange_groups() {
         use rustls::NamedGroup;
 
         let client = OhttpClient::new(
@@ -10552,33 +10626,51 @@ pub(crate) mod tests {
             SLIPSTREAM_HTTP,
         )
         .expect("OHTTP client");
-        let groups: Vec<NamedGroup> = client
-            .tls
-            .crypto_provider()
-            .kx_groups
-            .iter()
-            .map(|group| group.name())
-            .collect();
+        let groups = |config: &rustls::ClientConfig| -> Vec<NamedGroup> {
+            config
+                .crypto_provider()
+                .kx_groups
+                .iter()
+                .map(|group| group.name())
+                .collect()
+        };
+        let other = groups(&client.tls);
         assert_eq!(
-            groups.first(),
+            other.first(),
             Some(&NamedGroup::X25519MLKEM768),
-            "{groups:?}"
+            "{other:?}"
         );
-        assert!(groups.contains(&NamedGroup::X25519), "{groups:?}");
+        assert!(other.contains(&NamedGroup::X25519), "{other:?}");
+        assert_eq!(groups(&client.relay_tls), [NamedGroup::X25519MLKEM768]);
+        assert!(client.is_relay_host("LOCALHOST"));
+        assert!(!client.is_relay_host("resolver.invalid"));
     }
 
-    /// One handshake of the OHTTP client's TLS (`OhttpClient::tls_connect`, the relay POST's
-    /// path) against a loopback server on `version` with `provider`. Returns the key exchange
-    /// group each side negotiated, and the client's protocol version and handshake kind.
+    /// The peer of [`ohttp_tls_handshake`]: one of the client's relays, or another host (as a
+    /// DNS-over-HTTPS resolver is).
+    #[derive(Clone, Copy, Debug)]
+    enum TlsPeer {
+        Relay,
+        Other,
+    }
+
+    /// One handshake of the OHTTP client's TLS (`OhttpClient::tls_connect`, the path of the relay
+    /// POST and of the DNS-over-HTTPS query) to `peer`, a loopback server on `version` with
+    /// `provider`. Returns the key exchange group each side negotiated, and the client's protocol
+    /// version and handshake kind, or the client's error.
     async fn ohttp_tls_handshake(
+        peer: TlsPeer,
         version: &'static rustls::SupportedProtocolVersion,
         provider: rustls::crypto::CryptoProvider,
-    ) -> (
-        Option<rustls::NamedGroup>,
-        Option<rustls::NamedGroup>,
-        Option<rustls::ProtocolVersion>,
-        Option<rustls::HandshakeKind>,
-    ) {
+    ) -> Result<
+        (
+            Option<rustls::NamedGroup>,
+            Option<rustls::NamedGroup>,
+            Option<rustls::ProtocolVersion>,
+            Option<rustls::HandshakeKind>,
+        ),
+        HttpsError,
+    > {
         use tokio::io::AsyncReadExt;
         use tokio::net::TcpListener;
 
@@ -10587,7 +10679,7 @@ pub(crate) mod tests {
         let acceptor = loopback_tls_acceptor_with(version, provider);
         let server = tokio::spawn(async move {
             let (tcp, _) = listener.accept().await.expect("accept TLS TCP");
-            let mut tls = acceptor.accept(tcp).await.expect("server handshake");
+            let mut tls = acceptor.accept(tcp).await.ok()?;
             let group = tls
                 .get_ref()
                 .1
@@ -10597,104 +10689,181 @@ pub(crate) mod tests {
             let _ = tls.read_to_end(&mut Vec::new()).await;
             group
         });
+        let relay_url = match peer {
+            TlsPeer::Relay => format!("https://localhost:{port}/relay"),
+            TlsPeer::Other => "https://relay.invalid/relay".to_string(),
+        };
         let mut client = OhttpClient::new(
             &example_networks(),
             "tls-kx.example",
-            &format!("https://localhost:{port}/relay"),
+            &relay_url,
             Dialer::Direct,
             None,
             SLIPSTREAM_HTTP,
         )
         .expect("OHTTP client");
         client.tls = Arc::new(trust_loopback_tls_ca(&client.tls));
-        let target = parse_https(&format!("https://localhost:{port}/relay")).expect("target");
-        let (tls, _) = client
-            .tls_connect(&target)
-            .await
-            .unwrap_or_else(|e| panic!("client handshake: {}", e.into_message()));
-        let connection = tls.get_ref().1;
-        let client_group = connection
-            .negotiated_key_exchange_group()
-            .map(|group| group.name());
-        let protocol = connection.protocol_version();
-        let kind = connection.handshake_kind();
-        drop(tls);
-        (
-            client_group,
-            server.await.expect("TLS server"),
-            protocol,
-            kind,
-        )
+        client.relay_tls = Arc::new(trust_loopback_tls_ca(&client.relay_tls));
+        let target = parse_https(&format!("https://localhost:{port}/dns-query")).expect("target");
+        assert_eq!(
+            client.peer_label(&target) == "relay",
+            matches!(peer, TlsPeer::Relay),
+            "{peer:?}"
+        );
+        let result = client.tls_connect(&target).await;
+        let outcome = result.map(|(tls, _)| {
+            let connection = tls.get_ref().1;
+            (
+                connection
+                    .negotiated_key_exchange_group()
+                    .map(|group| group.name()),
+                connection.protocol_version(),
+                connection.handshake_kind(),
+            )
+        });
+        let server_group = server.await.expect("TLS server");
+        outcome.map(|(client_group, protocol, kind)| (client_group, server_group, protocol, kind))
     }
 
-    /// The OHTTP client's TLS negotiates `expected` against a loopback server that offers
+    /// The OHTTP client's relay TLS negotiates `expected` against a loopback server that offers
     /// X25519MLKEM768, whatever the process-wide default provider is.
     pub(crate) async fn assert_ohttp_tls_negotiates(expected: rustls::NamedGroup) {
-        let (client, server, _, kind) =
-            ohttp_tls_handshake(&rustls::version::TLS13, crate::tls::crypto_provider()).await;
+        let (client, server, protocol, kind) = ohttp_tls_handshake(
+            TlsPeer::Relay,
+            &rustls::version::TLS13,
+            crate::tls::crypto_provider(),
+        )
+        .await
+        .unwrap_or_else(|e| panic!("client handshake: {}", e.into_message()));
         assert_eq!((client, server), (Some(expected), Some(expected)));
+        assert_eq!(protocol, Some(rustls::ProtocolVersion::TLSv1_3));
         assert_eq!(kind, Some(rustls::HandshakeKind::Full));
     }
 
-    /// A handshake of the OHTTP client's TLS against a local server negotiates X25519MLKEM768
-    /// when the server offers it. Against an X25519-only server, a ring server (no post-quantum
-    /// groups) and a TLS 1.2 server it negotiates X25519 in one round trip: the client sends an
-    /// X25519 share alongside. A server with neither (P-256 only) costs a HelloRetryRequest.
-    #[tokio::test]
+    /// Loopback servers of the key exchange tests: a hybrid one (Slipstream's provider), an
+    /// X25519-only one, a ring one (no post-quantum groups), a P-256-only one, a TLS 1.2 one, and
+    /// a TLS 1.3 server offering X25519MLKEM768 alone.
     #[allow(clippy::disallowed_methods)] // the ring server case
-    async fn ohttp_tls_negotiates_post_quantum_and_falls_back() {
-        use rustls::{HandshakeKind, NamedGroup};
-
+    fn key_exchange_servers() -> Vec<(
+        &'static str,
+        &'static rustls::SupportedProtocolVersion,
+        rustls::crypto::CryptoProvider,
+    )> {
         let only =
             |group: &'static dyn rustls::crypto::SupportedKxGroup| rustls::crypto::CryptoProvider {
                 kx_groups: vec![group],
                 ..crate::tls::crypto_provider()
             };
-        let cases = [
+        vec![
             (
                 "hybrid",
                 &rustls::version::TLS13,
                 crate::tls::crypto_provider(),
-                NamedGroup::X25519MLKEM768,
-                HandshakeKind::Full,
             ),
             (
                 "x25519-only",
                 &rustls::version::TLS13,
                 only(rustls::crypto::aws_lc_rs::kx_group::X25519),
-                NamedGroup::X25519,
-                HandshakeKind::Full,
             ),
             // ring is in the graph through zcash_client_backend's Tor support.
             (
                 "ring",
                 &rustls::version::TLS13,
                 rustls::crypto::ring::default_provider(),
-                NamedGroup::X25519,
-                HandshakeKind::Full,
             ),
             (
                 "p256-only",
                 &rustls::version::TLS13,
                 only(rustls::crypto::aws_lc_rs::kx_group::SECP256R1),
-                NamedGroup::secp256r1,
-                HandshakeKind::FullWithHelloRetryRequest,
             ),
             (
                 "tls12",
                 &rustls::version::TLS12,
                 crate::tls::crypto_provider(),
-                NamedGroup::X25519,
-                HandshakeKind::Full,
             ),
-        ];
+            (
+                "hybrid-only",
+                &rustls::version::TLS13,
+                crate::tls::relay_crypto_provider(),
+            ),
+        ]
+    }
+
+    /// The OHTTP client's TLS to a host that is not one of its relays (a DNS-over-HTTPS
+    /// resolver) negotiates X25519MLKEM768 when the server offers it. Against an X25519-only
+    /// server, a ring server (no post-quantum groups) and a TLS 1.2 server it negotiates X25519 in
+    /// one round trip: the client sends an X25519 share alongside. A server with neither (P-256
+    /// only) costs a HelloRetryRequest.
+    #[tokio::test]
+    async fn ohttp_tls_to_other_hosts_negotiates_post_quantum_and_falls_back() {
+        use rustls::{HandshakeKind, NamedGroup};
+
+        let expected = |label: &str| match label {
+            "hybrid" | "hybrid-only" => (NamedGroup::X25519MLKEM768, HandshakeKind::Full),
+            "x25519-only" | "ring" | "tls12" => (NamedGroup::X25519, HandshakeKind::Full),
+            "p256-only" => (
+                NamedGroup::secp256r1,
+                HandshakeKind::FullWithHelloRetryRequest,
+            ),
+            other => panic!("unknown case {other}"),
+        };
         tokio::time::timeout(Duration::from_secs(10), async {
-            for (label, version, provider, expected, expected_kind) in cases {
-                let (client, server, protocol, kind) = ohttp_tls_handshake(version, provider).await;
+            for (label, version, provider) in key_exchange_servers() {
+                let (expected, expected_kind) = expected(label);
+                let (client, server, protocol, kind) =
+                    ohttp_tls_handshake(TlsPeer::Other, version, provider)
+                        .await
+                        .unwrap_or_else(|e| panic!("{label}: {}", e.into_message()));
                 assert_eq!(client, Some(expected), "{label}: client");
                 assert_eq!(server, Some(expected), "{label}: server");
                 assert_eq!(protocol, Some(version.version), "{label}: protocol version");
                 assert_eq!(kind, Some(expected_kind), "{label}: handshake kind");
+            }
+        })
+        .await
+        .expect("loopback key exchange deadline");
+    }
+
+    /// The OHTTP client's TLS to its relays is TLS 1.3 with X25519MLKEM768 only: a server that
+    /// offers the hybrid group completes a full handshake on it in one round trip; a classical
+    /// server (X25519-only, ring, P-256-only) and a TLS 1.2 server are refused before anything is
+    /// sent, with a configuration error that names the requirement.
+    #[tokio::test]
+    async fn ohttp_tls_to_relays_is_post_quantum_only() {
+        use rustls::{HandshakeKind, NamedGroup};
+
+        tokio::time::timeout(Duration::from_secs(10), async {
+            for (label, version, provider) in key_exchange_servers() {
+                let result = ohttp_tls_handshake(TlsPeer::Relay, version, provider).await;
+                match label {
+                    "hybrid" | "hybrid-only" => {
+                        let (client, server, protocol, kind) =
+                            result.unwrap_or_else(|e| panic!("{label}: {}", e.into_message()));
+                        assert_eq!(client, Some(NamedGroup::X25519MLKEM768), "{label}: client");
+                        assert_eq!(server, Some(NamedGroup::X25519MLKEM768), "{label}: server");
+                        assert_eq!(
+                            protocol,
+                            Some(rustls::ProtocolVersion::TLSv1_3),
+                            "{label}: protocol version"
+                        );
+                        assert_eq!(kind, Some(HandshakeKind::Full), "{label}: handshake kind");
+                    }
+                    _ => {
+                        let error = result.err().unwrap_or_else(|| panic!("{label}: accepted"));
+                        assert!(
+                            matches!(error, HttpsError::Configuration(_)),
+                            "{label}: {error:?}"
+                        );
+                        let message = error.into_message();
+                        assert!(message.starts_with("tls relay: "), "{label}: {message}");
+                        assert!(
+                            message.contains(
+                                "TLS 1.3 with the post-quantum key exchange X25519MLKEM768"
+                            ),
+                            "{label}: {message}"
+                        );
+                    }
+                }
             }
         })
         .await

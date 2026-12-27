@@ -586,7 +586,8 @@ Feed the result into account creation (your `zcash_client_sqlite` calls, or
   by itself, and `ClientConfig::builder()` (Arti, `zcash_client_backend`'s Tor HTTP client)
   panics without one. Create any Tor client you hand to `TorConn::from_client` after that call.
   Slipstream's OHTTP and lightwalletd TLS offer the post-quantum key exchange whichever
-  provider wins; Arti's TLS to Tor relays does only when Slipstream's provider is the default
+  provider wins (the OHTTP relay connections accept nothing else: TLS 1.3 with
+  X25519MLKEM768 only, so a relay must support it); Arti's TLS to Tor relays does only when Slipstream's provider is the default
   (`zcash_client_backend::tor::Client::create` installs ring if it runs first). The returned
   `ProcessDefault` tells which provider won.
 - Poll snapshot + drain events on a steady tick (1–2 s) while the UI is visible.
