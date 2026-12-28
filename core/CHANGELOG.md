@@ -165,6 +165,12 @@ workspace.
     queries and lightwalletd gRPC (direct and over Tor) offer X25519MLKEM768 first with the
     classical fallback, and the process-wide default provider
     (`install_default_crypto_provider`, used by Arti for its TLS to Tor relays) is not changed.
+- `zodl-ohttp-client` is updated to 3.0.0 (same features), on `ed25519-dalek` 3 (was 2). A
+  signing or relay weights key that is a non-canonical encoding or has a small-order component
+  is now refused where the configuration is built (`ConfigError`, `RelayWeightsKeyError`); an
+  honestly generated key is never either. Envelope verification and the wire format are
+  unchanged. The client crate's own HTTP client, whose relay TLS 3.0.0 makes hybrid only, is
+  not compiled into Slipstream.
 - The Tor client is built with congestion control (the `flowctl-cc` feature of `arti-client`,
   Tor proposal 324). It was compiled out, because `arti-client` is used without its default
   features, so every circuit had the fixed flow-control windows of 1000 cells. A circuit to an
