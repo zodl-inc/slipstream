@@ -10,7 +10,78 @@ workspace.
 
 ## [Unreleased]
 
+### Changed
+
+- **Breaking for relay operators.** The OHTTP client's TLS connections to its relays (relay
+  requests and key configuration fetches, which go to the relay's origin) are post-quantum
+  only: TLS 1.3 with the hybrid key exchange X25519MLKEM768 as the only group offered, with no
+  classical fallback and no setting to turn it off. A relay must accept X25519MLKEM768 on TLS
+  1.3; one that does not is refused before anything is sent. To check a relay, complete a
+  TLS 1.3 handshake offering that group alone, for example with OpenSSL 3.5 or later:
+  `openssl s_client -connect <relay host>:443 -servername <relay host> -tls1_3 -groups
+  X25519MLKEM768`, which must connect and report the group as the negotiated key exchange.
+  - A refusal by alert (handshake failure, protocol version or insufficient security) or by
+    the client finding no common version or group in the server's answer is a transport
+    failure, exactly like a reset connection: the relay is reported failed and held out of the
+    next choices, a request drawn to it moves to another relay of the list, and health records
+    `TransportUnavailable` (outage evidence). Such a refusal comes before the handshake is
+    authenticated, so it is never taken as a configuration fault; its message (`tls relay:
+    ...`) only adds the requirement as a possible cause.
+  - A relay connection that completes on anything but TLS 1.3 with X25519MLKEM768 is refused
+    after the handshake, in release builds too (a configuration error; the relay
+    configuration offers nothing else, so this does not happen with it).
+  - A build whose rustls provider has no X25519MLKEM768 (a FIPS build of rustls, for one) gets
+    a client whose relay connections fail with "relay TLS requires the key exchange
+    X25519MLKEM768, not available in this build"; its DNS fallback still works.
+  - Each connection takes its TLS configuration by the kind of peer it goes to (relay or
+    DNS-over-HTTPS resolver), never by matching the host, and the two kinds never share a pooled
+    connection. The client opens no connection to a gateway: a gateway is reached only through
+    a relay.
+  - Cipher suites, ALPN, trust anchors, hostname checks and the disabled resumption are
+    unchanged. Every other TLS connection is unchanged: the OHTTP client's DNS-over-HTTPS
+    queries and lightwalletd gRPC (direct and over Tor) offer X25519MLKEM768 first with the
+    classical fallback, and the process-wide default provider
+    (`install_default_crypto_provider`, used by Arti for its TLS to Tor relays) is not changed.
+- `zodl-ohttp-client` is updated to 3.0.0 (same features), on `ed25519-dalek` 3 (was 2). A
+  signing or relay weights key that is a non-canonical encoding or has a small-order component
+  is now refused where the configuration is built (`ConfigError`, `RelayWeightsKeyError`); an
+  honestly generated key is never either. Envelope verification and the wire format are
+  unchanged. The client crate's own HTTP client, whose relay TLS 3.0.0 makes hybrid only, is
+  not compiled into Slipstream.
+
+## [0.10.0] - 2026-12-24
+
 ### Added
+
+- Broadcast guard: `Progress::broadcast_guard()` and `SlipstreamHandle::broadcast_guard()`
+  (async) return a `BroadcastGuard`; `SlipstreamHandle::broadcast_guard_waiter()` returns a
+  `BroadcastGuardWaiter` for hosts that cannot await. With Tor on, the deferred enhancement
+  fetches the wallet's own transactions by txid after the session has reported the pass
+  complete, so a broadcast refused only while the state is `Syncing` can go out while those
+  fetches run, and the server can link the new transaction to the wallet's history by their
+  timing. Before a migration transfer, or any other broadcast, take a guard and keep it until
+  the broadcast has returned; drop it afterwards. The guard guarantees:
+  - Taking it waits until the deferred enhancement run in progress has ended. A run stops at
+    its next safe point, after the slice in flight (at most 256 transactions) or the tip probe
+    after it, and leaves the rest queued.
+  - While any guard is held, no deferred enhancement run starts: a pass that would start one
+    leaves the work queued. Sync passes, stops and shutdown are never held back by a guard.
+  - After the last guard is dropped, the queued work resumes, no sooner than
+    `broadcast::DEFERRED_RESUME_DELAY` (5 s) after the release. Guards are counted.
+  - With Tor off nothing is deferred: the guard is ready at once and changes nothing.
+
+  Take the guard first, then check the state: a pass may have started while the guard was
+  being taken, since the guard does not hold passes back. A host that refuses a migration
+  broadcast while the state is `Syncing` makes that check once the guard is ready, and drops
+  the guard when it refuses.
+
+  The C and JNI wrappers call `SlipstreamHandle::broadcast_guard_waiter()`, which returns at
+  once with the guard counted, then `BroadcastGuardWaiter::wait()` on a host thread (never on a
+  task of the handle's runtime), and keep the guard until the broadcast has returned, for
+  example boxed behind an opaque pointer that a release call frees. Neither the wait nor the
+  release needs the handle, so they do not go through the wrapper's one-call-at-a-time handle
+  queue, and a stop or a snapshot is not held up by the wait. A stop ends the wait. Dropping
+  the waiter before it is ready releases the guard.
 
 - `EngineConfig::spend_search_range` (`SpendSearchRange::FollowTor` by default: through the
   tip with Tor on, window by window with Tor off; `ThroughTip` and `Windows` set it whatever Tor
@@ -135,42 +206,6 @@ workspace.
 
 ### Changed
 
-- **Breaking for relay operators.** The OHTTP client's TLS connections to its relays (relay
-  requests and key configuration fetches, which go to the relay's origin) are post-quantum
-  only: TLS 1.3 with the hybrid key exchange X25519MLKEM768 as the only group offered, with no
-  classical fallback and no setting to turn it off. A relay must accept X25519MLKEM768 on TLS
-  1.3; one that does not is refused before anything is sent. To check a relay, complete a
-  TLS 1.3 handshake offering that group alone, for example with OpenSSL 3.5 or later:
-  `openssl s_client -connect <relay host>:443 -servername <relay host> -tls1_3 -groups
-  X25519MLKEM768`, which must connect and report the group as the negotiated key exchange.
-  - A refusal by alert (handshake failure, protocol version or insufficient security) or by
-    the client finding no common version or group in the server's answer is a transport
-    failure, exactly like a reset connection: the relay is reported failed and held out of the
-    next choices, a request drawn to it moves to another relay of the list, and health records
-    `TransportUnavailable` (outage evidence). Such a refusal comes before the handshake is
-    authenticated, so it is never taken as a configuration fault; its message (`tls relay:
-    ...`) only adds the requirement as a possible cause.
-  - A relay connection that completes on anything but TLS 1.3 with X25519MLKEM768 is refused
-    after the handshake, in release builds too (a configuration error; the relay
-    configuration offers nothing else, so this does not happen with it).
-  - A build whose rustls provider has no X25519MLKEM768 (a FIPS build of rustls, for one) gets
-    a client whose relay connections fail with "relay TLS requires the key exchange
-    X25519MLKEM768, not available in this build"; its DNS fallback still works.
-  - Each connection takes its TLS configuration by the kind of peer it goes to (relay or
-    DNS-over-HTTPS resolver), never by matching the host, and the two kinds never share a pooled
-    connection. The client opens no connection to a gateway: a gateway is reached only through
-    a relay.
-  - Cipher suites, ALPN, trust anchors, hostname checks and the disabled resumption are
-    unchanged. Every other TLS connection is unchanged: the OHTTP client's DNS-over-HTTPS
-    queries and lightwalletd gRPC (direct and over Tor) offer X25519MLKEM768 first with the
-    classical fallback, and the process-wide default provider
-    (`install_default_crypto_provider`, used by Arti for its TLS to Tor relays) is not changed.
-- `zodl-ohttp-client` is updated to 3.0.0 (same features), on `ed25519-dalek` 3 (was 2). A
-  signing or relay weights key that is a non-canonical encoding or has a small-order component
-  is now refused where the configuration is built (`ConfigError`, `RelayWeightsKeyError`); an
-  honestly generated key is never either. Envelope verification and the wire format are
-  unchanged. The client crate's own HTTP client, whose relay TLS 3.0.0 makes hybrid only, is
-  not compiled into Slipstream.
 - The Tor client is built with congestion control (the `flowctl-cc` feature of `arti-client`,
   Tor proposal 324). It was compiled out, because `arti-client` is used without its default
   features, so every circuit had the fixed flow-control windows of 1000 cells. A circuit to an
