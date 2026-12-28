@@ -10,6 +10,8 @@ workspace.
 
 ## [Unreleased]
 
+## [0.11.0] - 2026-12-28
+
 ### Changed
 
 - **Breaking for relay operators.** The OHTTP client's TLS connections to its relays (relay
@@ -42,12 +44,16 @@ workspace.
     queries and lightwalletd gRPC (direct and over Tor) offer X25519MLKEM768 first with the
     classical fallback, and the process-wide default provider
     (`install_default_crypto_provider`, used by Arti for its TLS to Tor relays) is not changed.
-- `zodl-ohttp-client` is updated to 3.0.0 (same features), on `ed25519-dalek` 3 (was 2). A
-  signing or relay weights key that is a non-canonical encoding or has a small-order component
-  is now refused where the configuration is built (`ConfigError`, `RelayWeightsKeyError`); an
-  honestly generated key is never either. Envelope verification and the wire format are
-  unchanged. The client crate's own HTTP client, whose relay TLS 3.0.0 makes hybrid only, is
-  not compiled into Slipstream.
+- **Breaking:** `zodl-ohttp-client` is updated to 3.0.0 (same features), on `ed25519-dalek` 3
+  (was 2). The re-exported `ohttp` types (`OhttpConfig`, `OhttpNetworks` and the others) and the
+  `ohttp::envelope_v2` types (`EnvelopeV2Verifier` among them) are now the 3.0 types, so
+  `EngineConfig::new`, `envelope_v2::install_verifier` and the other functions that take them
+  need values built with `zodl-ohttp-client` 3.0.0 (or through these re-exports). Callers that
+  use `zodl-ohttp-client` 2.x must move to 3.0.0 with this release. A signing or relay weights
+  key that is a non-canonical encoding or has a small-order component is now refused where the
+  configuration is built (`ConfigError`, `RelayWeightsKeyError`); an honestly generated key is
+  never either. Envelope verification and the wire format are unchanged. The client crate's own
+  HTTP client, whose relay TLS 3.0.0 makes hybrid only, is not compiled into Slipstream.
 
 ### Fixed
 

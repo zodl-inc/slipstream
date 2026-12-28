@@ -589,7 +589,7 @@ Feed the result into account creation (your `zcash_client_sqlite` calls, or
   provider wins; Arti's TLS to Tor relays does only when Slipstream's provider is the default
   (`zcash_client_backend::tor::Client::create` installs ring if it runs first). The returned
   `ProcessDefault` tells which provider won.
-- **(Breaking in the next release)** Configure only OHTTP relays that accept TLS 1.3 with
+- **(Breaking in 0.11.0)** Configure only OHTTP relays that accept TLS 1.3 with
   the hybrid post-quantum key exchange X25519MLKEM768. Slipstream's TLS to a relay (requests and
   key configuration fetches) offers that group alone, with no classical fallback and no setting
   to allow one: a relay that refuses it gets no request (with a relay list, the request moves
