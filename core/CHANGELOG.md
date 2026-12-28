@@ -49,6 +49,24 @@ workspace.
   unchanged. The client crate's own HTTP client, whose relay TLS 3.0.0 makes hybrid only, is
   not compiled into Slipstream.
 
+### Fixed
+
+- Deferred enhancement: a transaction that a run after the pass fetches and that pays the
+  wallet a legacy transparent output with an unknown spend status (no spend recorded, not a
+  single-use address) is no longer stored as it arrives. The run first checks each address it
+  pays, with the spend search the wallet would issue for that output once stored, and stores it
+  with the reply, which holds it and the transactions spending its outputs. Before, its output,
+  locked but counted in the total balance, showed until the spend search of a later round found
+  its spend: after a restore with Tor on, the balance could read too high for a while after the
+  sync was reported complete. An output that another transaction of the round spends needs no
+  check. A transaction whose check fails, or that the reply does not hold, is stored after the
+  round's checks, also when the round ends with an error, and its outputs are locked as
+  before.
+  Not covered: a transaction paying several wallet addresses is stored with the first reply
+  that holds it, so its output at another address counts until that address's reply is stored
+  in the same round, and a transaction of a reply that pays another wallet address is stored
+  as before. Runs of the sync pass are unchanged.
+
 ## [0.10.0] - 2026-12-24
 
 ### Added
