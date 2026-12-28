@@ -1360,6 +1360,10 @@ where
         // Fetch with retry: each txid is retried up to MAX_TXID_RETRIES times on
         // transient errors. buffer_unordered bounds the concurrency.
         let mut failed_txids = Vec::new();
+        // Fetched transactions stored only after the check of the addresses they pay.
+        let mut held: Vec<HeldTx> = Vec::new();
+        // The transactions the round's address replies stored.
+        let mut stored_with_history: HashSet<TxId> = HashSet::new();
         let open = if !txid_reqs.is_empty() && tx_isolation.is_none() {
             Some(client.get().await?.clone())
         } else {
@@ -1402,6 +1406,18 @@ where
                 }
             }
             let store_started = std::time::Instant::now();
+            // After the pass: a transaction that would give the wallet a transparent output of
+            // unknown spend status waits for the check of the addresses it pays (phase 2).
+            if options.lock_unverified_outputs
+                && want_enhance
+                && let Ok(Some(raw)) = &fetched
+                && let Some(held_tx) = HeldTx::of(session, &network, txid, raw)?
+            {
+                txid_failures_in_a_row = 0;
+                held.push(held_tx);
+                stats.store += store_started.elapsed();
+                continue;
+            }
             match apply_txid_fetch(
                 session,
                 txid,
@@ -1431,12 +1447,26 @@ where
                             %e,
                             "transaction fetches keep failing — ending the run"
                         );
+                        store_held_before_error(
+                            session,
+                            std::mem::take(&mut held),
+                            &network,
+                            &mut stats,
+                            progress.as_deref(),
+                        );
                         return Err(e);
                     }
                     failed_txids.push((txid, want_enhance, e));
                 }
                 Err(e) => {
                     // Non-transient error (wallet DB corruption, scan logic bug, etc.) — propagate.
+                    store_held_before_error(
+                        session,
+                        std::mem::take(&mut held),
+                        &network,
+                        &mut stats,
+                        progress.as_deref(),
+                    );
                     return Err(e);
                 }
             }
@@ -1539,6 +1569,46 @@ where
                 serves,
             });
         }
+        // The check of each address a held transaction pays: the spend search the wallet would
+        // issue for the output once it is stored, asked before it is stored. Its reply holds
+        // the transaction itself and the ones spending its outputs, which are stored together,
+        // so that the output does not count in the balance while its spend is unknown.
+        if !held.is_empty() {
+            // Checked again now that phase 1 has stored the round's other transactions, whose
+            // inputs record spends, and with the outputs that another held transaction spends
+            // left out: those are stored with their spend after this phase, and the wallet
+            // would not search for them.
+            let spent_by_held: HashSet<(TxId, u32)> = held
+                .iter()
+                .flat_map(|held_tx| held_tx.spends.iter().copied())
+                .collect();
+            for held_tx in &mut held {
+                let outputs: Vec<(u32, String)> = held_tx
+                    .outputs
+                    .iter()
+                    .filter(|(index, _)| !spent_by_held.contains(&(held_tx.txid, *index)))
+                    .cloned()
+                    .collect();
+                held_tx.addresses =
+                    session.wallet_addresses_paid_unverified(&held_tx.txid, &outputs)?;
+            }
+            let tip = session
+                .db_mut()
+                .chain_height()
+                .map_err(|e| SlipstreamError::wallet("chain_height for a held transaction", &e))?;
+            if let Some(tip) = tip {
+                for held_tx in &held {
+                    for address in &held_tx.addresses {
+                        let Some(job) =
+                            held_address_job(&network, address, held_tx.mined_height, tip)?
+                        else {
+                            continue;
+                        };
+                        jobs.push(job);
+                    }
+                }
+            }
+        }
         stats.address_requests += jobs.len() as u64;
         let wide_tip = if options.wide_spend_search && !jobs.is_empty() {
             session
@@ -1569,20 +1639,48 @@ where
                 progress.as_deref(),
                 &mut stats,
             )
-            .await?;
+            .await;
+            let fetched = match fetched {
+                Ok(fetched) => fetched,
+                Err(err) => {
+                    held.retain(|held_tx| !stored_with_history.contains(&held_tx.txid));
+                    store_held_before_error(
+                        session,
+                        held,
+                        &network,
+                        &mut stats,
+                        progress.as_deref(),
+                    );
+                    return Err(err);
+                }
+            };
             match fetched {
                 AddressFetch::Fetched(history) => {
                     stats.wide_splits += u64::from(history.splits);
-                    let stored = store_address_history(
+                    let stored = match store_address_history(
                         session,
                         &network,
                         history,
                         &mut stats,
                         progress.as_deref(),
-                    )?;
+                    ) {
+                        Ok(stored) => stored,
+                        Err(err) => {
+                            held.retain(|held_tx| !stored_with_history.contains(&held_tx.txid));
+                            store_held_before_error(
+                                session,
+                                held,
+                                &network,
+                                &mut stats,
+                                progress.as_deref(),
+                            );
+                            return Err(err);
+                        }
+                    };
                     if options.lock_unverified_outputs {
                         stats.outputs_locked += lock_unverified_outputs(session, &stored)?;
                     }
+                    stored_with_history.extend(stored);
                     served = served.max(group.serves);
                 }
                 AddressFetch::GaveUp { err, sent } => {
@@ -1601,12 +1699,26 @@ where
                         "address history request failed after its retry — left for a later run"
                     );
                     if addresses_failed.len() >= MAX_FAILED_ADDRESSES_PER_RUN {
+                        held.retain(|held_tx| !stored_with_history.contains(&held_tx.txid));
+                        store_held_before_error(
+                            session,
+                            held,
+                            &network,
+                            &mut stats,
+                            progress.as_deref(),
+                        );
                         return Err(err);
                     }
                 }
             }
         }
         stats.address += address_started.elapsed();
+
+        // A held transaction that no address reply stored (the check failed, the reply did
+        // not hold it, or it needed no check) is stored now, as without the hold: an output
+        // still unverified is locked until a later check.
+        held.retain(|held_tx| !stored_with_history.contains(&held_tx.txid));
+        store_held(session, held, &network, &mut stats, progress.as_deref())?;
 
         // A round that fetched no txid and served no address request changed nothing in the
         // wallet DB, so the next round would get the same (all skipped) requests again
@@ -2092,6 +2204,172 @@ where
 }
 
 // ── Internal helpers ──────────────────────────────────────────────────────────
+
+/// A transaction fetched by a run after the pass whose storing waits for the check of the
+/// wallet addresses it pays ([`HeldTx::of`]).
+struct HeldTx {
+    txid: TxId,
+    raw: RawTransaction,
+    mined_height: BlockHeight,
+    /// Index and encoded address of each of its legacy transparent outputs.
+    outputs: Vec<(u32, String)>,
+    /// The outputs its transparent inputs spend.
+    spends: Vec<(TxId, u32)>,
+    /// The wallet addresses, encoded, that storing it would give an output of with an unknown
+    /// spend status ([`WalletSession::wallet_addresses_paid_unverified`]).
+    addresses: Vec<String>,
+}
+
+impl HeldTx {
+    /// The fetched transaction `raw` as a held one, when it is mined and storing it would give
+    /// the wallet a legacy transparent output whose spend status is unknown.
+    ///
+    /// Stored as it arrives, such an output would count in the wallet's total balance (a
+    /// verification lock keeps it out of the spendable value only) until its spend search, a
+    /// round later, found the transaction that spends it: with the deferred enhancement, after
+    /// the pass was reported complete, a spent output would show in the balance meanwhile.
+    fn of(
+        session: &WalletSession,
+        network: &crate::network::SlipstreamNetwork,
+        txid: TxId,
+        raw: &RawTransaction,
+    ) -> Result<Option<Self>, SlipstreamError> {
+        // Mined-height rule of `apply_txid_fetch`; an unmined transaction is not held.
+        if raw.height == 0 || raw.height > u64::from(u32::MAX) {
+            return Ok(None);
+        }
+        let mined_height = BlockHeight::from_u32(raw.height as u32);
+        // Placeholder branch id — harmless, see `apply_txid_fetch`.
+        let Ok(tx) = Transaction::read(&raw.data[..], zcash_protocol::consensus::BranchId::Sapling)
+        else {
+            // Not held: storing it reports the parse failure as before.
+            return Ok(None);
+        };
+        let outputs: Vec<(u32, String)> = tx
+            .transparent_bundle()
+            .map(|bundle| {
+                bundle
+                    .vout()
+                    .iter()
+                    .zip(0u32..)
+                    .filter_map(|(output, index)| {
+                        output
+                            .recipient_address()
+                            .map(|address| (index, address.encode(network)))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let addresses = session.wallet_addresses_paid_unverified(&txid, &outputs)?;
+        if addresses.is_empty() {
+            return Ok(None);
+        }
+        let spends = tx
+            .transparent_bundle()
+            .map(|bundle| {
+                bundle
+                    .prevouts()
+                    .map(|prevout| (TxId::from_bytes(*prevout.hash()), prevout.n()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        Ok(Some(Self {
+            txid,
+            raw: raw.clone(),
+            mined_height,
+            outputs,
+            spends,
+            addresses,
+        }))
+    }
+}
+
+/// Stores `held`, as a run without the hold stores a fetched transaction, in increasing mined
+/// height (a transaction before the ones that spend its outputs), and locks the outputs left
+/// with an unknown spend status.
+fn store_held(
+    session: &mut WalletSession,
+    mut held: Vec<HeldTx>,
+    network: &crate::network::SlipstreamNetwork,
+    stats: &mut EnhanceStats,
+    progress: Option<&Progress>,
+) -> Result<(), SlipstreamError> {
+    held.sort_by_key(|held_tx| held_tx.mined_height);
+    for held_tx in held {
+        let store_started = Instant::now();
+        apply_txid_fetch(
+            session,
+            held_tx.txid,
+            true,
+            Ok(Some(held_tx.raw)),
+            network,
+            stats,
+            progress,
+        )?;
+        stats.outputs_locked += lock_unverified_outputs(session, &[held_tx.txid])?;
+        stats.store += store_started.elapsed();
+    }
+    Ok(())
+}
+
+/// [`store_held`] on the way out of a run that ends with an error, one transaction at a time:
+/// what the run fetched is not fetched again by the next one. A failure to store is logged and
+/// the others are still stored; the run returns its own error.
+fn store_held_before_error(
+    session: &mut WalletSession,
+    held: Vec<HeldTx>,
+    network: &crate::network::SlipstreamNetwork,
+    stats: &mut EnhanceStats,
+    progress: Option<&Progress>,
+) {
+    let mut held = held;
+    held.sort_by_key(|held_tx| held_tx.mined_height);
+    for held_tx in held {
+        if let Err(err) = store_held(session, vec![held_tx], network, stats, progress) {
+            warn!(%err, "a held transaction was not stored — left queued for a later run");
+        }
+    }
+}
+
+/// The check of `address` for a held transaction mined at `mined_height`, with the wallet's
+/// chain tip at `tip`: the spend search the wallet issues for an output it holds with an unknown
+/// spend status (mined transactions with any outputs, from the block the output was mined in,
+/// over one default expiry interval ending no later than the tip), widened through the tip by
+/// the run as the wallet's own are. `None` when the transaction is above the tip.
+fn held_address_job(
+    network: &crate::network::SlipstreamNetwork,
+    address: &str,
+    mined_height: BlockHeight,
+    tip: BlockHeight,
+) -> Result<Option<AddressJob>, SlipstreamError> {
+    use zcash_protocol::consensus::{BranchId, default_tx_expiry_delta};
+    if mined_height > tip {
+        return Ok(None);
+    }
+    let decoded = transparent::address::TransparentAddress::decode(network, address)
+        .map_err(|e| SlipstreamError::Wallet(format!("held transaction address: {e}")))?;
+    let delta = default_tx_expiry_delta(BranchId::for_height(network, mined_height));
+    let end = tip.min(mined_height + delta) + 1;
+    let request = TransactionDataRequest::transactions_involving_address(
+        TransparentReceiver::Legacy(decoded),
+        mined_height,
+        Some(end),
+        None,
+        TransactionStatusFilter::Mined,
+        OutputStatusFilter::All,
+    );
+    let TransactionDataRequest::TransactionsInvolvingAddress(tia) = request else {
+        return Err(SlipstreamError::Wallet(
+            "the check of a held transaction is not an address request".into(),
+        ));
+    };
+    Ok(Some(AddressJob {
+        tia,
+        address: address.to_owned(),
+        end,
+        serves: RoundServed::OtherRequests,
+    }))
+}
 
 /// Apply the result of a `GetTransaction` fetch for one `GetStatus` or `Enhancement` request.
 /// Returns `Err` when the fetch failed or when the DB write failed: the caller distinguishes
@@ -6505,6 +6783,200 @@ mod tests {
             spendable,
             "what the wallet offers for spending is unchanged"
         );
+    }
+
+    /// A version 5 transaction with one transparent input, spending output 0 of `prevout`, and
+    /// nothing else.
+    fn transaction_spending_output_of(prevout: &TxId) -> Vec<u8> {
+        let mut tx = transaction_spending(0);
+        // The prevout hash follows the header (five 4-byte fields) and the input count (1 byte).
+        tx[21..53].copy_from_slice(prevout.as_ref());
+        tx
+    }
+
+    /// A transaction fetched after the pass that pays the wallet a transparent output, spent
+    /// later by a transaction the wallet does not hold yet, is stored only with the reply to the
+    /// check of its address, which holds the spend too: the spent output never counts in the
+    /// wallet's balance, and is not locked.
+    #[tokio::test]
+    async fn a_spent_output_found_after_the_pass_is_stored_with_its_spend() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let tip = SPEND_SEARCH_FIRST + 20;
+        let mut session = spend_search_wallet(&dir, tip);
+        let address = first_transparent_address(&dir);
+        let paying = transaction_paying(&script_of(&address), 250_000, 31);
+        let paying_txid = Transaction::read(&paying[..], zcash_protocol::consensus::BranchId::Nu5)
+            .expect("the transaction parses")
+            .txid();
+        let spending = transaction_spending_output_of(&paying_txid);
+        queue_transaction_request(&dir, paying_txid.as_ref(), false);
+
+        // The address check answers with both transactions, and notes how many transparent
+        // outputs the wallet held when it was asked.
+        let held_when_asked = Arc::new(std::sync::Mutex::new(Vec::<i64>::new()));
+        let (history_server, _, _) = {
+            let held_when_asked = held_when_asked.clone();
+            let db_path = dir.path().join("data.db");
+            let reply = vec![
+                RawTransaction {
+                    data: paying.clone(),
+                    height: u64::from(SPEND_SEARCH_FIRST),
+                }
+                .encode_to_vec(),
+                RawTransaction {
+                    data: spending,
+                    height: u64::from(SPEND_SEARCH_FIRST + 5),
+                }
+                .encode_to_vec(),
+            ];
+            grpc::fixture_transport_answering(
+                move |path, _| {
+                    if path != GET_TADDRESS_TXIDS {
+                        return grpc::grpc_status_reply("5");
+                    }
+                    let outputs: i64 = rusqlite::Connection::open(&db_path)
+                        .expect("side connection")
+                        .query_row(
+                            "SELECT COUNT(*) FROM transparent_received_outputs",
+                            [],
+                            |row| row.get(0),
+                        )
+                        .expect("a count");
+                    held_when_asked.lock().expect("not poisoned").push(outputs);
+                    stream_reply(&reply)
+                },
+                false,
+            )
+            .await
+        };
+        let mut connections = FixtureConnections::default();
+        connections.serve(&address, Ok(history_server));
+
+        let (tx_server, _) = serving(vec![paying]).await;
+        let pool = FixtureTxPool::new(1, &[], vec![Ok(tx_server)]);
+        let own_connects = std::cell::Cell::new(0u32);
+        let stats = run_enhancement_pass_over(
+            &mut session,
+            &mut no_server(&own_connects),
+            &mut Advertises::new(PqTransparentSupport::Unsupported),
+            &StoppedClock(SystemTime::now()),
+            crate::network::SlipstreamNetwork::MAIN,
+            None,
+            &mut HashSet::new(),
+            &mut None,
+            None,
+            EnhanceOptions {
+                wide_spend_search: true,
+                ..after_the_pass()
+            },
+            Some(&mut connections),
+            Some(TxConnections::Fixture(pool.clone())),
+        )
+        .await
+        .expect("the run ends");
+
+        assert_eq!(
+            *held_when_asked.lock().expect("not poisoned"),
+            [0],
+            "the address is checked once, before the payment is stored"
+        );
+        assert_eq!(stats.txs_stored, 2, "the payment and its spend");
+        assert_eq!(stats.outputs_locked, 0, "nothing is left unverified");
+        assert_eq!(connections.opened, [address.as_str()]);
+        let unspent: i64 = rusqlite::Connection::open(dir.path().join("data.db"))
+            .expect("side connection")
+            .query_row(
+                "SELECT COUNT(*) FROM transparent_received_outputs tro
+                 WHERE NOT EXISTS (
+                     SELECT 1 FROM transparent_received_output_spends spend
+                     WHERE spend.transparent_received_output_id = tro.id
+                 )",
+                [],
+                |row| row.get(0),
+            )
+            .expect("a count");
+        assert_eq!(unspent, 0, "the output is stored with its spend");
+        assert!(spendable_values(&mut session, &address).is_empty());
+    }
+
+    /// A run after the pass that ends because the checks of the addresses its held transactions
+    /// pay keep failing still stores those transactions, locked, so that the next run does not
+    /// fetch them again.
+    #[tokio::test]
+    async fn held_transactions_are_stored_when_the_run_ends_with_an_error() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let tip = SPEND_SEARCH_FIRST + 20;
+        let mut session = spend_search_wallet(&dir, tip);
+        let addresses: Vec<String> = {
+            let db =
+                rusqlite::Connection::open(dir.path().join("data.db")).expect("side connection");
+            let mut statement = db
+                .prepare(
+                    "SELECT cached_transparent_receiver_address FROM addresses
+                     WHERE key_scope = 0 AND cached_transparent_receiver_address IS NOT NULL
+                     ORDER BY transparent_child_index LIMIT ?1",
+                )
+                .expect("a query");
+            statement
+                .query_map(
+                    [i64::try_from(MAX_FAILED_ADDRESSES_PER_RUN).expect("small")],
+                    |row| row.get(0),
+                )
+                .expect("rows")
+                .collect::<Result<_, _>>()
+                .expect("addresses")
+        };
+        assert_eq!(addresses.len(), MAX_FAILED_ADDRESSES_PER_RUN);
+        let mut payments = Vec::new();
+        for (id, address) in (31u8..).zip(&addresses) {
+            let paying = transaction_paying(&script_of(address), 250_000, id);
+            let txid = Transaction::read(&paying[..], zcash_protocol::consensus::BranchId::Nu5)
+                .expect("the transaction parses")
+                .txid();
+            queue_transaction_request(&dir, txid.as_ref(), false);
+            payments.push(paying);
+        }
+        let address_refs: Vec<&str> = addresses.iter().map(String::as_str).collect();
+        let (tx_server, _) = serving(payments).await;
+        let pool = FixtureTxPool::new(1, &[], vec![Ok(tx_server)]);
+        let mut connections = FixtureConnections::default();
+        for address in &address_refs {
+            for _ in 0..2 {
+                connections.serve(
+                    address,
+                    Err(SlipstreamError::Transport("no circuit in this test".into())),
+                );
+            }
+        }
+        let own_connects = std::cell::Cell::new(0u32);
+        let ended = run_enhancement_pass_over(
+            &mut session,
+            &mut no_server(&own_connects),
+            &mut Advertises::new(PqTransparentSupport::Unsupported),
+            &StoppedClock(SystemTime::now()),
+            crate::network::SlipstreamNetwork::MAIN,
+            None,
+            &mut HashSet::new(),
+            &mut None,
+            None,
+            after_the_pass(),
+            Some(&mut connections),
+            Some(TxConnections::Fixture(pool.clone())),
+        )
+        .await;
+        assert!(ended.is_err(), "the run ends with the last failed check");
+
+        let (outputs, locked): (i64, i64) = rusqlite::Connection::open(dir.path().join("data.db"))
+            .expect("side connection")
+            .query_row(
+                "SELECT COUNT(*), COUNT(lock_owner) FROM transparent_received_outputs",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .expect("counts");
+        let expected = i64::try_from(MAX_FAILED_ADDRESSES_PER_RUN).expect("small");
+        assert_eq!(outputs, expected, "every held transaction is stored");
+        assert_eq!(locked, expected, "and its output locked");
     }
 
     /// A transaction fetched after the pass can pay the wallet a transparent output whose spend
