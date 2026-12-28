@@ -24,6 +24,7 @@ use std::path::{Path, PathBuf};
 use rusqlite::Connection;
 use shardtree::{error::ShardTreeError, store::ShardStore};
 use tracing::info;
+use transparent::address::TransparentAddress;
 use zcash_client_backend::data_api::{
     AccountBirthday, AccountPurpose, WalletCommitmentTrees, WalletRead, WalletWrite,
     scanning::{ScanPriority, ScanRange},
@@ -31,6 +32,7 @@ use zcash_client_backend::data_api::{
 use zcash_client_backend::proto::service::TreeState;
 use zcash_client_backend::wallet::{LockOwner, OutputRef};
 use zcash_client_sqlite::{WalletDb, error::SqliteClientError};
+use zcash_keys::encoding::AddressCodec as _;
 use zcash_keys::keys::UnifiedFullViewingKey;
 use zcash_primitives::transaction::TxId;
 use zcash_protocol::{
@@ -705,6 +707,61 @@ impl WalletSession {
             .map_err(|e| wallet_err("unconfirmed transparent outputs", e))?;
         rows.collect::<Result<_, _>>()
             .map_err(|e| wallet_err("unconfirmed transparent outputs", e))
+    }
+
+    /// Of `outputs` (output index and address of each legacy transparent output of the
+    /// transaction `txid`, not stored yet), the addresses that storing the transaction would
+    /// give the wallet an output of with an unknown spend status: the address is one of the
+    /// wallet's and not a single-use (ephemeral) one, the wallet holds no record of the output
+    /// yet, and no spend of it is recorded. Each address once, in the order of `outputs`.
+    ///
+    /// Such an output counts in the wallet's total balance from the moment it is stored until
+    /// its spend is recorded or its address is checked. An output whose spend the wallet already
+    /// holds is linked to it as it is stored, and one at a single-use address is left out of
+    /// the balance by the wallet.
+    pub(crate) fn wallet_addresses_paid_unverified(
+        &self,
+        txid: &TxId,
+        outputs: &[(u32, TransparentAddress)],
+    ) -> Result<Vec<TransparentAddress>, SlipstreamError> {
+        if outputs.is_empty() {
+            return Ok(Vec::new());
+        }
+        let conn = self.transparent_reader()?;
+        let mut statement = conn
+            .prepare(
+                "SELECT
+                    EXISTS (
+                        SELECT 1 FROM addresses
+                        WHERE cached_transparent_receiver_address = ?2
+                        AND key_scope != ?4
+                    )
+                    AND NOT EXISTS (
+                        SELECT 1 FROM transparent_spend_map
+                        WHERE prevout_txid = ?1 AND prevout_output_index = ?3
+                    )
+                    AND NOT EXISTS (
+                        SELECT 1 FROM transparent_received_outputs tro
+                        JOIN transactions t ON t.id_tx = tro.transaction_id
+                        WHERE t.txid = ?1 AND tro.output_index = ?3
+                    )",
+            )
+            .map_err(|e| wallet_err("wallet addresses paid", e))?;
+        let mut addresses: Vec<TransparentAddress> = Vec::new();
+        for (index, address) in outputs {
+            // The wallet stores the address encoded.
+            let encoded = address.encode(&self.network);
+            let unverified: bool = statement
+                .query_row(
+                    rusqlite::params![txid.as_ref(), encoded, index, EPHEMERAL_KEY_SCOPE],
+                    |row| row.get(0),
+                )
+                .map_err(|e| wallet_err("wallet addresses paid", e))?;
+            if unverified && !addresses.contains(address) {
+                addresses.push(*address);
+            }
+        }
+        Ok(addresses)
     }
 
     /// The transparent outputs of the transaction `txid` whose spend status is unknown and
