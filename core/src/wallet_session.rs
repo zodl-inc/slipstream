@@ -24,6 +24,7 @@ use std::path::{Path, PathBuf};
 use rusqlite::Connection;
 use shardtree::{error::ShardTreeError, store::ShardStore};
 use tracing::info;
+use transparent::address::TransparentAddress;
 use zcash_client_backend::data_api::{
     AccountBirthday, AccountPurpose, WalletCommitmentTrees, WalletRead, WalletWrite,
     scanning::{ScanPriority, ScanRange},
@@ -31,6 +32,7 @@ use zcash_client_backend::data_api::{
 use zcash_client_backend::proto::service::TreeState;
 use zcash_client_backend::wallet::{LockOwner, OutputRef};
 use zcash_client_sqlite::{WalletDb, error::SqliteClientError};
+use zcash_keys::encoding::AddressCodec as _;
 use zcash_keys::keys::UnifiedFullViewingKey;
 use zcash_primitives::transaction::TxId;
 use zcash_protocol::{
@@ -707,7 +709,7 @@ impl WalletSession {
             .map_err(|e| wallet_err("unconfirmed transparent outputs", e))
     }
 
-    /// Of `outputs` (output index and encoded address of each legacy transparent output of the
+    /// Of `outputs` (output index and address of each legacy transparent output of the
     /// transaction `txid`, not stored yet), the addresses that storing the transaction would
     /// give the wallet an output of with an unknown spend status: the address is one of the
     /// wallet's and not a single-use (ephemeral) one, the wallet holds no record of the output
@@ -720,8 +722,8 @@ impl WalletSession {
     pub(crate) fn wallet_addresses_paid_unverified(
         &self,
         txid: &TxId,
-        outputs: &[(u32, String)],
-    ) -> Result<Vec<String>, SlipstreamError> {
+        outputs: &[(u32, TransparentAddress)],
+    ) -> Result<Vec<TransparentAddress>, SlipstreamError> {
         if outputs.is_empty() {
             return Ok(Vec::new());
         }
@@ -745,16 +747,18 @@ impl WalletSession {
                     )",
             )
             .map_err(|e| wallet_err("wallet addresses paid", e))?;
-        let mut addresses: Vec<String> = Vec::new();
+        let mut addresses: Vec<TransparentAddress> = Vec::new();
         for (index, address) in outputs {
+            // The wallet stores the address encoded.
+            let encoded = address.encode(&self.network);
             let unverified: bool = statement
                 .query_row(
-                    rusqlite::params![txid.as_ref(), address, index, EPHEMERAL_KEY_SCOPE],
+                    rusqlite::params![txid.as_ref(), encoded, index, EPHEMERAL_KEY_SCOPE],
                     |row| row.get(0),
                 )
                 .map_err(|e| wallet_err("wallet addresses paid", e))?;
             if unverified && !addresses.contains(address) {
-                addresses.push(address.clone());
+                addresses.push(*address);
             }
         }
         Ok(addresses)

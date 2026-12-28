@@ -60,8 +60,8 @@ workspace.
   its spend: after a restore with Tor on, the balance could read too high for a while after the
   sync was reported complete. An output that another transaction of the round spends needs no
   check. A transaction whose check fails, or that the reply does not hold, is stored after the
-  round's checks, or before the run ends with a fetch or storage error, and its outputs are
-  locked as before.
+  round's checks, also when the round ends with an error, and its outputs are locked as
+  before.
   Not covered: a transaction paying several wallet addresses is stored with the first reply
   that holds it, so its output at another address counts until that address's reply is stored
   in the same round, and a transaction of a reply that pays another wallet address is stored
