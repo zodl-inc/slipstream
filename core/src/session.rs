@@ -2008,7 +2008,7 @@ mod tests {
             crate::ohttp::OhttpNetworks::default(),
         );
         assert!(!cfg.defer_display_enhancement_enabled(false));
-        let mut acquire = Box::pin(progress.broadcast_guard());
+        let mut acquire = std::pin::pin!(progress.broadcast_guard());
         let waker = std::task::Waker::noop();
         let mut cx = std::task::Context::from_waker(waker);
         let std::task::Poll::Ready(_guard) = acquire.as_mut().poll(&mut cx) else {
