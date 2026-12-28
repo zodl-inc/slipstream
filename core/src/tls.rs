@@ -20,9 +20,12 @@
 //! `prefer-post-quantum` (non-FIPS build): TLS 1.3 handshakes offer the hybrid post-quantum key
 //! exchange X25519MLKEM768 first, with an X25519 share alongside, so a server without the hybrid
 //! group still completes in one round trip on X25519. TLS 1.2 servers get a classical key
-//! exchange as before. The OHTTP client (relay requests, key configuration fetches,
-//! DNS-over-HTTPS) and the lightwalletd gRPC connections (`GrpcConnector`) pass the provider
-//! explicitly, so they offer X25519MLKEM768 whatever the process-wide default is.
+//! exchange as before. The OHTTP client and the lightwalletd gRPC connections (`GrpcConnector`)
+//! pass the provider explicitly, so they offer X25519MLKEM768 whatever the process-wide default
+//! is. The OHTTP client's connections to its relays (relay requests and key configuration
+//! fetches) go further: TLS 1.3 with X25519MLKEM768 as the only key exchange group
+//! (`relay_crypto_provider`), so a relay that does not negotiate it is refused. Its
+//! DNS-over-HTTPS queries keep the classical fallback.
 //!
 //! Arti (its TLS to Tor relays) builds its TLS configuration from the process-wide default
 //! provider, and so does `zcash_client_backend`'s Tor HTTP client. Rustls picks that default by
@@ -53,6 +56,45 @@ type BoxError = Box<dyn std::error::Error + Send + Sync>;
 pub(crate) fn crypto_provider() -> CryptoProvider {
     rustls::crypto::aws_lc_rs::default_provider()
 }
+
+/// The provider of the OHTTP relay connections: [`crypto_provider`] with the hybrid post-quantum
+/// key exchange X25519MLKEM768 as its only key exchange group ([`relay_provider_from`]). Its
+/// cipher suites, signature verification algorithms and the rest are those of
+/// [`crypto_provider`]. A relay connection built on it (TLS 1.3 only, [`RELAY_TLS_VERSIONS`]) has
+/// no classical fallback: a server that does not offer X25519MLKEM768 fails the handshake. Every
+/// other connection keeps [`crypto_provider`], with its classical groups.
+///
+/// An error when this build's provider has no X25519MLKEM768 (a FIPS build of rustls, for one,
+/// leaves it out): the relay connections then fail with that error, never on a classical group.
+pub(crate) fn relay_crypto_provider() -> Result<CryptoProvider, String> {
+    relay_provider_from(crypto_provider())
+}
+
+/// `provider` with X25519MLKEM768 as its only key exchange group, or an error when it does not
+/// offer X25519MLKEM768.
+pub(crate) fn relay_provider_from(provider: CryptoProvider) -> Result<CryptoProvider, String> {
+    let kx_groups: Vec<_> = provider
+        .kx_groups
+        .iter()
+        .copied()
+        .filter(|group| group.name() == NamedGroup::X25519MLKEM768)
+        .collect();
+    if kx_groups.is_empty() {
+        return Err(
+            "relay TLS requires the key exchange X25519MLKEM768, not available in this build"
+                .to_string(),
+        );
+    }
+    Ok(CryptoProvider {
+        kx_groups,
+        ..provider
+    })
+}
+
+/// The protocol versions of the OHTTP relay connections: TLS 1.3 only (the hybrid key exchange
+/// is a TLS 1.3 group).
+pub(crate) static RELAY_TLS_VERSIONS: &[&rustls::SupportedProtocolVersion] =
+    &[&rustls::version::TLS13];
 
 /// Whether `provider` offers the hybrid post-quantum key exchange X25519MLKEM768.
 fn offers_post_quantum(provider: &CryptoProvider) -> bool {
@@ -378,6 +420,70 @@ mod tests {
         assert!(groups.contains(&NamedGroup::X25519), "{groups:?}");
     }
 
+    /// The relay provider offers X25519MLKEM768 and nothing else, on TLS 1.3 only, with the
+    /// cipher suites of Slipstream's provider.
+    #[test]
+    fn relay_provider_offers_only_the_hybrid_group() {
+        let relay = relay_crypto_provider().expect("this build offers X25519MLKEM768");
+        let groups: Vec<NamedGroup> = relay.kx_groups.iter().map(|group| group.name()).collect();
+        assert_eq!(groups, [NamedGroup::X25519MLKEM768]);
+        let suites = |provider: &CryptoProvider| -> Vec<rustls::CipherSuite> {
+            provider
+                .cipher_suites
+                .iter()
+                .map(|suite| suite.suite())
+                .collect()
+        };
+        assert_eq!(suites(&relay), suites(&crypto_provider()));
+        assert_eq!(
+            RELAY_TLS_VERSIONS
+                .iter()
+                .map(|version| version.version)
+                .collect::<Vec<_>>(),
+            [rustls::ProtocolVersion::TLSv1_3]
+        );
+    }
+
+    /// A provider without X25519MLKEM768 (ring's, or aws-lc-rs's classical groups alone, as a
+    /// build without the hybrid group would have) gives no relay provider, with an error that
+    /// names the missing group, instead of an empty group list.
+    #[test]
+    #[allow(clippy::disallowed_methods)] // ring's provider is the case
+    fn relay_provider_needs_the_hybrid_group() {
+        let classical = CryptoProvider {
+            kx_groups: vec![
+                rustls::crypto::aws_lc_rs::kx_group::X25519,
+                rustls::crypto::aws_lc_rs::kx_group::SECP256R1,
+            ],
+            ..crypto_provider()
+        };
+        for provider in [classical, rustls::crypto::ring::default_provider()] {
+            let error = relay_provider_from(provider).expect_err("refused");
+            assert!(error.contains("X25519MLKEM768"), "{error}");
+            assert!(error.contains("not available in this build"), "{error}");
+        }
+    }
+
+    /// The lightwalletd gRPC configuration (direct, and inside Tor streams) keeps the hybrid group
+    /// first with the classical fallback: only the OHTTP relay connections are hybrid-only.
+    #[test]
+    fn grpc_config_keeps_the_classical_fallback() {
+        let config = grpc_client_config(webpki_root_store()).expect("gRPC config");
+        let groups: Vec<NamedGroup> = config
+            .crypto_provider()
+            .kx_groups
+            .iter()
+            .map(|group| group.name())
+            .collect();
+        assert_eq!(
+            groups.first(),
+            Some(&NamedGroup::X25519MLKEM768),
+            "{groups:?}"
+        );
+        assert!(groups.contains(&NamedGroup::X25519), "{groups:?}");
+        assert!(groups.len() > 1, "{groups:?}");
+    }
+
     /// What the loopback gRPC server saw: the negotiated key exchange and handshake kind, and
     /// the scheme, authority and path of each request.
     #[derive(Debug, Default)]
@@ -604,8 +710,8 @@ mod tests {
         arti_client();
     }
 
-    /// ring installed first: it stays the default and Arti uses it, while OHTTP and gRPC TLS
-    /// still negotiate X25519MLKEM768.
+    /// ring installed first: it stays the default and Arti uses it, while OHTTP TLS (to a relay
+    /// and to a DNS-over-HTTPS resolver) and gRPC TLS still negotiate X25519MLKEM768.
     #[allow(clippy::disallowed_methods)] // the scenario is a ring default
     async fn ring_first() {
         rustls::crypto::ring::default_provider()
@@ -619,7 +725,16 @@ mod tests {
         );
         let default = CryptoProvider::get_default().expect("ring default");
         assert!(!offers_post_quantum(default));
-        crate::ohttp::tests::assert_ohttp_tls_negotiates(NamedGroup::X25519MLKEM768).await;
+        crate::ohttp::tests::assert_ohttp_tls_negotiates(
+            crate::ohttp::HttpsPeer::Relay,
+            NamedGroup::X25519MLKEM768,
+        )
+        .await;
+        crate::ohttp::tests::assert_ohttp_tls_negotiates(
+            crate::ohttp::HttpsPeer::DnsResolver,
+            NamedGroup::X25519MLKEM768,
+        )
+        .await;
         assert_grpc_negotiates_post_quantum().await;
         arti_client();
         assert!(!offers_post_quantum(

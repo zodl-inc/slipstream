@@ -10,6 +10,45 @@ workspace.
 
 ## [Unreleased]
 
+### Changed
+
+- **Breaking for relay operators.** The OHTTP client's TLS connections to its relays (relay
+  requests and key configuration fetches, which go to the relay's origin) are post-quantum
+  only: TLS 1.3 with the hybrid key exchange X25519MLKEM768 as the only group offered, with no
+  classical fallback and no setting to turn it off. A relay must accept X25519MLKEM768 on TLS
+  1.3; one that does not is refused before anything is sent. To check a relay, complete a
+  TLS 1.3 handshake offering that group alone, for example with OpenSSL 3.5 or later:
+  `openssl s_client -connect <relay host>:443 -servername <relay host> -tls1_3 -groups
+  X25519MLKEM768`, which must connect and report the group as the negotiated key exchange.
+  - A refusal by alert (handshake failure, protocol version or insufficient security) or by
+    the client finding no common version or group in the server's answer is a transport
+    failure, exactly like a reset connection: the relay is reported failed and held out of the
+    next choices, a request drawn to it moves to another relay of the list, and health records
+    `TransportUnavailable` (outage evidence). Such a refusal comes before the handshake is
+    authenticated, so it is never taken as a configuration fault; its message (`tls relay:
+    ...`) only adds the requirement as a possible cause.
+  - A relay connection that completes on anything but TLS 1.3 with X25519MLKEM768 is refused
+    after the handshake, in release builds too (a configuration error; the relay
+    configuration offers nothing else, so this does not happen with it).
+  - A build whose rustls provider has no X25519MLKEM768 (a FIPS build of rustls, for one) gets
+    a client whose relay connections fail with "relay TLS requires the key exchange
+    X25519MLKEM768, not available in this build"; its DNS fallback still works.
+  - Each connection takes its TLS configuration by the kind of peer it goes to (relay or
+    DNS-over-HTTPS resolver), never by matching the host, and the two kinds never share a pooled
+    connection. The client opens no connection to a gateway: a gateway is reached only through
+    a relay.
+  - Cipher suites, ALPN, trust anchors, hostname checks and the disabled resumption are
+    unchanged. Every other TLS connection is unchanged: the OHTTP client's DNS-over-HTTPS
+    queries and lightwalletd gRPC (direct and over Tor) offer X25519MLKEM768 first with the
+    classical fallback, and the process-wide default provider
+    (`install_default_crypto_provider`, used by Arti for its TLS to Tor relays) is not changed.
+- `zodl-ohttp-client` is updated to 3.0.0 (same features), on `ed25519-dalek` 3 (was 2). A
+  signing or relay weights key that is a non-canonical encoding or has a small-order component
+  is now refused where the configuration is built (`ConfigError`, `RelayWeightsKeyError`); an
+  honestly generated key is never either. Envelope verification and the wire format are
+  unchanged. The client crate's own HTTP client, whose relay TLS 3.0.0 makes hybrid only, is
+  not compiled into Slipstream.
+
 ## [0.10.0] - 2026-12-24
 
 ### Added
