@@ -585,6 +585,25 @@ pub struct SyncReport {
 pub struct FetchStatsTotals {
     pub blocks: u64,
     pub bytes: u64,
+    /// What the stream health did over the pass's fetches (`fetch::StreamHealth`).
+    pub health: crate::fetch::FetchHealth,
+    /// Each block download worker's blocks, bytes and time waited on the network, summed
+    /// over the pass's fetches by the worker's place.
+    pub workers: Vec<crate::fetch::WorkerRate>,
+}
+
+impl FetchStatsTotals {
+    /// Adds the health counters and the per-worker rates of one fetch of the pass.
+    pub fn merge_health(&mut self, fetch: &FetchStats) {
+        self.health.merge(&fetch.health);
+        if self.workers.len() < fetch.workers.len() {
+            self.workers
+                .resize(fetch.workers.len(), crate::fetch::WorkerRate::default());
+        }
+        for (mine, theirs) in self.workers.iter_mut().zip(&fetch.workers) {
+            mine.merge(theirs);
+        }
+    }
 }
 
 #[derive(Debug, Default, Clone)]
@@ -592,6 +611,57 @@ pub struct ScanStatsTotals {
     pub blocks: u64,
     pub sapling_received: u64,
     pub orchard_received: u64,
+}
+
+/// The plan of the block download of `start..=end` under `config`, with Tor on or off.
+///
+/// With Tor on, the workers and the span of a request are the Tor values of the
+/// configuration (`tor_fetch_streams`, `tor_chunk_blocks`) and the stream health is armed
+/// (`tor_fetch_health`). A boost never takes the block streams past the most a fetch opens
+/// without Tor (the base workers and the boost's extra ones).
+pub(crate) fn fetch_plan(config: &EngineConfig, tor_on: bool, start: u64, end: u64) -> FetchPlan {
+    let roomy = config.memory_budget_bytes >= crate::config::EngineConfig::DEFAULT_MEMORY_BUDGET;
+    // Smaller plan chunks when bulk rides OHTTP (whole-chunk buffered responses, gateway
+    // response cap) — connector::bulk_chunk_blocks; unchanged for direct gRPC.
+    let mut chunk_blocks =
+        crate::connector::bulk_chunk_blocks(&config.ohttp, config.chunk_blocks, &config.endpoint);
+    let mut streams = config.fetch_streams;
+    if tor_on {
+        chunk_blocks = chunk_blocks.min(config.tor_chunk_blocks.unwrap_or(chunk_blocks));
+        if roomy {
+            streams = config.tor_fetch_streams;
+        }
+    }
+    let mut plan = FetchPlan::new(start, end, chunk_blocks, streams);
+    // T6.8-S: byte-budgeted sub-chunk splitting (sandblasting-era survival).
+    plan.split_bytes = config.chunk_split_bytes;
+    // [v0.7 P2] Arm the wire-collapse detector only when the engine has
+    // somewhere to fail over TO (and the kill switch is on). Tor passes
+    // never have alternates armed (the probe is skipped there too).
+    if config.wire_failover && !config.alternate_endpoints.is_empty() {
+        plan.failover = Some(crate::fetch::WireFailoverArm::default());
+    }
+    // Adaptive prefetch while the scan waits for blocks (fetch::FetchBoost). Extra
+    // block streams only through an OHTTP gateway and where the memory budget is
+    // not derated for a small device.
+    if config.fetch_boost {
+        let gateway = crate::ohttp::relay_for(&config.ohttp, &config.endpoint.host).is_some();
+        let most = config.fetch_streams + crate::fetch::BOOST_EXTRA_OHTTP_STREAMS;
+        plan.boost = Some(crate::fetch::FetchBoost {
+            extra_streams: if gateway && roomy {
+                crate::fetch::BOOST_EXTRA_OHTTP_STREAMS.min(most.saturating_sub(streams))
+            } else {
+                0
+            },
+        });
+    }
+    if tor_on && config.tor_fetch_health {
+        plan.health = Some(crate::fetch::StreamHealth {
+            cut_slow: config.tor_fetch_cut_slow,
+            ..crate::fetch::StreamHealth::default()
+        });
+    }
+    plan
 }
 
 /// Requests an abort of the wrapped task when dropped, instead of leaving it to keep running
@@ -844,37 +914,7 @@ pub async fn run_to_completion(
                 }))
             }));
         }
-        // Smaller plan chunks when bulk rides OHTTP (whole-chunk buffered responses, gateway
-        // response cap) — connector::bulk_chunk_blocks; unchanged for direct gRPC.
-        let chunk_blocks = crate::connector::bulk_chunk_blocks(
-            &config.ohttp,
-            config.chunk_blocks,
-            &config.endpoint,
-        );
-        let mut plan = FetchPlan::new(start, end, chunk_blocks, config.fetch_streams);
-        // T6.8-S: byte-budgeted sub-chunk splitting (sandblasting-era survival).
-        plan.split_bytes = config.chunk_split_bytes;
-        // [v0.7 P2] Arm the wire-collapse detector only when the engine has
-        // somewhere to fail over TO (and the kill switch is on). Tor passes
-        // never have alternates armed (the probe is skipped there too).
-        if config.wire_failover && !config.alternate_endpoints.is_empty() {
-            plan.failover = Some(crate::fetch::WireFailoverArm::default());
-        }
-        // Adaptive prefetch while the scan waits for blocks (fetch::FetchBoost). Extra
-        // block streams only through an OHTTP gateway and where the memory budget is
-        // not derated for a small device.
-        if config.fetch_boost {
-            let gateway = crate::ohttp::relay_for(&config.ohttp, &config.endpoint.host).is_some();
-            let roomy =
-                config.memory_budget_bytes >= crate::config::EngineConfig::DEFAULT_MEMORY_BUDGET;
-            plan.boost = Some(crate::fetch::FetchBoost {
-                extra_streams: if gateway && roomy {
-                    crate::fetch::BOOST_EXTRA_OHTTP_STREAMS
-                } else {
-                    0
-                },
-            });
-        }
+        let plan = fetch_plan(config, tor.is_some(), start, end);
         let fetch_networks = Arc::clone(&config.ohttp);
         let endpoint = config.endpoint.clone();
         // Clone the progress Arc for the fetch task so it can bump fetched_blocks.
@@ -1059,6 +1099,7 @@ pub async fn run_to_completion(
         report.ranges_processed += 1;
         report.fetch.blocks += fetch_stats.blocks;
         report.fetch.bytes += fetch_stats.bytes;
+        report.fetch.merge_health(&fetch_stats);
         report.fetch_elapsed += fetch_stats.elapsed;
         // [v0.7 P0] wire health: pass-total bytes + the worst sustained
         // 5 s window across ranges (skip windowless ranges, e.g. tiny tips).
@@ -1099,13 +1140,7 @@ pub async fn run_to_completion(
         report.scan_pass2 += scan_stats.scan_pass2;
         report.census_sapling.merge(&scan_stats.census_sapling);
         report.census_orchard.merge(&scan_stats.census_orchard);
-        report.enhance.requests += scan_stats.interleaved_enhance.requests;
-        report.enhance.txs_stored += scan_stats.interleaved_enhance.txs_stored;
-        report.enhance.statuses_set += scan_stats.interleaved_enhance.statuses_set;
-        report.enhance.skipped += scan_stats.interleaved_enhance.skipped;
-        report.enhance.fetch_wait += scan_stats.interleaved_enhance.fetch_wait;
-        report.enhance.store += scan_stats.interleaved_enhance.store;
-        report.enhance.address += scan_stats.interleaved_enhance.address;
+        report.enhance.merge(&scan_stats.interleaved_enhance);
 
         // F1: accumulate scanned blocks for next iteration's whole-pass denominator.
         scanned_so_far_in_pass += scan_stats.blocks;
@@ -1154,16 +1189,15 @@ pub async fn run_to_completion(
                     skipped_keys,
                     pq_support.for_server(&config.endpoint),
                     tor.map(|t| (&config.ohttp, t, &config.endpoint)),
+                    crate::enhance::EnhanceOptions::for_pass(config, tor.is_some()),
                 ),
             )
             .await;
             match enhance_result {
                 Ok(enhance_stats) => {
-                    // Accumulate into report so stage-split in engine.rs sums all runs.
-                    report.enhance.requests += enhance_stats.requests;
-                    report.enhance.txs_stored += enhance_stats.txs_stored;
-                    report.enhance.statuses_set += enhance_stats.statuses_set;
-                    report.enhance.skipped += enhance_stats.skipped;
+                    // Accumulate into report so stage-split in engine.rs sums all runs,
+                    // their fetch, store and address times included.
+                    report.enhance.merge(&enhance_stats);
                 }
                 Err(err) => {
                     warn!(
@@ -4600,6 +4634,91 @@ mod tests {
         assert_eq!(report.ranges_processed, 2);
         assert_eq!(report.fetch.blocks, 15_000);
         assert_eq!(report.scan.blocks, 14_500);
+    }
+
+    /// The block download plan follows Tor: the stream health with Tor on, for stalled
+    /// streams only by default, and the configured Tor workers (four by default, as without
+    /// Tor); a derated device keeps its workers; and with the stream health off, the plan
+    /// with Tor on is the plan without it.
+    #[test]
+    fn the_fetch_plan_follows_tor() {
+        use crate::ohttp::tests::{example_networks, testnet_gateway};
+        let plain = |host: &str, networks: crate::ohttp::OhttpNetworks| {
+            EngineConfig::new(
+                crate::Network::TestNetwork,
+                std::path::PathBuf::from("/tmp/data.db"),
+                crate::config::Endpoint {
+                    host: host.into(),
+                    port: 443,
+                    tls: true,
+                },
+                networks,
+            )
+        };
+        let gateway = plain(testnet_gateway(), example_networks());
+        let shape = |plan: &FetchPlan| {
+            (
+                plan.streams,
+                plan.chunk_blocks,
+                plan.boost.map(|boost| boost.extra_streams),
+                plan.health.is_some(),
+            )
+        };
+        let cuts_slow = |plan: &FetchPlan| plan.health.is_some_and(|health| health.cut_slow);
+
+        let direct = fetch_plan(&gateway, false, 1, 100_000);
+        assert_eq!(shape(&direct), (4, 2_000, Some(2), false));
+        let over_tor = fetch_plan(&gateway, true, 1, 100_000);
+        assert_eq!(
+            shape(&over_tor),
+            (4, 2_000, Some(2), true),
+            "the same workers and boost, and the stream health"
+        );
+        assert!(!cuts_slow(&over_tor), "stalled streams only");
+        assert_eq!(over_tor.split_bytes, direct.split_bytes);
+        assert_eq!(
+            over_tor.buffer_bound_bytes(4),
+            direct.buffer_bound_bytes(4),
+            "the same bound on buffered blocks"
+        );
+
+        // More Tor workers when asked for: no boost on top of six, and two more sub-chunks.
+        let mut six = gateway.clone();
+        six.tor_fetch_streams = 6;
+        six.tor_fetch_cut_slow = true;
+        let six = fetch_plan(&six, true, 1, 100_000);
+        assert_eq!(shape(&six), (6, 2_000, Some(0), true));
+        assert!(cuts_slow(&six));
+        assert_eq!(
+            six.buffer_bound_bytes(6) - direct.buffer_bound_bytes(4),
+            2 * direct.split_bytes
+        );
+
+        let mut tuned = gateway.clone();
+        tuned.tor_chunk_blocks = Some(500);
+        assert_eq!(fetch_plan(&tuned, true, 1, 100_000).chunk_blocks, 500);
+        assert_eq!(fetch_plan(&tuned, false, 1, 100_000).chunk_blocks, 2_000);
+
+        // A server that is not a gateway keeps its span over Tor.
+        let server = plain("server.invalid", crate::ohttp::OhttpNetworks::default());
+        assert_eq!(
+            shape(&fetch_plan(&server, true, 1, 100_000)),
+            (4, 10_000, Some(0), true)
+        );
+
+        // A device with a derated memory budget keeps the workers it had.
+        let small = gateway
+            .clone()
+            .scaled_for_device_memory(2 * 1024 * 1024 * 1024);
+        assert_eq!(fetch_plan(&small, true, 1, 100_000).streams, 4);
+
+        // The stream health off: the plan with Tor on is the plan without it.
+        let mut off = gateway.clone();
+        off.tor_fetch_health = false;
+        assert_eq!(
+            shape(&fetch_plan(&off, true, 1, 100_000)),
+            shape(&fetch_plan(&off, false, 1, 100_000))
+        );
     }
 
     /// F3: EnhanceStats fields in SyncReport accumulate correctly across multiple ranges.

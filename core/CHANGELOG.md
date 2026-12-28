@@ -10,6 +10,195 @@ workspace.
 
 ## [Unreleased]
 
+## [0.10.0] - 2026-12-24
+
+### Added
+
+- Broadcast guard: `Progress::broadcast_guard()` and `SlipstreamHandle::broadcast_guard()`
+  (async) return a `BroadcastGuard`; `SlipstreamHandle::broadcast_guard_waiter()` returns a
+  `BroadcastGuardWaiter` for hosts that cannot await. With Tor on, the deferred enhancement
+  fetches the wallet's own transactions by txid after the session has reported the pass
+  complete, so a broadcast refused only while the state is `Syncing` can go out while those
+  fetches run, and the server can link the new transaction to the wallet's history by their
+  timing. Before a migration transfer, or any other broadcast, take a guard and keep it until
+  the broadcast has returned; drop it afterwards. The guard guarantees:
+  - Taking it waits until the deferred enhancement run in progress has ended. A run stops at
+    its next safe point, after the slice in flight (at most 256 transactions) or the tip probe
+    after it, and leaves the rest queued.
+  - While any guard is held, no deferred enhancement run starts: a pass that would start one
+    leaves the work queued. Sync passes, stops and shutdown are never held back by a guard.
+  - After the last guard is dropped, the queued work resumes, no sooner than
+    `broadcast::DEFERRED_RESUME_DELAY` (5 s) after the release. Guards are counted.
+  - With Tor off nothing is deferred: the guard is ready at once and changes nothing.
+
+  Take the guard first, then check the state: a pass may have started while the guard was
+  being taken, since the guard does not hold passes back. A host that refuses a migration
+  broadcast while the state is `Syncing` makes that check once the guard is ready, and drops
+  the guard when it refuses.
+
+  The C and JNI wrappers call `SlipstreamHandle::broadcast_guard_waiter()`, which returns at
+  once with the guard counted, then `BroadcastGuardWaiter::wait()` on a host thread (never on a
+  task of the handle's runtime), and keep the guard until the broadcast has returned, for
+  example boxed behind an opaque pointer that a release call frees. Neither the wait nor the
+  release needs the handle, so they do not go through the wrapper's one-call-at-a-time handle
+  queue, and a stop or a snapshot is not held up by the wait. A stop ends the wait. Dropping
+  the waiter before it is ready releases the guard.
+
+- `EngineConfig::spend_search_range` (`SpendSearchRange::FollowTor` by default: through the
+  tip with Tor on, window by window with Tor off; `ThroughTip` and `Windows` set it whatever Tor
+  is) and `EngineConfig::wide_spend_search_enabled`. When it is on, the search for the spend of
+  a transparent output asks for the address's history from the start of the wallet's request
+  through the chain tip in one `GetTaddressTxids`, and records the address as checked through
+  the tip, instead of one request per window of the default expiry delta (41 blocks).
+  - A reply of more than 10,000 transactions or 32 MiB is dropped, and the first part of the
+    range is asked for instead (up to the highest block received, else half), until a reply
+    fits. The wallet records that part as checked and its next request goes on from there, so
+    nothing is remembered about the address and a later pass does not ask the oversized range
+    again.
+  - After a wide request that was sent and failed, the address is asked window by window for
+    the rest of the sync pass. A connection that did not open does not count.
+- `EngineConfig::TOR_ISOLATED_CONNECT_TIMEOUT` (10 s): the per-attempt timeout of the Tor
+  connect of an isolated enhancement request (a transaction fetch or an address history request)
+  to an OHTTP gateway. The other OHTTP-over-Tor connects keep 30 s per attempt.
+- `enhance::EnhanceStats`: counters of the transaction fetches and the address history requests
+  (requests, duplicates, fetches, retries, failures, distinct addresses, connections opened and
+  reused) with `enhance::Latency` (`count`, `total`, `shortest`, `longest`, `mean`; its fields
+  are private) of the transaction fetches,
+  the address connects and the address fetches, and `EnhanceStats::merge`.
+  `grpc::net_stats::Totals`: `tor_connect_attempts`, `tor_connect_timeouts`,
+  `tor_connect_failures` and `rpc_timeouts`. The pass summary logs them (`enhance requests`, and
+  the new fields of `pass network split`), and every enhancement run logs its own at debug level
+  (`enhancement run`). The lines carry counts and durations only.
+
+- Transaction fetch pool. `EngineConfig::tor_tx_fetch_circuits` (`TxFetchCircuits::Pool(4)` by
+  default, 1 to 16): with Tor on and an OHTTP gateway, the transaction fetches of enhancement
+  (`GetTransaction`, for a transaction's details or its status) share a pool of that many
+  isolated connections. Each has a circuit of its own and keeps its OHTTP client and channel; a
+  fetch goes over one picked at random, and a connection is replaced after a failed fetch or
+  after 10 minutes. Address history requests never use the pool. `TxFetchCircuits::PerFetch`
+  gives every fetch a circuit of its own, as before; a server reached directly over Tor always
+  gets that. `EngineConfig::enhance_fetch_concurrency` (default 8, 1 to 16) sets how many
+  fetches are in flight at once.
+- Deferred enhancement. `EngineConfig::defer_display_enhancement`
+  (`DeferDisplayEnhancement::FollowTor` by default: on with Tor on, off with Tor off; `Always`
+  and `Never` set it whatever Tor is) and `EngineConfig::defer_display_enhancement_enabled`.
+  When it is on, the enhancement runs of a pass leave the `Enhancement` requests queued, so the
+  pass ends when the scan does, and the session fetches them after it has reported the pass
+  complete (`engine::enhance_deferred`), in slices:
+  - A slice fetches the details of 256 transactions at most, over all its rounds; its later
+    rounds serve what those made the wallet ask for (the spend searches of the outputs they
+    stored), so that search runs in the same slice.
+  - After a slice the session looks for a new block. With one, it probes the tip at once and
+    runs the catch-up pass before the next slice.
+  - A slice ends with the failure once 4 transaction fetches in a row have failed all their
+    retries. When the server could not be reached, the session counts it like a failed
+    catch-up pass (`Idle`, then `Error(3)`).
+  - A slice that stores no transaction and leaves the queue as long as it was ends the run
+    until the next probe; a status answer does not count as progress.
+
+  They are deferred only while the wallet holds no transparent output that a mined
+  transaction has not spent (`WalletSession::has_unspent_transparent_outputs`): with one, a
+  transaction's details can record its spend, and are fetched during the pass as before.
+  `GetStatus` requests and address history requests are never deferred.
+  `Progress::deferred_enhancements` is the number of requests still queued and
+  `Progress::deferred_enhancing` whether they are being fetched.
+- `enhance::EnhanceStats`: `txid_pool_hits`, `txid_pool_connects`, `enhancements_deferred` and
+  `enhancements_pending`, in the `enhance requests` line of the pass summary. The session logs
+  `deferred enhancement` when the fetches after a pass end: slices, transactions, pool use,
+  the time they took, and the time to the end of the scan against the time to the end of the
+  enhancement.
+
+- The deferral of enhancement is decided by transaction, not by wallet. While the wallet holds
+  transparent outputs that no mined transaction spends, the details of a transaction are
+  deferred when it is mined at or below the height through which every one of those outputs is
+  known unspent (the lowest height the server last showed one unspent at, or the block before
+  its own for one never checked): it cannot spend any of them. A transaction mined later, or
+  not known as mined, is fetched during the pass as before. So is the transaction that created
+  one of those outputs, while the wallet has neither its data nor its position in its block
+  and it has fewer than 100 confirmations: only its data tells the wallet whether the output is
+  a coinbase output, which cannot be spent before that. With no such output everything is
+  deferred, as before.
+- Outputs under verification. A transparent output of a transaction that a run after the pass
+  stores, with an unknown spend status, is locked (`OutputLockStore::lock_outputs`, under an
+  owner of the engine's, for 100 blocks, not renewed), so the wallet leaves it out of input
+  selection and reports it as locked, not spendable. It is released at the end of the run that
+  finds a spend of it or sees it checked at or after the chain tip it was locked at; a lock
+  that no check releases runs out after its 100 blocks. Outputs of transactions the run did not
+  store itself (the host writes to the same wallet) and outputs at single-use addresses, which
+  no check of the engine covers, are not locked.
+  `EnhanceStats::outputs_locked`, `outputs_released` and `outputs_unverified` count them.
+- Tor start. `connector::tor_state_dirs`: the Tor client keeps its state and its cache under
+  the directory the host passes and nowhere else, and a start is `TorStateAtStart::Warm` when
+  an earlier run left something in the cache directory. `TorConn::start_stats`
+  (`TorStartStats`, read through its methods): what the start found, the bootstrap time, the
+  time to the first connection and the connections opened ahead. The session logs `tor client ready`, `tor connections
+  opened ahead` and `tor start summary`.
+- `EngineConfig::tor_prewarm` (default `true`): with Tor on, the session opens in the
+  background, as soon as the Tor client is up, the connections of the transaction fetch pool
+  and one for a block download worker, which the first worker that connects takes. Each is
+  used as the one its user would have opened.
+
+- Block download over Tor. `EngineConfig::tor_fetch_streams` (default 4, as `fetch_streams`):
+  the download workers with Tor on, each on a circuit of its own; a device with a derated
+  memory budget keeps `fetch_streams`, and a boost adds no stream beyond 6. More streams are
+  not the default because the streams of a fetch were measured to share one bound: six
+  delivered what four did. `EngineConfig::tor_chunk_blocks` (default `None`: unchanged) caps
+  the span of one request over Tor.
+- Stream health (`fetch::StreamHealth`, `EngineConfig::tor_fetch_health`, default on with
+  Tor). The fetch watches every worker's stream once a second. A stream that delivers nothing
+  past an adaptive deadline (5 to 20 s, from what the other streams deliver; 10 to 45 s for a
+  request whose answer has not begun) is cut. With `EngineConfig::tor_fetch_cut_slow` (default
+  off) so is one under 30 % of the median rate for two 10 s windows in a row; it is off
+  because a stream that is slow beside the others competes for the bound they share, and a
+  fresh circuit gets it no more. The worker hands on what it received and requests the rest of
+  its plan chunk from the next height on a fresh connection (over Tor, a fresh circuit): no
+  block is fetched twice or skipped, and the release order is unchanged. At most 6 streams
+  are cut in a minute. A cut for silence is recorded in the transport health as the timeout
+  it comes before, and the relay that carried the stream is reported as failed, as after the
+  idle timeout. After 3 cuts in a row that brought a worker nothing, its request is left to
+  the request and idle timeouts, so a server that stops answering still fails the fetch. A transaction fetch pool connection whose fetches stay slow (two in a
+  row over four times the pool's median and over 3 s) is replaced, at most 6 a minute.
+- `fetch::FetchStats::health` (`FetchHealth`: stalls, re-dispatched, rotated, capped,
+  failures) and `FetchStats::workers` (`WorkerRate`: blocks, bytes and time waited on the
+  network per worker), summed over a pass in `SyncReport::fetch`;
+  `EnhanceStats::txid_pool_rotations`; `FetchPlan::buffer_bound_bytes`. The pass summary logs
+  `block download`: each worker's blocks per second, the health counters, and the time the
+  scan waited for blocks against the time it spent scanning.
+
+### Changed
+
+- The Tor client is built with congestion control (the `flowctl-cc` feature of `arti-client`,
+  Tor proposal 324). It was compiled out, because `arti-client` is used without its default
+  features, so every circuit had the fixed flow-control windows of 1000 cells. A circuit to an
+  exit that supports it now negotiates it when the consensus asks for it (the default). An
+  onion-service circuit keeps the fixed windows: `arti-client` 0.44 does not negotiate it there.
+  The bootstrap log line tells whether the build has it, as `congestion_control`.
+- Enhancement, address history requests (`GetTaddressTxids`):
+  - The requests of one round that are equal (the wallet issues one per output, so several
+    outputs of one address with the same unchecked range give equal requests) are fetched once.
+  - With Tor on, the requests of one address go over one isolated connection (circuit, OHTTP
+    client and channel), which is kept for the address's later requests for up to 10 minutes and
+    dropped when a request on it fails. No other address and no other call uses it. Before, each
+    request opened a connection of its own. At most 16 are kept.
+  - A request that fails with a transport error is retried once on a fresh connection (with
+    Tor off, the run's own connection is dropped and another is opened; a run over a client
+    the host passed, which cannot open another, gives the address up without the retry). If
+    that
+    fails too, the address is left for a later run and the run goes on with the other addresses;
+    before, the first failure ended the run. A run that gives up 3 addresses ends with the last
+    failure. A rate limit still ends the run at once.
+- Enhancement, transaction fetches (`GetTransaction`) with Tor on: the connect of each fetch to
+  an OHTTP gateway is cut after 10 s per attempt instead of 30 s. Their concurrency (8) and
+  their retries (3 per transaction, each on a fresh circuit) are unchanged.
+- `enhance::EnhanceStats` has new public fields: code that builds one with a struct literal needs
+  `..Default::default()`.
+
+### Fixed
+
+- `EnhanceStats::fetch_wait` (`enhance split` in the pass summary) measured nothing: it now
+  measures the wait for the answers of the transaction fetches. The per-range enhancement runs
+  now add their `fetch_wait`, `store` and `address` times to the pass summary.
+
 ## [0.9.0] - 2026-12-18
 
 ### Added

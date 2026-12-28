@@ -29,14 +29,36 @@ use zcash_client_backend::data_api::{
     scanning::{ScanPriority, ScanRange},
 };
 use zcash_client_backend::proto::service::TreeState;
+use zcash_client_backend::wallet::{LockOwner, OutputRef};
 use zcash_client_sqlite::{WalletDb, error::SqliteClientError};
 use zcash_keys::keys::UnifiedFullViewingKey;
-use zcash_protocol::{ShieldedPool, consensus::BlockHeight};
+use zcash_primitives::transaction::TxId;
+use zcash_protocol::{
+    PoolType, ShieldedPool,
+    consensus::{BlockHeight, COINBASE_MATURITY_BLOCKS},
+};
 
 use crate::{
     error::SlipstreamError,
     grpc::{SubtreeRootStart, SubtreeRoots},
 };
+
+/// `addresses.key_scope` of a single-use (ephemeral) transparent address, as the wallet database
+/// stores it.
+const EPHEMERAL_KEY_SCOPE: i64 = 2;
+
+/// What is known of a transparent output a lock is held on
+/// ([`WalletSession::transparent_outputs_locked_by`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LockedOutput {
+    /// Its spend status is known: a spend is recorded, or the server showed it unspent at or
+    /// after the chain tip the lock was taken at.
+    Verified,
+    /// Not known yet, and the lock still holds.
+    Unverified,
+    /// Not known, and the lock has run out: the wallet treats the output as unlocked.
+    Expired,
+}
 
 use crate::network::SlipstreamNetwork;
 
@@ -567,6 +589,210 @@ impl WalletSession {
             u64::try_from(mined).unwrap_or(0),
             u64::try_from(mined_height_sum).unwrap_or(0),
         ))
+    }
+
+    /// Whether the wallet holds a transparent output that no mined transaction spends: one that
+    /// is unspent, or whose only recorded spends are in transactions that are not mined (and
+    /// may never be). See `transparent_unspent_through`.
+    pub fn has_unspent_transparent_outputs(&self) -> Result<bool, SlipstreamError> {
+        Ok(self.transparent_unspent_through()?.is_some())
+    }
+
+    /// A short side connection for the read-only transparent output queries below.
+    fn transparent_reader(&self) -> Result<Connection, SlipstreamError> {
+        let conn = Connection::open(&self.db_path)
+            .map_err(|e| wallet_err("transparent outputs open", e))?;
+        conn.busy_timeout(std::time::Duration::from_secs(5))
+            .map_err(|e| wallet_err("transparent outputs busy_timeout", e))?;
+        Ok(conn)
+    }
+
+    /// For the wallet's transparent outputs that no mined transaction spends: `None` when
+    /// there are none, else the height through which every one of them is known unspent.
+    ///
+    /// An output is known unspent through the height the server last showed it unspent at
+    /// (its `max_observed_unspent_height`: the tip of the last UTXO refresh or spend search
+    /// that returned or covered it). One that was never checked is known unspent only through
+    /// the block before the one that mined it, and one in a transaction that is not mined
+    /// through no block at all (0).
+    ///
+    /// A transaction mined at or below that height cannot spend any of them. Enhancement
+    /// defers a transaction's details on that ground: see
+    /// `EngineConfig::defer_display_enhancement`.
+    pub(crate) fn transparent_unspent_through(
+        &self,
+    ) -> Result<Option<BlockHeight>, SlipstreamError> {
+        let (outputs, through): (i64, Option<i64>) = self
+            .transparent_reader()?
+            .query_row(
+                "SELECT COUNT(*),
+                        MIN(COALESCE(tro.max_observed_unspent_height, t.mined_height - 1, 0))
+                 FROM transparent_received_outputs tro
+                 JOIN transactions t ON t.id_tx = tro.transaction_id
+                 WHERE NOT EXISTS (
+                     SELECT 1 FROM transparent_received_output_spends spend
+                     JOIN transactions st ON st.id_tx = spend.transaction_id
+                     WHERE spend.transparent_received_output_id = tro.id
+                     AND st.mined_height IS NOT NULL
+                 )",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .map_err(|e| wallet_err("transparent outputs", e))?;
+        if outputs == 0 {
+            return Ok(None);
+        }
+        Ok(Some(BlockHeight::from_u32(
+            u32::try_from(through.unwrap_or(0).max(0)).unwrap_or(0),
+        )))
+    }
+
+    /// The height each transaction the wallet knows as mined was mined at.
+    pub(crate) fn mined_heights(
+        &self,
+    ) -> Result<std::collections::HashMap<TxId, BlockHeight>, SlipstreamError> {
+        let conn = self.transparent_reader()?;
+        let mut statement = conn
+            .prepare("SELECT txid, mined_height FROM transactions WHERE mined_height IS NOT NULL")
+            .map_err(|e| wallet_err("mined heights", e))?;
+        let rows = statement
+            .query_map([], |row| {
+                Ok((
+                    TxId::from_bytes(row.get(0)?),
+                    BlockHeight::from_u32(row.get(1)?),
+                ))
+            })
+            .map_err(|e| wallet_err("mined heights", e))?;
+        rows.collect::<Result<_, _>>()
+            .map_err(|e| wallet_err("mined heights", e))
+    }
+
+    /// The transactions that created a transparent output the wallet holds as unspent, of which
+    /// the wallet has neither the full data nor the position in their block, and that have
+    /// fewer than [`COINBASE_MATURITY_BLOCKS`] confirmations at `tip` (or are not mined).
+    ///
+    /// The wallet learns that an output is a coinbase output, which cannot be spent before it
+    /// has that many confirmations, only when it stores the full transaction: an output found
+    /// by the UTXO refresh is stored without it and counts as an ordinary one until then. (For a
+    /// post-quantum output it is the other way round: the wallet refuses to spend it before
+    /// that data is there.) Enhancement therefore does not defer these transactions.
+    pub(crate) fn transactions_creating_unconfirmed_outputs(
+        &self,
+        tip: Option<BlockHeight>,
+    ) -> Result<std::collections::HashSet<TxId>, SlipstreamError> {
+        let conn = self.transparent_reader()?;
+        let mut statement = conn
+            .prepare(
+                "SELECT DISTINCT t.txid
+                 FROM transparent_received_outputs tro
+                 JOIN transactions t ON t.id_tx = tro.transaction_id
+                 WHERE t.tx_index IS NULL AND t.raw IS NULL
+                 AND (t.mined_height IS NULL OR ?1 - t.mined_height < ?2)
+                 AND NOT EXISTS (
+                     SELECT 1 FROM transparent_received_output_spends spend
+                     JOIN transactions st ON st.id_tx = spend.transaction_id
+                     WHERE spend.transparent_received_output_id = tro.id
+                     AND st.mined_height IS NOT NULL
+                 )",
+            )
+            .map_err(|e| wallet_err("unconfirmed transparent outputs", e))?;
+        // Without a chain tip no output counts as confirmed.
+        let tip = tip.map_or(0, u32::from);
+        let rows = statement
+            .query_map(rusqlite::params![tip, COINBASE_MATURITY_BLOCKS], |row| {
+                Ok(TxId::from_bytes(row.get(0)?))
+            })
+            .map_err(|e| wallet_err("unconfirmed transparent outputs", e))?;
+        rows.collect::<Result<_, _>>()
+            .map_err(|e| wallet_err("unconfirmed transparent outputs", e))
+    }
+
+    /// The transparent outputs of the transaction `txid` whose spend status is unknown and
+    /// that the engine can verify: no spend is recorded, they were never checked with the
+    /// server, `owner` does not hold a lock on them yet, and their address is not a single-use
+    /// (ephemeral) one.
+    ///
+    /// The wallet issues no spend search for a single-use address and the UTXO refresh does
+    /// not cover it, so nothing the engine does would ever record such an output as checked: a
+    /// lock on it could not be released by a check.
+    pub(crate) fn unverified_transparent_outputs_of(
+        &self,
+        txid: &TxId,
+        owner: LockOwner,
+    ) -> Result<Vec<OutputRef>, SlipstreamError> {
+        let conn = self.transparent_reader()?;
+        let mut statement = conn
+            .prepare(
+                "SELECT tro.output_index
+                 FROM transparent_received_outputs tro
+                 JOIN transactions t ON t.id_tx = tro.transaction_id
+                 JOIN addresses a ON a.id = tro.address_id
+                 WHERE t.txid = ?1
+                 AND a.key_scope != ?3
+                 AND tro.max_observed_unspent_height IS NULL
+                 AND (tro.lock_owner IS NULL OR tro.lock_owner != ?2)
+                 AND NOT EXISTS (
+                     SELECT 1 FROM transparent_received_output_spends spend
+                     WHERE spend.transparent_received_output_id = tro.id
+                 )",
+            )
+            .map_err(|e| wallet_err("unverified transparent outputs", e))?;
+        let rows = statement
+            .query_map(
+                rusqlite::params![txid.as_ref(), &owner.as_bytes()[..], EPHEMERAL_KEY_SCOPE],
+                |row| row.get::<_, u32>(0),
+            )
+            .map_err(|e| wallet_err("unverified transparent outputs", e))?;
+        rows.map(|index| index.map(|index| OutputRef::new(*txid, PoolType::Transparent, index)))
+            .collect::<Result<_, _>>()
+            .map_err(|e| wallet_err("unverified transparent outputs", e))
+    }
+
+    /// The transparent outputs `owner` holds a lock on, each with what is known of it by now
+    /// ([`LockedOutput`]). `lock_blocks` is how many blocks past the chain tip the locks were
+    /// set to expire, which gives the tip each was taken at.
+    pub(crate) fn transparent_outputs_locked_by(
+        &self,
+        owner: LockOwner,
+        lock_blocks: u32,
+        tip: BlockHeight,
+    ) -> Result<Vec<(OutputRef, LockedOutput)>, SlipstreamError> {
+        let conn = self.transparent_reader()?;
+        let mut statement = conn
+            .prepare(
+                "SELECT t.txid, tro.output_index,
+                        (EXISTS (
+                             SELECT 1 FROM transparent_received_output_spends spend
+                             WHERE spend.transparent_received_output_id = tro.id
+                         )
+                         OR IFNULL(tro.max_observed_unspent_height, -1)
+                            >= IFNULL(tro.lock_expiry_height, ?3) - ?2),
+                        IFNULL(tro.lock_expiry_height, 0) <= ?3
+                 FROM transparent_received_outputs tro
+                 JOIN transactions t ON t.id_tx = tro.transaction_id
+                 WHERE tro.lock_owner = ?1",
+            )
+            .map_err(|e| wallet_err("locked transparent outputs", e))?;
+        let rows = statement
+            .query_map(
+                rusqlite::params![&owner.as_bytes()[..], lock_blocks, u32::from(tip)],
+                |row| {
+                    let output = OutputRef::new(
+                        TxId::from_bytes(row.get(0)?),
+                        PoolType::Transparent,
+                        row.get(1)?,
+                    );
+                    let state = match (row.get::<_, bool>(2)?, row.get::<_, bool>(3)?) {
+                        (true, _) => LockedOutput::Verified,
+                        (false, true) => LockedOutput::Expired,
+                        (false, false) => LockedOutput::Unverified,
+                    };
+                    Ok((output, state))
+                },
+            )
+            .map_err(|e| wallet_err("locked transparent outputs", e))?;
+        rows.collect::<Result<_, _>>()
+            .map_err(|e| wallet_err("locked transparent outputs", e))
     }
 
     /// Exclusive access for the scan driver (scan_cached_blocks needs &mut).

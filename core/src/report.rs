@@ -164,6 +164,10 @@ pub fn log_pass_summary(outcome: &SyncOutcome, config: &EngineConfig) {
         get_taddress_txids = net.get_taddress_txids,
         get_transaction = net.get_transaction,
         get_mempool_stream = net.get_mempool_stream,
+        tor_connect_attempts = net.tor_connect_attempts,
+        tor_connect_timeouts = net.tor_connect_timeouts,
+        tor_connect_failures = net.tor_connect_failures,
+        rpc_timeouts = net.rpc_timeouts,
         "pass network split"
     );
     info!(
@@ -172,6 +176,58 @@ pub fn log_pass_summary(outcome: &SyncOutcome, config: &EngineConfig) {
         address_s = outcome.enhance.address.as_secs_f64(),
         requests = outcome.enhance.requests,
         "enhance split"
+    );
+    // The block download of the pass: what each worker delivered while it waited on the
+    // network, what the stream health did, and whether the scan waited for blocks or the
+    // blocks for the scan.
+    let fetch = &outcome.report.fetch;
+    let download_wait = outcome.report.scan_recv_wait;
+    let scanning = outcome.report.scan_call;
+    info!(
+        worker_blocks_per_s = %crate::fetch::worker_rates(&fetch.workers),
+        stalls = fetch.health.stalls,
+        redispatched = fetch.health.redispatched,
+        rotated = fetch.health.rotated,
+        capped = fetch.health.capped,
+        failures = fetch.health.failures,
+        download_wait_s = download_wait.as_secs_f64(),
+        scanning_s = scanning.as_secs_f64(),
+        bound_by = if download_wait > scanning { "download" } else { "scan" },
+        "block download"
+    );
+
+    // The enhancement runs of the pass, summed: what the transaction fetches and the address
+    // history requests cost. Counts, heights and durations only.
+    let enhance = &outcome.enhance;
+    info!(
+        runs = enhance.runs,
+        rounds = enhance.rounds,
+        txid_requests = enhance.txid_requests,
+        txid_retries = enhance.txid_retries,
+        txid_failures = enhance.txid_failures,
+        txid_ms = %enhance.txid_latency,
+        address_requests = enhance.address_requests,
+        address_duplicates = enhance.address_duplicates,
+        address_fetches = enhance.address_fetches,
+        wide_fetches = enhance.wide_fetches,
+        wide_fallbacks = enhance.wide_fallbacks,
+        wide_splits = enhance.wide_splits,
+        address_retries = enhance.address_retries,
+        address_failures = enhance.address_failures,
+        addresses_max_per_run = enhance.addresses,
+        address_connects = enhance.address_connects,
+        address_connection_reuses = enhance.address_connection_reuses,
+        address_connect_ms = %enhance.address_connect_latency,
+        address_fetch_ms = %enhance.address_latency,
+        txid_pool_hits = enhance.txid_pool_hits,
+        txid_pool_connects = enhance.txid_pool_connects,
+        txid_pool_rotations = enhance.txid_pool_rotations,
+        enhancements_deferred = enhance.enhancements_deferred,
+        enhancements_pending = enhance.enhancements_pending,
+        outputs_locked = enhance.outputs_locked,
+        outputs_released = enhance.outputs_released,
+        outputs_unverified = enhance.outputs_unverified,
+        "enhance requests"
     );
 }
 

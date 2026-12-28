@@ -36,7 +36,10 @@ use zcash_protocol::consensus::BlockHeight;
 
 use crate::config::EngineConfig;
 use crate::connector::TorConn;
-use crate::engine::{SyncOutcome, probe_tip, should_resync, sync_once, wall_clock_utc};
+use crate::engine::{
+    SyncOutcome, enhance_deferred, probe_tip, should_resync, sync_once, wall_clock_utc,
+};
+use crate::enhance::EnhanceStats;
 use crate::error::SlipstreamError;
 use crate::events::Progress;
 #[cfg(test)]
@@ -906,6 +909,38 @@ async fn run_session_body(
             Err(_) => return,
         };
 
+    // With Tor on, open the connections the first fetches will need while the pass starts.
+    let _prewarm = tor_conn.as_ref().and_then(|tc| {
+        let stats = tc.start_stats();
+        tracing::info!(
+            state = ?stats.state(),
+            bootstrap_ms = stats.bootstrap().as_millis(),
+            "tor client ready"
+        );
+        config.engine.tor_prewarm.then(|| {
+            let (tc, networks, endpoint) = (
+                tc.clone(),
+                Arc::clone(&config.engine.ohttp),
+                config.engine.endpoint.clone(),
+            );
+            let pool_size = crate::enhance::pooled_size(
+                &networks,
+                &endpoint,
+                config.engine.tor_tx_fetch_pool_size(),
+            );
+            AbortOnDrop(tokio::spawn(async move {
+                let warmed = tc.prewarm(&networks, &endpoint, pool_size).await;
+                let stats = tc.start_stats();
+                tracing::info!(
+                    pool = warmed.pool,
+                    block_download = warmed.bulk,
+                    prewarm_ms = stats.prewarm().map(|took| took.as_millis()),
+                    "tor connections opened ahead"
+                );
+            }))
+        })
+    });
+
     // ── Initial pass: RESILIENT retry loop (T8.7) ────────────────────────────
     // A foreground wallet must NEVER surface a hard sync error for a recoverable
     // (transient/transport) failure. On a transient error we retry with a capped backoff,
@@ -987,8 +1022,340 @@ async fn run_session_body(
         value: outcome.enhance.txs_stored,
     });
 
+    if let Some(tc) = tor_conn.as_ref() {
+        let stats = tc.start_stats();
+        tracing::info!(
+            state = ?stats.state(),
+            bootstrap_ms = stats.bootstrap().as_millis(),
+            first_connection_ms = stats.first_connection().map(|took| took.as_millis()),
+            prewarmed = stats.prewarmed(),
+            prewarm_ms = stats.prewarm().map(|took| took.as_millis()),
+            pass_s = outcome.elapsed.as_secs_f64(),
+            "tor start summary"
+        );
+    }
+
+    // The sync is reported complete; what the pass deferred is fetched now.
+    let deferred = run_deferred_enhancement(
+        &config.engine,
+        &reporter.progress,
+        tor_conn.as_ref(),
+        outcome.chain_tip,
+        outcome.enhance.enhancements_pending,
+        Some(outcome.elapsed),
+    )
+    .await;
+
     // Returns only when a catch-up pass is stopped for a wallet change; the session ends with it.
-    follow_loop(&config, &reporter, tor_conn.as_ref(), outcome.chain_tip).await;
+    follow_loop(
+        &config,
+        &reporter,
+        tor_conn.as_ref(),
+        outcome.chain_tip,
+        deferred,
+    )
+    .await;
+}
+
+/// Aborts the task when dropped: the background work of a session ends with the session.
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// Transactions whose details one slice of the deferred enhancement fetches at most, over all
+/// the rounds of its run: at the default concurrency of 8 a slice is some tens of seconds over
+/// Tor, after which the session looks for a new block.
+const DEFERRED_SLICE_TXIDS: usize = 256;
+
+/// How the deferred enhancement after a pass ended.
+#[derive(Debug)]
+pub(crate) enum DeferredEnd {
+    /// Nothing is left queued.
+    Complete,
+    /// A new block arrived, or the host is stopping the session: the catch-up pass goes first,
+    /// and the rest follows it. The follow loop probes the tip at once ([`next_probe`]).
+    NewBlock,
+    /// A slice stored no transaction and left the queue as long as it was: the rest waits for
+    /// the next pass.
+    NoProgress,
+    /// A slice failed with this error: the rest waits for the next pass.
+    Failed(SlipstreamError),
+    /// The host holds a broadcast guard ([`crate::BroadcastGuard`]): the run did not start, or
+    /// stopped after the slice in flight, and the rest stays queued until the last guard is
+    /// dropped. The follow loop watches for that release ([`NextProbe::AfterRelease`]).
+    Held,
+}
+
+/// When the follow loop probes the tip after a run of the deferred enhancement.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum NextProbe {
+    /// After the wait between probes: a mempool session, or a sleep.
+    AfterWait,
+    /// At once, without that wait.
+    AtOnce,
+    /// After the wait's sleep, or as soon as the host drops its last broadcast guard, whichever
+    /// comes first: the deferred work the guard held back then resumes, after
+    /// [`crate::broadcast::DEFERRED_RESUME_DELAY`]. No mempool session is held meanwhile.
+    AfterRelease,
+}
+
+/// A run that a new block ended is followed by the tip probe at once, so that the catch-up
+/// pass for that block is not held behind a mempool session, which the server would close
+/// only at the block after it. A run a broadcast guard held back waits for the release. Any
+/// other end waits as usual.
+pub(crate) fn next_probe(end: &DeferredEnd) -> NextProbe {
+    match end {
+        DeferredEnd::NewBlock => NextProbe::AtOnce,
+        DeferredEnd::Held => NextProbe::AfterRelease,
+        DeferredEnd::Complete | DeferredEnd::NoProgress | DeferredEnd::Failed(_) => {
+            NextProbe::AfterWait
+        }
+    }
+}
+
+/// What the deferred enhancement after a pass did.
+#[derive(Debug)]
+pub(crate) struct DeferredRun {
+    pub(crate) end: DeferredEnd,
+    pub(crate) slices: u32,
+    /// The slices' stats, summed.
+    pub(crate) stats: EnhanceStats,
+    /// `Enhancement` requests still queued.
+    pub(crate) pending: u64,
+}
+
+impl DeferredRun {
+    /// A run that had nothing to do.
+    fn nothing(pending: u64) -> Self {
+        Self {
+            end: DeferredEnd::Complete,
+            slices: 0,
+            stats: EnhanceStats::default(),
+            pending,
+        }
+    }
+
+    /// A run a broadcast guard kept from starting.
+    fn held(pending: u64) -> Self {
+        Self {
+            end: DeferredEnd::Held,
+            ..Self::nothing(pending)
+        }
+    }
+}
+
+/// What the deferred enhancement does after a slice that left work queued ([`after_slice`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AfterSlice {
+    /// Runs the next slice.
+    Continue,
+    /// Stops for a broadcast guard ([`DeferredEnd::Held`]).
+    Held,
+    /// Stops for a new block or a host stopping the session ([`DeferredEnd::NewBlock`]).
+    NewBlock,
+}
+
+/// Decides [`AfterSlice`] between two slices, when no fetch of the run is in flight: the safe
+/// point to stop at for a broadcast guard. `stopping` is a host stopping the session, and
+/// `new_block` the tip probe, awaited only when neither a guard nor a stop ends the run first.
+/// The guard is checked again after the probe, which can take seconds over Tor, and wins over
+/// its answer: without a new block the next slice would start after the host asked for the
+/// guard, and with one the guard would be ready right next to the catch-up pass.
+pub(crate) async fn after_slice(
+    gate: &crate::broadcast::BroadcastGate,
+    stopping: bool,
+    new_block: impl std::future::Future<Output = bool>,
+) -> AfterSlice {
+    if gate.held() {
+        return AfterSlice::Held;
+    }
+    if stopping {
+        return AfterSlice::NewBlock;
+    }
+    let moved = new_block.await;
+    if gate.held() {
+        AfterSlice::Held
+    } else if moved {
+        AfterSlice::NewBlock
+    } else {
+        AfterSlice::Continue
+    }
+}
+
+/// Runs slices of the deferred enhancement until none of the `pending` requests is left, a
+/// slice fails or makes no progress, or `next` ends the run after a slice ([`AfterSlice`]).
+/// `pending_now` is told the queue length after every slice.
+///
+/// Progress is a stored transaction or a shorter queue (a transaction the server does not know
+/// leaves the queue without being stored). A status answer is not: the wallet asks for the
+/// status of an unmined transaction again in every round, so it would keep a slice that
+/// fetches nothing running back to back.
+pub(crate) async fn drain_deferred<S, SFut, N, NFut>(
+    pending: u64,
+    mut slice: S,
+    mut next: N,
+    mut pending_now: impl FnMut(u64),
+) -> DeferredRun
+where
+    S: FnMut() -> SFut,
+    SFut: std::future::Future<Output = Result<EnhanceStats, SlipstreamError>>,
+    N: FnMut() -> NFut,
+    NFut: std::future::Future<Output = AfterSlice>,
+{
+    let mut run = DeferredRun::nothing(pending);
+    while run.pending > 0 {
+        let stats = match slice().await {
+            Ok(stats) => stats,
+            Err(err) => {
+                tracing::warn!(%err, "deferred enhancement failed — the rest waits for the next pass");
+                run.end = DeferredEnd::Failed(err);
+                break;
+            }
+        };
+        run.slices += 1;
+        run.stats.merge(&stats);
+        let progressed = stats.txs_stored > 0 || stats.enhancements_pending < run.pending;
+        run.pending = stats.enhancements_pending;
+        pending_now(run.pending);
+        if run.pending == 0 {
+            break;
+        }
+        if !progressed {
+            run.end = DeferredEnd::NoProgress;
+            break;
+        }
+        match next().await {
+            AfterSlice::Continue => {}
+            AfterSlice::Held => {
+                run.end = DeferredEnd::Held;
+                break;
+            }
+            AfterSlice::NewBlock => {
+                run.end = DeferredEnd::NewBlock;
+                break;
+            }
+        }
+    }
+    run
+}
+
+/// Fetches the enhancement the last pass deferred (`EngineConfig::defer_display_enhancement`),
+/// after the pass was reported complete: `pending` requests, in slices
+/// ([`drain_deferred`]), until the queue is empty or the chain moves past `tip`. The state stays
+/// as the pass left it; `Progress::deferred_enhancements` counts down, and
+/// `Progress::deferred_enhancing` is set meanwhile. While the host holds a broadcast guard
+/// ([`Progress::broadcast_guard`]) no run starts, and a run in progress stops after the slice in
+/// flight ([`DeferredEnd::Held`]): these fetches ask the server for the wallet's own
+/// transactions by txid, and a broadcast sent next to them would let the server link it to
+/// them. Within [`crate::broadcast::DEFERRED_RESUME_DELAY`] of the last guard's release, the
+/// run waits out the rest of that delay first. A failure is logged and returned with the
+/// run: the requests stay queued and are fetched after a later probe or pass, and the follow
+/// loop counts a server that cannot be reached ([`after_deferred`]).
+///
+/// `scan_complete` is how long the pass took, when this follows it directly, for the log.
+async fn run_deferred_enhancement(
+    cfg: &EngineConfig,
+    progress: &Arc<Progress>,
+    tor: Option<&TorConn>,
+    tip: u64,
+    pending: u64,
+    scan_complete: Option<Duration>,
+) -> DeferredRun {
+    progress.set_deferred_enhancements(pending);
+    if pending == 0 || !cfg.defer_display_enhancement_enabled(tor.is_some()) {
+        return DeferredRun::nothing(pending);
+    }
+    // Cleared when this returns, and when the host aborts the session in the middle of it.
+    struct Enhancing<'a>(&'a Progress);
+    impl Drop for Enhancing<'_> {
+        fn drop(&mut self) {
+            self.0.set_deferred_enhancing(false);
+        }
+    }
+    // Marks the run in progress for a broadcast guard; dropped with the run, an abort included.
+    let gate = progress.broadcast_gate();
+    let Some(_ticket) = gate.begin_deferred_run().await else {
+        tracing::debug!(
+            deferred = pending,
+            "deferred enhancement held back by a broadcast guard"
+        );
+        return DeferredRun::held(pending);
+    };
+    let started = Instant::now();
+    progress.set_deferred_enhancing(true);
+    let enhancing = Enhancing(progress);
+    let run = drain_deferred(
+        pending,
+        || enhance_deferred(cfg, Some(progress.clone()), tor, DEFERRED_SLICE_TXIDS),
+        || {
+            // A host that is stopping the session is not kept waiting for the rest either. An
+            // unreachable server ends the run through the slice that fails on it: a slice ends
+            // once a few transaction fetches in a row have failed.
+            after_slice(gate, progress.stop_requested(), async {
+                matches!(probe_tip(cfg, tor).await, Ok(observed) if should_resync(tip, observed))
+            })
+        },
+        |pending| progress.set_deferred_enhancements(pending),
+    )
+    .await;
+    drop(enhancing);
+    let background = started.elapsed();
+    tracing::info!(
+        end = ?run.end,
+        slices = run.slices,
+        deferred = pending,
+        pending = run.pending,
+        stored = run.stats.txs_stored,
+        txid_requests = run.stats.txid_requests,
+        txid_retries = run.stats.txid_retries,
+        txid_failures = run.stats.txid_failures,
+        txid_ms = %run.stats.txid_latency,
+        txid_pool_hits = run.stats.txid_pool_hits,
+        txid_pool_connects = run.stats.txid_pool_connects,
+        background_s = background.as_secs_f64(),
+        scan_complete_s = scan_complete.map(|pass| pass.as_secs_f64()),
+        fully_enhanced_s = scan_complete
+            .filter(|_| matches!(run.end, DeferredEnd::Complete))
+            .map(|pass| (pass + background).as_secs_f64()),
+        "deferred enhancement"
+    );
+    run
+}
+
+/// What the follow loop does with a run of the deferred enhancement: a run that failed because
+/// the server could not be reached counts like a failed catch-up pass, so that an outage
+/// during it is reported (`Idle`, then `Error(3)`) instead of read as `Done`. Returns when to
+/// probe the tip next ([`next_probe`]).
+fn after_deferred(
+    run: &DeferredRun,
+    failures: &mut FollowFailures,
+    reporter: &SessionReporter,
+    last_tip: u64,
+) -> NextProbe {
+    match &run.end {
+        DeferredEnd::Failed(err) if err.counts_as_unreachable() => {
+            report_catch_up_failure(err, failures, reporter, last_tip);
+        }
+        DeferredEnd::Failed(_) => {}
+        // Slices that ran and did not fail reached the server.
+        _ if run.slices > 0 => failures.catchup_ok(),
+        _ => {}
+    }
+    next_probe(&run.end)
+}
+
+/// The follow loop's wait while a broadcast guard holds deferred work back: `sleep`, or until the
+/// host drops its last guard, whichever comes first. The tip is probed next, so a catch-up pass
+/// is never held back by a guard, and the held-back work resumes soon after the release.
+async fn wait_for_release(gate: &crate::broadcast::BroadcastGate, sleep: Duration) {
+    tokio::select! {
+        () = tokio::time::sleep(sleep) => {}
+        () = gate.released() => {}
+    }
 }
 
 /// Follow-loop failure counts, kept apart so a good tip probe cannot clear failing catch-ups.
@@ -1073,9 +1440,14 @@ async fn follow_loop(
     reporter: &SessionReporter,
     tor_conn: Option<&TorConn>,
     initial_tip: u64,
+    initial_deferred: DeferredRun,
 ) {
     let mut last_tip = initial_tip;
     let mut failures = FollowFailures::default();
+    // When to probe the tip: after the wait, or at once when a new block ended the deferred
+    // enhancement that ran last.
+    let mut probe = after_deferred(&initial_deferred, &mut failures, reporter, last_tip);
+    drop(initial_deferred);
     // T8.2 mempool monitoring state (per-session). Non-fatal: a persistently failing
     // stream turns mempool off and the loop keeps tip-polling; the gate tries it again
     // after a back-off (`MempoolGate`). `seen_txids` persists across reconnects — and
@@ -1091,7 +1463,16 @@ async fn follow_loop(
         // bounds the iteration cadence. Mempool failure is NON-FATAL (D6).
         // While an outage is declared the session is skipped, so the next probe comes after
         // one jitter sleep and recovery is not held back by a mempool session.
-        if failures.total() < FOLLOW_OFFLINE_AFTER && mempool.should_try(Instant::now()) {
+        let next = std::mem::replace(&mut probe, NextProbe::AfterWait);
+        if next == NextProbe::AtOnce {
+            tracing::debug!(last_tip, "follow: probing the tip at once");
+        } else if next == NextProbe::AfterRelease {
+            wait_for_release(
+                reporter.progress.broadcast_gate(),
+                follow_poll_jitter(rand::random::<f64>()),
+            )
+            .await;
+        } else if failures.total() < FOLLOW_OFFLINE_AFTER && mempool.should_try(Instant::now()) {
             let idle = crate::mempool::mempool_session_idle(&config.engine.network, last_tip);
             match crate::mempool::run_session(
                 &config.engine,
@@ -1245,6 +1626,17 @@ async fn follow_loop(
             tracing::debug!(last_tip, observed, "follow: tip unchanged, no pass needed");
             // The wallet is at the server tip: synced, whatever an earlier outage reported.
             reporter.set_state(SyncState::Done);
+            // What a new block interrupted, or an earlier failure left, goes on here.
+            let deferred = run_deferred_enhancement(
+                &config.engine,
+                &reporter.progress,
+                tor_conn,
+                last_tip,
+                reporter.progress.deferred_enhancements(),
+                None,
+            )
+            .await;
+            probe = after_deferred(&deferred, &mut failures, reporter, last_tip);
             continue;
         }
 
@@ -1267,6 +1659,16 @@ async fn follow_loop(
                     tag: 3,
                     value: o.enhance.txs_stored,
                 });
+                let deferred = run_deferred_enhancement(
+                    &config.engine,
+                    &reporter.progress,
+                    tor_conn,
+                    last_tip,
+                    o.enhance.enhancements_pending,
+                    Some(o.elapsed),
+                )
+                .await;
+                probe = after_deferred(&deferred, &mut failures, reporter, last_tip);
             }
             Err(err) => match catch_up_failure(&err) {
                 // The host stopped the catch-up pass for a wallet change: end the session,
@@ -1298,6 +1700,404 @@ mod tests {
     use super::*;
     use crate::error::SlipstreamError;
     use crate::error::{SqliteLock, WalletBusy};
+
+    /// The stats of a slice that stored `stored` transactions and left `pending` queued.
+    fn slice_stats(stored: u64, pending: u64) -> EnhanceStats {
+        EnhanceStats {
+            runs: 1,
+            txs_stored: stored,
+            enhancements_pending: pending,
+            ..Default::default()
+        }
+    }
+
+    /// Drains `pending` requests with the slices answering `slices` in turn and a new block
+    /// after the slices numbered in `blocks`; returns the run and the queue lengths reported.
+    async fn drained(
+        pending: u64,
+        slices: Vec<Result<EnhanceStats, SlipstreamError>>,
+        blocks: &[u32],
+    ) -> (DeferredRun, Vec<u64>) {
+        let slices = std::cell::RefCell::new(std::collections::VecDeque::from(slices));
+        let probes = std::cell::Cell::new(0u32);
+        let reported = std::cell::RefCell::new(Vec::new());
+        let run = drain_deferred(
+            pending,
+            || std::future::ready(slices.borrow_mut().pop_front().expect("a slice")),
+            || {
+                probes.set(probes.get() + 1);
+                std::future::ready(if blocks.contains(&probes.get()) {
+                    AfterSlice::NewBlock
+                } else {
+                    AfterSlice::Continue
+                })
+            },
+            |pending| reported.borrow_mut().push(pending),
+        )
+        .await;
+        assert!(slices.borrow().is_empty(), "every slice was run");
+        (run, reported.into_inner())
+    }
+
+    /// The deferred enhancement runs slice after slice until the queue is empty, reports the
+    /// queue after each, and sums the slices.
+    #[tokio::test]
+    async fn deferred_enhancement_drains_in_slices() {
+        let (run, reported) = drained(
+            600,
+            vec![
+                Ok(slice_stats(256, 344)),
+                Ok(slice_stats(256, 88)),
+                Ok(slice_stats(88, 0)),
+            ],
+            &[],
+        )
+        .await;
+        assert!(matches!(run.end, DeferredEnd::Complete), "{:?}", run.end);
+        assert_eq!(run.slices, 3);
+        assert_eq!(run.pending, 0);
+        assert_eq!(run.stats.txs_stored, 600);
+        assert_eq!(reported, [344, 88, 0]);
+
+        let (run, reported) = drained(0, vec![], &[]).await;
+        assert!(matches!(run.end, DeferredEnd::Complete));
+        assert_eq!(run.slices, 0);
+        assert!(reported.is_empty(), "nothing deferred, nothing run");
+    }
+
+    /// A new block interrupts the deferred enhancement after the slice in flight: the pass
+    /// goes first. A slice that fails, or that stores nothing and shortens nothing, ends it
+    /// too, with the rest left queued.
+    #[tokio::test]
+    async fn deferred_enhancement_yields_to_a_new_block_and_stops_when_stuck() {
+        let (run, reported) = drained(
+            600,
+            vec![Ok(slice_stats(256, 344)), Ok(slice_stats(256, 88))],
+            &[2],
+        )
+        .await;
+        assert!(matches!(run.end, DeferredEnd::NewBlock), "{:?}", run.end);
+        assert_eq!((run.slices, run.pending), (2, 88));
+        assert_eq!(reported, [344, 88]);
+
+        let (run, _) = drained(
+            600,
+            vec![
+                Ok(slice_stats(256, 344)),
+                Err(SlipstreamError::Transport("no server in this test".into())),
+            ],
+            &[],
+        )
+        .await;
+        assert!(matches!(run.end, DeferredEnd::Failed(_)), "{:?}", run.end);
+        assert_eq!((run.slices, run.pending), (1, 344));
+
+        let (run, _) = drained(600, vec![Ok(slice_stats(0, 600))], &[]).await;
+        assert!(matches!(run.end, DeferredEnd::NoProgress), "{:?}", run.end);
+        assert_eq!((run.slices, run.pending), (1, 600));
+    }
+
+    /// A failed slice ends the run with its error, for the follow loop to count.
+    #[tokio::test]
+    async fn a_failed_slice_ends_the_run_with_its_error() {
+        let (run, _) = drained(
+            600,
+            vec![Err(SlipstreamError::Transport(
+                "no server in this test".into(),
+            ))],
+            &[],
+        )
+        .await;
+        assert!(
+            matches!(run.end, DeferredEnd::Failed(SlipstreamError::Transport(_))),
+            "{:?}",
+            run.end
+        );
+    }
+
+    /// A status answer is not progress. The wallet asks for the status of an unmined
+    /// transaction again in every round, so a slice that sets a status, stores nothing and
+    /// leaves the queue as it was ends the run: the next slice does not start at once.
+    #[tokio::test]
+    async fn a_status_answer_does_not_keep_the_slices_running() {
+        let status_only = EnhanceStats {
+            statuses_set: 1,
+            ..slice_stats(0, 600)
+        };
+        let (run, _) = drained(600, vec![Ok(status_only)], &[]).await;
+        assert!(matches!(run.end, DeferredEnd::NoProgress), "{:?}", run.end);
+        assert_eq!((run.slices, run.pending), (1, 600));
+
+        // A transaction the server does not know leaves the queue without being stored: that
+        // is progress, and the next slice runs.
+        let (run, _) = drained(
+            600,
+            vec![Ok(slice_stats(0, 599)), Ok(slice_stats(0, 599))],
+            &[],
+        )
+        .await;
+        assert!(matches!(run.end, DeferredEnd::NoProgress), "{:?}", run.end);
+        assert_eq!(run.slices, 2);
+    }
+
+    /// A broadcast guard taken during a run stops it after the slice in flight, before the
+    /// tip is probed, and leaves the rest queued.
+    #[tokio::test]
+    async fn a_broadcast_guard_stops_the_deferred_enhancement_after_the_slice_in_flight() {
+        use std::future::Future as _;
+        let progress = Arc::new(Progress::default());
+        let gate = progress.broadcast_gate();
+        let ticket = gate.begin_deferred_run().await.expect("no guard yet");
+        let guard = std::cell::RefCell::new(None);
+        let slices = std::cell::Cell::new(0u32);
+        let probes = std::cell::Cell::new(0u32);
+        let run = drain_deferred(
+            600,
+            || {
+                slices.set(slices.get() + 1);
+                // The host takes a guard while the first slice is in flight.
+                if guard.borrow().is_none() {
+                    *guard.borrow_mut() = Some(progress.broadcast_guard());
+                }
+                std::future::ready(Ok(slice_stats(256, 600 - 256 * u64::from(slices.get()))))
+            },
+            || {
+                after_slice(gate, false, async {
+                    probes.set(probes.get() + 1);
+                    false
+                })
+            },
+            |_| {},
+        )
+        .await;
+        assert!(matches!(run.end, DeferredEnd::Held), "{:?}", run.end);
+        assert_eq!((run.slices, run.pending), (1, 344));
+        assert_eq!(probes.get(), 0, "stopped before the tip probe");
+        let mut acquire = Box::pin(guard.into_inner().expect("taken"));
+        let waker = std::task::Waker::noop();
+        let mut cx = std::task::Context::from_waker(waker);
+        assert!(
+            acquire.as_mut().poll(&mut cx).is_pending(),
+            "the guard waits until the run has ended"
+        );
+        drop(ticket);
+        let _guard = acquire.await;
+    }
+
+    /// A guard taken while the tip is probed between two slices stops the run before the next
+    /// slice, whatever the probe found: with no new block the next slice does not start, and
+    /// with one the run ends `Held`, not `NewBlock`. Without a guard the probe decides.
+    #[tokio::test]
+    async fn a_broadcast_guard_taken_during_the_tip_probe_wins_over_its_answer() {
+        for moved in [false, true] {
+            let progress = Arc::new(Progress::default());
+            let gate = progress.broadcast_gate();
+            let ticket = gate.begin_deferred_run().await.expect("no guard yet");
+            let guard = std::cell::RefCell::new(None);
+            let slices = std::cell::Cell::new(0u32);
+            let run = drain_deferred(
+                600,
+                || {
+                    slices.set(slices.get() + 1);
+                    std::future::ready(Ok(slice_stats(256, 600 - 256 * u64::from(slices.get()))))
+                },
+                || {
+                    after_slice(gate, false, async {
+                        // The host takes a guard while the probe is in flight.
+                        *guard.borrow_mut() = Some(progress.broadcast_guard());
+                        moved
+                    })
+                },
+                |_| {},
+            )
+            .await;
+            assert!(
+                matches!(run.end, DeferredEnd::Held),
+                "{moved}: {:?}",
+                run.end
+            );
+            assert_eq!((run.slices, run.pending), (1, 344), "{moved}");
+            drop(ticket);
+            drop(guard);
+        }
+        let gate = crate::broadcast::BroadcastGate::default();
+        assert_eq!(
+            after_slice(&gate, false, async { true }).await,
+            AfterSlice::NewBlock
+        );
+        assert_eq!(
+            after_slice(&gate, false, async { false }).await,
+            AfterSlice::Continue
+        );
+        assert_eq!(
+            after_slice(&gate, true, async {
+                unreachable!("no probe when stopping")
+            })
+            .await,
+            AfterSlice::NewBlock
+        );
+    }
+
+    /// A deferred enhancement started while a broadcast guard is held (after a catch-up pass,
+    /// say) does not run: the work stays queued, nothing is fetched, and the follow loop waits
+    /// for the release. After the release it starts, no sooner than the resume delay.
+    #[tokio::test(start_paused = true)]
+    async fn a_deferred_run_does_not_start_while_a_broadcast_guard_is_held() {
+        let progress = Arc::new(Progress::default());
+        let mut cfg = EngineConfig::new(
+            crate::Network::TestNetwork,
+            std::path::PathBuf::from("/nonexistent/slipstream-broadcast-guard-test.db"),
+            crate::config::Endpoint {
+                host: "localhost".into(),
+                port: 9067,
+                tls: false,
+            },
+            crate::ohttp::OhttpNetworks::default(),
+        );
+        // Deferred without Tor, so that the run is gated without a Tor client.
+        cfg.defer_display_enhancement = crate::DeferDisplayEnhancement::Always;
+        let guard = progress.broadcast_guard().await;
+        // Boxed: the enhancement future is too large for a test thread's stack in debug builds.
+        let run = Box::pin(run_deferred_enhancement(
+            &cfg, &progress, None, 100, 40, None,
+        ))
+        .await;
+        assert!(matches!(run.end, DeferredEnd::Held), "{:?}", run.end);
+        assert_eq!((run.slices, run.pending), (0, 40));
+        assert_eq!(progress.deferred_enhancements(), 40, "still queued");
+        assert!(!progress.deferred_enhancing());
+        assert_eq!(next_probe(&run.end), NextProbe::AfterRelease);
+
+        // The follow loop's wait ends at the release, not at the end of its sleep.
+        let wait_started = Instant::now();
+        let waiting = wait_for_release(progress.broadcast_gate(), Duration::from_secs(30));
+        tokio::pin!(waiting);
+        tokio::select! {
+            () = &mut waiting => panic!("a held guard ended the wait"),
+            () = tokio::time::sleep(Duration::from_secs(3)) => {}
+        }
+        drop(guard);
+        waiting.await;
+        assert_eq!(wait_started.elapsed(), Duration::from_secs(3));
+
+        // Released: the next run gets in, after the delay. (The run itself is not driven here:
+        // it would open the wallet and reach the server.)
+        let released = Instant::now();
+        let ticket = progress.broadcast_gate().begin_deferred_run().await;
+        assert!(
+            ticket.is_some(),
+            "the held-back run starts after the release"
+        );
+        assert!(released.elapsed() >= crate::broadcast::DEFERRED_RESUME_DELAY);
+    }
+
+    /// With Tor off nothing is deferred: a held broadcast guard changes nothing, and taking
+    /// one is ready at once.
+    #[tokio::test]
+    async fn a_broadcast_guard_changes_nothing_with_tor_off() {
+        use std::future::Future as _;
+        let progress = Arc::new(Progress::default());
+        let cfg = EngineConfig::new(
+            crate::Network::TestNetwork,
+            std::path::PathBuf::from("/nonexistent/slipstream-broadcast-guard-test.db"),
+            crate::config::Endpoint {
+                host: "localhost".into(),
+                port: 9067,
+                tls: false,
+            },
+            crate::ohttp::OhttpNetworks::default(),
+        );
+        assert!(!cfg.defer_display_enhancement_enabled(false));
+        let mut acquire = Box::pin(progress.broadcast_guard());
+        let waker = std::task::Waker::noop();
+        let mut cx = std::task::Context::from_waker(waker);
+        let std::task::Poll::Ready(_guard) = acquire.as_mut().poll(&mut cx) else {
+            panic!("a guard with Tor off is ready at once");
+        };
+        let run = Box::pin(run_deferred_enhancement(
+            &cfg, &progress, None, 100, 40, None,
+        ))
+        .await;
+        assert!(matches!(run.end, DeferredEnd::Complete), "{:?}", run.end);
+        assert_eq!((run.slices, run.pending), (0, 40));
+        assert_eq!(next_probe(&run.end), NextProbe::AfterWait);
+    }
+
+    /// Only a new block makes the follow loop probe the tip at once: the catch-up pass for it
+    /// is not held behind a mempool session.
+    #[test]
+    fn a_new_block_is_probed_at_once() {
+        assert_eq!(next_probe(&DeferredEnd::NewBlock), NextProbe::AtOnce);
+        for end in [
+            DeferredEnd::Complete,
+            DeferredEnd::NoProgress,
+            DeferredEnd::Failed(SlipstreamError::Transport("offline".into())),
+        ] {
+            assert_eq!(next_probe(&end), NextProbe::AfterWait, "{end:?}");
+        }
+    }
+
+    /// A run of the deferred enhancement that ended with `end` after `slices` slices.
+    fn deferred_run(end: DeferredEnd, slices: u32) -> DeferredRun {
+        DeferredRun {
+            end,
+            slices,
+            ..DeferredRun::nothing(600)
+        }
+    }
+
+    /// A deferred enhancement that fails because the server cannot be reached counts like a
+    /// failed catch-up pass: the state leaves `Done` and reaches `Error(3)`, so that the host
+    /// can switch servers. A failure of another kind, and a run that did nothing, change
+    /// nothing; a run that reached the server clears the count.
+    #[test]
+    fn an_unreachable_server_during_the_deferred_enhancement_is_reported() {
+        let reporter = reporter();
+        reporter.set_state(SyncState::Done);
+        let mut failures = FollowFailures::default();
+        let unreachable = || {
+            deferred_run(
+                DeferredEnd::Failed(SlipstreamError::Transport("offline".into())),
+                0,
+            )
+        };
+        for failed in 1..ENDPOINT_UNREACHABLE_THRESHOLD {
+            let probe = after_deferred(&unreachable(), &mut failures, &reporter, 1);
+            assert_eq!(probe, NextProbe::AfterWait);
+            assert_eq!(*reporter.state.lock().unwrap(), follow_state(failed));
+        }
+        after_deferred(&unreachable(), &mut failures, &reporter, 1);
+        assert_eq!(*reporter.state.lock().unwrap(), SyncState::Error(3));
+
+        // Not the server: nothing is counted.
+        let mut failures = FollowFailures::default();
+        let local = deferred_run(
+            DeferredEnd::Failed(SlipstreamError::Wallet("database is locked".into())),
+            0,
+        );
+        after_deferred(&local, &mut failures, &reporter, 1);
+        assert_eq!(failures.total(), 0);
+
+        // A run that reached the server clears what an earlier one counted; one that had
+        // nothing to do does not.
+        after_deferred(&unreachable(), &mut failures, &reporter, 1);
+        assert_eq!(failures.total(), 1);
+        after_deferred(
+            &deferred_run(DeferredEnd::Complete, 0),
+            &mut failures,
+            &reporter,
+            1,
+        );
+        assert_eq!(failures.total(), 1);
+        let probe = after_deferred(
+            &deferred_run(DeferredEnd::NewBlock, 1),
+            &mut failures,
+            &reporter,
+            1,
+        );
+        assert_eq!(failures.total(), 0);
+        assert_eq!(probe, NextProbe::AtOnce);
+    }
 
     /// A busy wallet error, as `SlipstreamError::wallet` builds it from `SQLITE_BUSY_SNAPSHOT`.
     fn wallet_busy(message: &str) -> SlipstreamError {

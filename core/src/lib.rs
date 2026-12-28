@@ -25,6 +25,7 @@
 pub mod anchor;
 pub(crate) mod batch_sinsemilla;
 pub mod block_source;
+pub mod broadcast;
 pub mod census;
 pub mod chunk;
 pub mod config;
@@ -98,7 +99,10 @@ pub mod darkside;
 #[path = "grpc_generated/darkside.rs"]
 pub mod darkside_generated;
 
-pub use config::{Endpoint, EngineConfig};
+pub use broadcast::{BroadcastGuard, BroadcastGuardWaiter};
+pub use config::{
+    DeferDisplayEnhancement, Endpoint, EngineConfig, SpendSearchRange, TxFetchCircuits,
+};
 pub use error::SlipstreamError;
 pub use events::{Bound, Event, Progress, ProgressArc, Snapshot, SyncMode};
 pub use network::{CustomActivations, SlipstreamNetwork};

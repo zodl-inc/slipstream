@@ -100,6 +100,13 @@ pub struct Progress {
     pub current_range_end: AtomicU64,
     /// Number of reorg recoveries (truncate + re-suggest) performed.
     pub reorgs_recovered: AtomicU64,
+    /// `Enhancement` requests the last enhancement run left for after the pass
+    /// (`EngineConfig::defer_display_enhancement`): the transactions whose details (memos,
+    /// outputs sent, fees) are still to be fetched. 0 when nothing is deferred. Set by the
+    /// session after each pass and after each slice of the deferred enhancement.
+    pub deferred_enhancements: AtomicU64,
+    /// 1 while the session is fetching deferred enhancement after a pass; 0 otherwise.
+    pub deferred_enhancing: AtomicU64,
     /// Total blocks in the current pass. Set (not accumulated) by the scheduler each
     /// time it calls `suggest_scan_ranges`: the new value is `scanned_so_far_in_pass +
     /// sum(block-lengths of ALL returned ranges)`. Because all ranges for a pass are
@@ -257,6 +264,9 @@ pub struct Progress {
     /// differ. Deliberately NOT reset by [`Self::begin_pass`]: it belongs to the session, not to
     /// one of its passes.
     session_stop_requests: AtomicU64,
+    /// The broadcast guards and the deferred enhancement run they hold back
+    /// ([`Self::broadcast_guard`]).
+    broadcast: Arc<crate::broadcast::BroadcastGate>,
 }
 
 impl Default for Progress {
@@ -277,6 +287,9 @@ impl Default for Progress {
             enhanced_txs: AtomicU64::new(0),
             current_range_end: AtomicU64::new(0),
             reorgs_recovered: AtomicU64::new(0),
+            deferred_enhancements: AtomicU64::new(0),
+            deferred_enhancing: AtomicU64::new(0),
+            broadcast: Arc::default(),
             pass_total_blocks: AtomicU64::new(0),
             pass_total_work: AtomicU64::new(0),
             spendable_hint: AtomicU64::new(0),
@@ -1047,6 +1060,29 @@ impl Progress {
         self.touch();
     }
 
+    /// Set `deferred_enhancements` (Relaxed store).
+    pub fn set_deferred_enhancements(&self, pending: u64) {
+        self.deferred_enhancements.store(pending, Ordering::Relaxed);
+    }
+
+    /// Read `deferred_enhancements` (Relaxed load).
+    #[inline]
+    pub fn deferred_enhancements(&self) -> u64 {
+        self.deferred_enhancements.load(Ordering::Relaxed)
+    }
+
+    /// Set `deferred_enhancing` (Relaxed store).
+    pub fn set_deferred_enhancing(&self, running: bool) {
+        self.deferred_enhancing
+            .store(u64::from(running), Ordering::Relaxed);
+    }
+
+    /// Whether the session is fetching deferred enhancement (Relaxed load).
+    #[inline]
+    pub fn deferred_enhancing(&self) -> bool {
+        self.deferred_enhancing.load(Ordering::Relaxed) != 0
+    }
+
     /// Read `enhanced_txs` (Relaxed load).
     #[inline]
     pub fn enhanced(&self) -> u64 {
@@ -1126,6 +1162,31 @@ impl Progress {
     pub fn stop_requested(&self) -> bool {
         self.stop_requests.load(Ordering::Relaxed)
             != self.session_stop_requests.load(Ordering::Relaxed)
+    }
+
+    /// Takes a [`crate::BroadcastGuard`]: call it before broadcasting a transaction (a
+    /// migration transfer, or any other) and keep the guard until the broadcast has returned.
+    ///
+    /// With Tor on, the session fetches the wallet's own transactions by txid after it has
+    /// reported a pass complete (the deferred enhancement, [`Self::deferred_enhancing`]). A
+    /// broadcast sent while those fetches run reaches the same server close in time to them,
+    /// which lets the server link the new transaction to the wallet's history. The returned
+    /// future is ready once no deferred enhancement run is in progress: a run stops at its next
+    /// safe point, after the slice in flight or the tip probe after it. While the guard is held
+    /// no new run starts (the work stays queued and sync passes go on); after the last guard is
+    /// dropped it resumes, [`crate::broadcast::DEFERRED_RESUME_DELAY`] later at the earliest.
+    /// Check the sync state once the guard is ready: the guard does not hold passes back. With
+    /// Tor off nothing is deferred and the future is ready at once. The guard counts from this
+    /// call, and a future dropped before it is ready releases it. See [`crate::broadcast`].
+    pub fn broadcast_guard(
+        &self,
+    ) -> impl std::future::Future<Output = crate::BroadcastGuard> + Send + 'static {
+        self.broadcast.acquire()
+    }
+
+    /// The gate behind [`Self::broadcast_guard`], for the session's deferred enhancement.
+    pub(crate) fn broadcast_gate(&self) -> &Arc<crate::broadcast::BroadcastGate> {
+        &self.broadcast
     }
 }
 

@@ -99,10 +99,14 @@ const SHARED_CONN_MAX_AGE: Duration = Duration::from_secs(10 * 60);
 fn tor_mode(purpose: ConnPurpose) -> Option<TorMode> {
     match purpose {
         // Public range data: needs no isolation from itself, but one circuit per fetch worker.
-        // A Tor circuit carries at most one flow-control window (1000 cells, ~500 KB) per round
-        // trip (arti 0.35 has no congestion control), so the workers sharing the default circuit
-        // all ran at that one circuit's rate: 0.3 to 1.6 MB/s on EC2 (2026-10-26), with no gain
-        // from 8 workers over 4. On circuits of their own, 4 workers fetched 230 MB at 2.9 MB/s.
+        // Without congestion control a Tor circuit carries at most one flow-control window
+        // (1000 cells, ~500 KB) per round trip, so workers sharing one circuit all ran at that
+        // one circuit's rate, with no gain from 8 workers over 4; on circuits of their own, 4
+        // workers fetched several times as much. That was measured on a build without the
+        // `flowctl-cc` feature of arti. The build has it now ([`tor_congestion_control_built`]),
+        // so a circuit to an exit that supports it grows its window; an onion-service circuit
+        // still has the fixed windows (arti 0.44 does not negotiate it there). The workers keep
+        // their own circuits: several circuits still spread the load over several paths.
         // The ZIP's circuit isolation policy lets public range data share a circuit; it does
         // not ask for it, and splitting public data over several circuits links nothing more.
         ConnPurpose::BulkFetch => Some(TorMode::OwnCircuit),
@@ -175,10 +179,613 @@ const TOR_GRPC_REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 const TOR_GRPC_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(30);
 const TOR_GRPC_KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(20);
 
+/// The per-attempt timeout of a Tor connect: `ohttp_per_attempt` to an OHTTP gateway,
+/// [`TOR_CONNECT_TIMEOUT`] to any other host.
+fn per_attempt_timeout(is_ohttp_gateway: bool, ohttp_per_attempt: Duration) -> Duration {
+    if is_ohttp_gateway {
+        ohttp_per_attempt
+    } else {
+        TOR_CONNECT_TIMEOUT
+    }
+}
+
 /// One [`TorConn`] shared connection: the connection, the OHTTP configuration of its host it was
 /// opened under ([`ConfigurationKey`]; `None` for a host that was a plain server) and when it was
 /// opened.
 type SharedConnection = (TrackedConnection, Option<ConfigurationKey>, Instant);
+
+/// One connection of a [`TxFetchPool`].
+#[cfg(feature = "zcash_client_sqlite")]
+struct PooledConnection {
+    connection: TrackedConnection,
+    opened_under: Option<ConfigurationKey>,
+    opened: Instant,
+    /// Tells this connection from the one that replaces it in its slot.
+    id: u64,
+    /// Fetches in a row that were slow on it ([`TxFetchPool::report`]).
+    slow_fetches: u32,
+}
+
+/// Fetch latencies a [`TxFetchPool`] keeps for its median.
+#[cfg(feature = "zcash_client_sqlite")]
+const POOL_LATENCY_SAMPLES: usize = 32;
+/// Latencies below which no fetch is judged slow: too few to know what is usual.
+#[cfg(feature = "zcash_client_sqlite")]
+const POOL_LATENCY_MIN_SAMPLES: usize = 8;
+/// A fetch is slow when it took more than this many times the median, and more than
+/// [`POOL_SLOW_FLOOR`].
+#[cfg(feature = "zcash_client_sqlite")]
+const POOL_SLOW_FACTOR: u32 = 4;
+#[cfg(feature = "zcash_client_sqlite")]
+const POOL_SLOW_FLOOR: Duration = Duration::from_secs(3);
+/// Slow fetches in a row on one connection before it is replaced.
+#[cfg(feature = "zcash_client_sqlite")]
+const POOL_SLOW_FETCHES: u32 = 2;
+/// Most pool connections replaced as slow in any minute.
+#[cfg(feature = "zcash_client_sqlite")]
+const POOL_MAX_ROTATIONS_PER_MINUTE: usize = 6;
+
+/// What a [`TxFetchPool`] knows of how its fetches go.
+#[cfg(feature = "zcash_client_sqlite")]
+#[derive(Default)]
+struct PoolHealth {
+    /// The latencies of the last fetches that were answered.
+    latencies: std::collections::VecDeque<Duration>,
+    /// When each connection replaced as slow in the last minute was replaced.
+    rotations: std::collections::VecDeque<Instant>,
+}
+
+#[cfg(feature = "zcash_client_sqlite")]
+impl PoolHealth {
+    /// Records a fetch answered after `elapsed`; whether it was slow against the fetches
+    /// before it.
+    fn record(&mut self, elapsed: Duration) -> bool {
+        let slow = self.latencies.len() >= POOL_LATENCY_MIN_SAMPLES && {
+            let mut sorted: Vec<Duration> = self.latencies.iter().copied().collect();
+            sorted.sort_unstable();
+            let median = sorted.get(sorted.len() / 2).copied().unwrap_or_default();
+            elapsed > POOL_SLOW_FLOOR && elapsed > median * POOL_SLOW_FACTOR
+        };
+        if self.latencies.len() >= POOL_LATENCY_SAMPLES {
+            self.latencies.pop_front();
+        }
+        self.latencies.push_back(elapsed);
+        slow
+    }
+
+    /// Whether one more replacement fits under the per-minute cap; counts it if so.
+    fn allow_rotation(&mut self, now: Instant) -> bool {
+        while self
+            .rotations
+            .front()
+            .is_some_and(|at| now.duration_since(*at) >= Duration::from_secs(60))
+        {
+            self.rotations.pop_front();
+        }
+        if self.rotations.len() >= POOL_MAX_ROTATIONS_PER_MINUTE {
+            return false;
+        }
+        self.rotations.push_back(now);
+        true
+    }
+}
+
+/// The slots of one endpoint's pool: each holds one connection, or none yet.
+#[cfg(feature = "zcash_client_sqlite")]
+type PoolSlots = Arc<Vec<tokio::sync::Mutex<Option<PooledConnection>>>>;
+
+/// A connection handed out by a [`TxFetchPool`].
+#[cfg(feature = "zcash_client_sqlite")]
+pub(crate) struct PoolLease {
+    pub(crate) connection: TrackedConnection,
+    /// The slot it came from and its id there, for [`TxFetchPool::forget`].
+    pub(crate) slot: usize,
+    pub(crate) id: u64,
+    /// Whether an earlier fetch opened it.
+    pub(crate) reused: bool,
+}
+
+/// A small pool of isolated connections that the transaction fetches of enhancement share: each
+/// slot has a circuit of its own and keeps its OHTTP client and channel, so a fetch reuses them
+/// instead of building a circuit and a TLS session for one request.
+///
+/// A connection is reused under the OHTTP configuration it was opened under and while it is
+/// younger than [`SHARED_CONN_MAX_AGE`]; it is replaced after that, or once a fetch on it failed
+/// ([`Self::forget`]). The pool is separate from the per-address connections
+/// ([`AddressConnections`]): no connection ever carries both a transaction fetch and an address
+/// history request.
+#[cfg(feature = "zcash_client_sqlite")]
+#[derive(Clone, Default)]
+pub(crate) struct TxFetchPool {
+    /// By endpoint (`host:port`).
+    endpoints: Arc<std::sync::Mutex<HashMap<String, PoolSlots>>>,
+    next_id: Arc<std::sync::atomic::AtomicU64>,
+    health: Arc<std::sync::Mutex<PoolHealth>>,
+}
+
+#[cfg(feature = "zcash_client_sqlite")]
+impl TxFetchPool {
+    /// The slots of `endpoint`'s pool of `size` connections. A pool of another size is replaced
+    /// by an empty one.
+    fn slots(&self, endpoint: &Endpoint, size: usize) -> PoolSlots {
+        let key = format!("{}:{}", endpoint.host, endpoint.port);
+        let mut endpoints = self.endpoints.lock().unwrap_or_else(|e| e.into_inner());
+        match endpoints.get(&key) {
+            Some(slots) if slots.len() == size => Arc::clone(slots),
+            _ => {
+                let slots: PoolSlots =
+                    Arc::new((0..size).map(|_| tokio::sync::Mutex::new(None)).collect());
+                endpoints.insert(key, Arc::clone(&slots));
+                slots
+            }
+        }
+    }
+
+    /// The connection in slot `pick % size` of `endpoint`'s pool of `size` connections, or the
+    /// one `open` opens for that slot. Fetches that pick an empty slot at the same time wait
+    /// for one connect instead of each opening a connection.
+    pub(crate) async fn get_or_open<F, Fut>(
+        &self,
+        networks: &OhttpNetworks,
+        endpoint: &Endpoint,
+        size: usize,
+        pick: usize,
+        open: F,
+    ) -> Result<PoolLease, SlipstreamError>
+    where
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = Result<TrackedConnection, SlipstreamError>>,
+    {
+        let slots = self.slots(endpoint, size.max(1));
+        let slot = pick % slots.len();
+        let Some(entry) = slots.get(slot) else {
+            return Err(SlipstreamError::Transport(
+                "transaction fetch pool: no slot".into(),
+            ));
+        };
+        let configuration = ConfigurationKey::of(networks, &endpoint.host);
+        let mut entry = entry.lock().await;
+        if let Some(pooled) = entry.as_ref()
+            && pooled.opened_under == configuration
+            && pooled.opened.elapsed() < SHARED_CONN_MAX_AGE
+        {
+            return Ok(PoolLease {
+                connection: pooled.connection.clone(),
+                slot,
+                id: pooled.id,
+                reused: true,
+            });
+        }
+        *entry = None;
+        let connection = open().await?;
+        let id = self
+            .next_id
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        *entry = Some(PooledConnection {
+            connection: connection.clone(),
+            opened_under: configuration,
+            opened: Instant::now(),
+            id,
+            slow_fetches: 0,
+        });
+        Ok(PoolLease {
+            connection,
+            slot,
+            id,
+            reused: false,
+        })
+    }
+
+    /// Records that a fetch on the connection of `lease` was answered after `elapsed`, and
+    /// replaces the connection when it stays slow: [`POOL_SLOW_FETCHES`] fetches in a row
+    /// that each took more than [`POOL_SLOW_FACTOR`] times the median of the pool's recent
+    /// fetches (and more than [`POOL_SLOW_FLOOR`]). A circuit through a slow relay answers,
+    /// so it never fails, but every fetch that picks it waits. At most
+    /// [`POOL_MAX_ROTATIONS_PER_MINUTE`] connections are replaced this way in a minute: when
+    /// every circuit is slow, new ones do not help. Returns whether it was replaced.
+    pub(crate) async fn report(
+        &self,
+        endpoint: &Endpoint,
+        lease: &PoolLease,
+        elapsed: Duration,
+    ) -> bool {
+        let slow = self
+            .health
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .record(elapsed);
+        let key = format!("{}:{}", endpoint.host, endpoint.port);
+        let slots = self
+            .endpoints
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&key)
+            .cloned();
+        let Some(entry) = slots.as_ref().and_then(|slots| slots.get(lease.slot)) else {
+            return false;
+        };
+        // Never waits for the slot: while another fetch is reopening it, which can take
+        // several connect attempts, the connection of this lease is gone already and there is
+        // nothing to record. An answered fetch must not be held back by that connect.
+        let Ok(mut entry) = entry.try_lock() else {
+            return false;
+        };
+        let Some(pooled) = entry.as_mut().filter(|pooled| pooled.id == lease.id) else {
+            return false;
+        };
+        if !slow {
+            pooled.slow_fetches = 0;
+            return false;
+        }
+        pooled.slow_fetches += 1;
+        if pooled.slow_fetches < POOL_SLOW_FETCHES {
+            return false;
+        }
+        let allowed = self
+            .health
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .allow_rotation(Instant::now());
+        if allowed {
+            *entry = None;
+        }
+        allowed
+    }
+
+    /// Drops the connection `lease` came from, after a fetch on it failed, unless its slot
+    /// holds a newer one already: the next fetch that picks the slot opens a fresh connection,
+    /// on a fresh circuit.
+    pub(crate) async fn forget(&self, endpoint: &Endpoint, lease: &PoolLease) {
+        let key = format!("{}:{}", endpoint.host, endpoint.port);
+        let slots = self
+            .endpoints
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&key)
+            .cloned();
+        if let Some(entry) = slots.as_ref().and_then(|slots| slots.get(lease.slot)) {
+            let mut entry = entry.lock().await;
+            if entry.as_ref().is_some_and(|pooled| pooled.id == lease.id) {
+                *entry = None;
+            }
+        }
+    }
+}
+
+/// Most per-address connections a [`TorConn`] keeps at once; the oldest goes first.
+#[cfg(feature = "zcash_client_sqlite")]
+const ADDRESS_CONNECTIONS_MAX: usize = 16;
+
+/// Whether a connection handed out for a request was opened for it or was open already.
+#[cfg(feature = "zcash_client_sqlite")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ConnectionUse {
+    /// Opened for this request.
+    Opened,
+    /// Opened by an earlier request and kept.
+    Reused,
+}
+
+/// The isolated connections that carry the history requests of one transparent address each,
+/// kept so that the requests of an address share one circuit instead of building one each.
+///
+/// A connection is reused only for the address it was opened for, under the OHTTP configuration
+/// it was opened under, and while it is younger than [`SHARED_CONN_MAX_AGE`]. Two addresses never
+/// share one, and nothing else is sent over one, so the relay and the server can link only
+/// requests that name the same address, which their content links already.
+#[cfg(feature = "zcash_client_sqlite")]
+#[derive(Clone, Default)]
+pub(crate) struct AddressConnections {
+    /// By endpoint and address ([`Self::key`]).
+    open: Arc<std::sync::Mutex<HashMap<String, SharedConnection>>>,
+}
+
+#[cfg(feature = "zcash_client_sqlite")]
+impl AddressConnections {
+    fn key(endpoint: &Endpoint, address: &str) -> String {
+        format!("{}:{}/{address}", endpoint.host, endpoint.port)
+    }
+
+    /// The connection kept for `address` at `endpoint`, or the one `open` opens, kept from
+    /// `now` on. `now` is the caller's reading of the clock: a connection is reused while it is
+    /// younger than [`SHARED_CONN_MAX_AGE`] at `now`.
+    pub(crate) async fn get_or_open<F, Fut>(
+        &self,
+        networks: &OhttpNetworks,
+        endpoint: &Endpoint,
+        address: &str,
+        now: Instant,
+        open: F,
+    ) -> Result<(TrackedConnection, ConnectionUse), SlipstreamError>
+    where
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = Result<TrackedConnection, SlipstreamError>>,
+    {
+        let key = Self::key(endpoint, address);
+        let configuration = ConfigurationKey::of(networks, &endpoint.host);
+        {
+            let kept = self.open.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((connection, opened_under, opened)) = kept.get(&key)
+                && *opened_under == configuration
+                && now.saturating_duration_since(*opened) < SHARED_CONN_MAX_AGE
+            {
+                return Ok((connection.clone(), ConnectionUse::Reused));
+            }
+        }
+        let connection = open().await?;
+        let mut kept = self.open.lock().unwrap_or_else(|e| e.into_inner());
+        kept.remove(&key);
+        kept.retain(|_, (_, _, opened)| {
+            now.saturating_duration_since(*opened) < SHARED_CONN_MAX_AGE
+        });
+        while kept.len() >= ADDRESS_CONNECTIONS_MAX {
+            let Some(oldest) = kept
+                .iter()
+                .min_by_key(|(_, (_, _, opened))| *opened)
+                .map(|(key, _)| key.clone())
+            else {
+                break;
+            };
+            kept.remove(&oldest);
+        }
+        kept.insert(key, (connection.clone(), configuration, now));
+        Ok((connection, ConnectionUse::Opened))
+    }
+
+    /// Drops the connection kept for `address` at `endpoint`, after a request on it failed: the
+    /// next one for the address opens a fresh connection, on a fresh circuit.
+    pub(crate) fn forget(&self, endpoint: &Endpoint, address: &str) {
+        self.open
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&Self::key(endpoint, address));
+    }
+}
+
+/// Where the Tor client keeps its state under the host's Tor directory `tor_dir`: the state
+/// directory (guards, keys) and the cache directory (the directory consensus, descriptors).
+///
+/// Both live under the directory the host passes, so they last as long as that directory does:
+/// a host that passes the same directory on every start gets a client that starts from the
+/// consensus and the guards of the last run instead of downloading and choosing them again.
+pub fn tor_state_dirs(tor_dir: &Path) -> (std::path::PathBuf, std::path::PathBuf) {
+    (tor_dir.join("arti-data"), tor_dir.join("arti-cache"))
+}
+
+/// What a Tor client found under its directory when it started.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TorStateAtStart {
+    /// No cache from an earlier run.
+    Cold,
+    /// A cache directory an earlier run left something in. That is all it says: a run whose
+    /// bootstrap did not finish leaves files too, and the next start still downloads the
+    /// directory consensus. The bootstrap time logged next to it tells the two apart.
+    Warm,
+    /// Not known: the client was handed over already built ([`TorConn::from_client`]).
+    Unknown,
+}
+
+impl TorStateAtStart {
+    /// From a look at the cache directory ([`tor_state_dirs`]): `Some(true)` when it has an
+    /// entry, `Some(false)` when it is empty, `None` when it could not be read (it does not
+    /// exist yet). Only a directory with an entry is [`Self::Warm`].
+    pub(crate) fn from_cache(has_entries: Option<bool>) -> Self {
+        match has_entries {
+            Some(true) => Self::Warm,
+            Some(false) | None => Self::Cold,
+        }
+    }
+}
+
+/// Whether this build of the Tor client can negotiate congestion control (proposal 324) with
+/// an exit: whether it lists the `FlowCtrl=2` subprotocol among those it supports. `false`
+/// means every circuit has the fixed flow-control windows.
+///
+/// It tells what the build can do, not what a circuit did: a circuit uses congestion control
+/// when the consensus asks for it (it does by default) and its last relay supports it, and the
+/// Tor client has no accessor for that, nor for a circuit's congestion window.
+fn tor_congestion_control_built() -> bool {
+    tor_proto::supported_client_protocols().supports_named_subver(tor_protover::named::FLOWCTRL_CC)
+}
+
+/// How a Tor client's start went, for the log ([`TorConn::start_stats`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TorStartStats {
+    state: TorStateAtStart,
+    bootstrap: Duration,
+    first_connection: Option<Duration>,
+    prewarmed: u64,
+    prewarm: Option<Duration>,
+}
+
+impl TorStartStats {
+    /// What the client found under its directory.
+    pub fn state(&self) -> TorStateAtStart {
+        self.state
+    }
+
+    /// How long the bootstrap took (zero for a client handed over already built).
+    pub fn bootstrap(&self) -> Duration {
+        self.bootstrap
+    }
+
+    /// From the start of the bootstrap to the first connection to a server: for an OHTTP
+    /// gateway that includes the first request, for its key configuration. `None` until then.
+    pub fn first_connection(&self) -> Option<Duration> {
+        self.first_connection
+    }
+
+    /// Connections opened ahead of the first requests (`EngineConfig::tor_prewarm`), each on a
+    /// circuit of its own.
+    pub fn prewarmed(&self) -> u64 {
+        self.prewarmed
+    }
+
+    /// How long opening them took. `None` until it is done.
+    pub fn prewarm(&self) -> Option<Duration> {
+        self.prewarm
+    }
+}
+
+/// The shared record behind [`TorStartStats`].
+struct TorStart {
+    state: TorStateAtStart,
+    started: Instant,
+    bootstrap: Duration,
+    first_connection: std::sync::OnceLock<Duration>,
+    prewarmed: std::sync::atomic::AtomicU64,
+    prewarm: std::sync::OnceLock<Duration>,
+}
+
+impl TorStart {
+    fn new(state: TorStateAtStart, started: Instant) -> Arc<Self> {
+        Arc::new(Self {
+            state,
+            started,
+            bootstrap: started.elapsed(),
+            first_connection: std::sync::OnceLock::new(),
+            prewarmed: std::sync::atomic::AtomicU64::new(0),
+            prewarm: std::sync::OnceLock::new(),
+        })
+    }
+
+    fn stats(&self) -> TorStartStats {
+        TorStartStats {
+            state: self.state,
+            bootstrap: self.bootstrap,
+            first_connection: self.first_connection.get().copied(),
+            prewarmed: self.prewarmed.load(std::sync::atomic::Ordering::Relaxed),
+            prewarm: self.prewarm.get().copied(),
+        }
+    }
+}
+
+/// How long a connection opened ahead for a block download worker is handed out
+/// ([`BulkWarm`]): a worker that connects later than this opens its own.
+#[cfg(feature = "zcash_client_sqlite")]
+const BULK_WARM_MAX_AGE: Duration = Duration::from_secs(120);
+
+/// One connection opened ahead of the block download, on a circuit of its own, for the first
+/// download worker that connects to its endpoint. It is handed out once, so no two workers and
+/// no other call ever share it: the worker gets what it would have opened itself, sooner.
+#[cfg(feature = "zcash_client_sqlite")]
+#[derive(Clone, Default)]
+pub(crate) struct BulkWarm {
+    /// The endpoint (`host:port`) and the connection, as [`SharedConnection`] keeps one.
+    ready: Arc<std::sync::Mutex<Option<(String, SharedConnection)>>>,
+}
+
+#[cfg(feature = "zcash_client_sqlite")]
+impl BulkWarm {
+    fn key(endpoint: &Endpoint) -> String {
+        format!("{}:{}", endpoint.host, endpoint.port)
+    }
+
+    /// Whether a connection for `endpoint` under the configuration of `networks` is waiting and
+    /// still fresh.
+    fn holds(&self, networks: &OhttpNetworks, endpoint: &Endpoint) -> bool {
+        let configuration = ConfigurationKey::of(networks, &endpoint.host);
+        self.ready
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .is_some_and(|(key, (_, opened_under, opened))| {
+                *key == Self::key(endpoint)
+                    && *opened_under == configuration
+                    && opened.elapsed() < BULK_WARM_MAX_AGE
+            })
+    }
+
+    /// Keeps `connection` for the next worker that connects to `endpoint`.
+    fn put(&self, networks: &OhttpNetworks, endpoint: &Endpoint, connection: TrackedConnection) {
+        *self.ready.lock().unwrap_or_else(|e| e.into_inner()) = Some((
+            Self::key(endpoint),
+            (
+                connection,
+                ConfigurationKey::of(networks, &endpoint.host),
+                Instant::now(),
+            ),
+        ));
+    }
+
+    /// The connection waiting for `endpoint`, if [`Self::holds`] one. It is gone afterwards.
+    pub(crate) fn take(
+        &self,
+        networks: &OhttpNetworks,
+        endpoint: &Endpoint,
+    ) -> Option<TrackedConnection> {
+        if !self.holds(networks, endpoint) {
+            return None;
+        }
+        self.ready
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+            .map(|(_, (connection, _, _))| connection)
+    }
+}
+
+/// The connections [`prewarm_connections`] opened.
+#[cfg(feature = "zcash_client_sqlite")]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Prewarmed {
+    /// Connections opened in the transaction fetch pool.
+    pub(crate) pool: u64,
+    /// Connections opened for a block download worker (0 or 1).
+    pub(crate) bulk: u64,
+}
+
+/// Opens, ahead of the first requests and all at once: every empty slot of the transaction
+/// fetch pool of `pool_size` connections to `endpoint` (none with `pool_size` `None`), with
+/// `open_request` for each, and one connection for a block download worker with `open_bulk`,
+/// unless one is waiting. A connection that fails to open is left for the request that needs
+/// it. Nothing is opened twice: a second call while everything is still open opens nothing.
+#[cfg(feature = "zcash_client_sqlite")]
+pub(crate) async fn prewarm_connections<R, RFut, B, BFut>(
+    pool: &TxFetchPool,
+    bulk: &BulkWarm,
+    networks: &OhttpNetworks,
+    endpoint: &Endpoint,
+    pool_size: Option<usize>,
+    open_request: R,
+    open_bulk: B,
+) -> Prewarmed
+where
+    R: Fn() -> RFut,
+    RFut: Future<Output = Result<TrackedConnection, SlipstreamError>>,
+    B: FnOnce() -> BFut,
+    BFut: Future<Output = Result<TrackedConnection, SlipstreamError>>,
+{
+    let open_request = &open_request;
+    let warm_pool = async {
+        let size = pool_size.unwrap_or(0);
+        let leases = futures_util::future::join_all(
+            (0..size).map(|slot| pool.get_or_open(networks, endpoint, size, slot, open_request)),
+        )
+        .await;
+        leases
+            .iter()
+            .filter(|lease| matches!(lease, Ok(lease) if !lease.reused))
+            .count() as u64
+    };
+    let warm_bulk = async {
+        if bulk.holds(networks, endpoint) {
+            return 0;
+        }
+        match open_bulk().await {
+            Ok(connection) => {
+                bulk.put(networks, endpoint, connection);
+                1
+            }
+            Err(err) => {
+                tracing::debug!(%err, "block download connection not opened ahead");
+                0
+            }
+        }
+    };
+    let (pool, bulk) = futures_util::future::join(warm_pool, warm_bulk).await;
+    Prewarmed { pool, bulk }
+}
 
 /// A bootstrapped arti Tor client, owned by the engine and driven on its own runtime.
 #[derive(Clone)]
@@ -189,6 +796,36 @@ pub struct TorConn {
     /// clone may serve a later session under another OHTTP configuration, so each is kept with
     /// the configuration it was opened under.
     shared: Arc<std::sync::Mutex<HashMap<String, SharedConnection>>>,
+    /// The isolated connections of the address history requests, one per address. Clones share
+    /// them, like `shared`.
+    #[cfg(feature = "zcash_client_sqlite")]
+    address_connections: AddressConnections,
+    /// The isolated connections the transaction fetches share. Clones share them too.
+    #[cfg(feature = "zcash_client_sqlite")]
+    tx_fetch_pool: TxFetchPool,
+    /// A connection opened ahead for a block download worker ([`Self::prewarm`]).
+    #[cfg(feature = "zcash_client_sqlite")]
+    bulk_warm: BulkWarm,
+    /// How the client's start went. Clones share it.
+    start: Arc<TorStart>,
+}
+
+/// The Tor client configuration for the host's Tor directory `tor_dir` ([`tor_state_dirs`]).
+/// Arti checks the permissions of the directories unless the host says it cannot be done
+/// (`dangerously_trust_everyone`, for a sandboxed application directory).
+fn tor_client_config(
+    tor_dir: &Path,
+    dangerously_trust_everyone: bool,
+) -> Result<arti_client::TorClientConfig, String> {
+    let (state, cache) = tor_state_dirs(tor_dir);
+    let mut config_builder = TorClientConfigBuilder::from_directories(state, cache);
+    if dangerously_trust_everyone {
+        config_builder
+            .storage()
+            .permissions()
+            .dangerously_trust_everyone();
+    }
+    config_builder.build().map_err(|e| e.to_string())
 }
 
 impl TorConn {
@@ -197,6 +834,13 @@ impl TorConn {
     /// uses, so the directory is shared with / warm from the SDK's own Tor client.
     /// Performs the one-time Tor bootstrap, bounded by `TOR_BOOTSTRAP_TIMEOUT`; call once at
     /// sync start when Tor is enabled.
+    ///
+    /// The client's state and cache are kept under `tor_dir` ([`tor_state_dirs`]) and nowhere
+    /// else. Pass a directory that lasts across runs, and the same one every time: a start that
+    /// finds the cache of an earlier run ([`TorStateAtStart::Warm`]) skips the download of the
+    /// directory consensus and keeps its guards. Two clients may use one directory at a time
+    /// (the second reads the state the first holds the lock on), but a directory is meant for
+    /// one engine.
     pub async fn bootstrap(
         tor_dir: &Path,
         dangerously_trust_everyone: bool,
@@ -214,18 +858,16 @@ impl TorConn {
                 tor_dir.display()
             )));
         }
-        let mut config_builder = TorClientConfigBuilder::from_directories(
-            tor_dir.join("arti-data"),
-            tor_dir.join("arti-cache"),
-        );
-        if dangerously_trust_everyone {
-            config_builder
-                .storage()
-                .permissions()
-                .dangerously_trust_everyone();
-        }
-        let config = config_builder.build().map_err(|e| boot(&e))?;
-        tracing::debug!(dir = %tor_dir.display(), "bootstrapping arti Tor client (engine-owned)");
+        let config =
+            tor_client_config(tor_dir, dangerously_trust_everyone).map_err(|e| boot(&e))?;
+        // The one look at the host's directory before the client starts, for the log.
+        let (_, cache) = tor_state_dirs(tor_dir);
+        let cache_has_entries = std::fs::read_dir(cache)
+            .map(|mut entries| entries.next().is_some())
+            .ok();
+        let state = TorStateAtStart::from_cache(cache_has_entries);
+        let started = Instant::now();
+        tracing::debug!(dir = %tor_dir.display(), ?state, "bootstrapping arti Tor client (engine-owned)");
         let client = with_deadline(
             TorClient::with_runtime(runtime)
                 .config(config)
@@ -233,11 +875,24 @@ impl TorConn {
         )
         .await?
         .map_err(|e| boot(&e))?;
-        tracing::debug!("arti Tor client bootstrapped");
+        let start = TorStart::new(state, started);
+        tracing::info!(
+            ?state,
+            bootstrap_ms = start.bootstrap.as_millis(),
+            congestion_control = tor_congestion_control_built(),
+            "arti Tor client bootstrapped"
+        );
         Ok(Self {
             client,
             client_trace_prefix,
             shared: Arc::default(),
+            #[cfg(feature = "zcash_client_sqlite")]
+            address_connections: AddressConnections::default(),
+            #[cfg(feature = "zcash_client_sqlite")]
+            tx_fetch_pool: TxFetchPool::default(),
+            #[cfg(feature = "zcash_client_sqlite")]
+            bulk_warm: BulkWarm::default(),
+            start,
         })
     }
 
@@ -255,7 +910,61 @@ impl TorConn {
             client,
             client_trace_prefix,
             shared: Arc::default(),
+            #[cfg(feature = "zcash_client_sqlite")]
+            address_connections: AddressConnections::default(),
+            #[cfg(feature = "zcash_client_sqlite")]
+            tx_fetch_pool: TxFetchPool::default(),
+            #[cfg(feature = "zcash_client_sqlite")]
+            bulk_warm: BulkWarm::default(),
+            start: TorStart::new(TorStateAtStart::Unknown, Instant::now()),
         }
+    }
+
+    /// How the client's start went so far: its bootstrap, its first connection, and the
+    /// connections opened ahead.
+    pub fn start_stats(&self) -> TorStartStats {
+        self.start.stats()
+    }
+
+    /// Opens ahead of the first requests, on circuits of their own: the connections of the
+    /// transaction fetch pool to `endpoint` (`pool_size` of them; none with `None`) and one
+    /// connection for a block download worker. Meant to run in the background as soon as the
+    /// client is up, so that the first fetches find a circuit, a TLS session and, for an OHTTP
+    /// gateway, its key configuration ready. What is open already is left as it is.
+    ///
+    /// Each connection is used exactly as the one its user would have opened: a pool connection
+    /// by transaction fetches only, the other by one download worker only.
+    #[cfg(feature = "zcash_client_sqlite")]
+    pub(crate) async fn prewarm(
+        &self,
+        networks: &OhttpNetworks,
+        endpoint: &Endpoint,
+        pool_size: Option<usize>,
+    ) -> Prewarmed {
+        let started = Instant::now();
+        let warmed = prewarm_connections(
+            &self.tx_fetch_pool,
+            &self.bulk_warm,
+            networks,
+            endpoint,
+            pool_size,
+            || self.connect_isolated_for_request(networks, endpoint),
+            || {
+                self.connect_within(
+                    networks,
+                    TorMode::OwnCircuit,
+                    endpoint,
+                    TOR_OHTTP_CONNECT_TIMEOUT,
+                )
+            },
+        )
+        .await;
+        self.start.prewarmed.fetch_add(
+            warmed.pool + warmed.bulk,
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        let _ = self.start.prewarm.set(started.elapsed());
+        warmed
     }
 
     /// The underlying arti handle.
@@ -301,6 +1010,91 @@ impl TorConn {
         self.connect(networks, TorMode::Isolated, endpoint).await
     }
 
+    /// The isolated connection that carries the history requests of `address`, and whether it
+    /// was opened for this call or open already: one connection (circuit, OHTTP client and channel) per address, reused
+    /// by the address's later requests ([`AddressConnections`]) and never by anything else. A
+    /// new one is opened as [`Self::connect_isolated_for_request`] opens one.
+    #[cfg(feature = "zcash_client_sqlite")]
+    pub(crate) async fn connect_for_address(
+        &self,
+        networks: &OhttpNetworks,
+        endpoint: &Endpoint,
+        address: &str,
+    ) -> Result<(TrackedConnection, ConnectionUse), SlipstreamError> {
+        self.address_connections
+            .get_or_open(networks, endpoint, address, Instant::now(), || {
+                self.connect_isolated_for_request(networks, endpoint)
+            })
+            .await
+    }
+
+    /// An isolated connection for one enhancement request (a transaction fetch, or the history
+    /// requests of one address): [`Self::connect_isolated_tracked`] with the shorter per-attempt
+    /// timeout
+    /// [`EngineConfig::TOR_ISOLATED_CONNECT_TIMEOUT`](crate::config::EngineConfig::TOR_ISOLATED_CONNECT_TIMEOUT)
+    /// when the endpoint is an OHTTP gateway, so that a stuck circuit is replaced sooner.
+    #[cfg(feature = "zcash_client_sqlite")]
+    pub(crate) async fn connect_isolated_for_request(
+        &self,
+        networks: &OhttpNetworks,
+        endpoint: &Endpoint,
+    ) -> Result<TrackedConnection, SlipstreamError> {
+        self.connect_within(
+            networks,
+            TorMode::Isolated,
+            endpoint,
+            crate::config::EngineConfig::TOR_ISOLATED_CONNECT_TIMEOUT,
+        )
+        .await
+    }
+
+    /// A connection for one transaction fetch from the pool of `size` isolated connections to
+    /// `endpoint` ([`TxFetchPool`]), from a slot picked at random. A slot's connection is opened
+    /// as [`Self::connect_isolated_for_request`] opens one.
+    #[cfg(feature = "zcash_client_sqlite")]
+    pub(crate) async fn connect_from_tx_pool(
+        &self,
+        networks: &OhttpNetworks,
+        endpoint: &Endpoint,
+        size: usize,
+    ) -> Result<PoolLease, SlipstreamError> {
+        self.tx_fetch_pool
+            .get_or_open(
+                networks,
+                endpoint,
+                size,
+                rand::random::<u32>() as usize,
+                || self.connect_isolated_for_request(networks, endpoint),
+            )
+            .await
+    }
+
+    /// Records how long a fetch on the pool connection of `lease` took, and replaces the
+    /// connection when it stays slow ([`TxFetchPool::report`]). Returns whether it did.
+    #[cfg(feature = "zcash_client_sqlite")]
+    pub(crate) async fn report_tx_pool_fetch(
+        &self,
+        endpoint: &Endpoint,
+        lease: &PoolLease,
+        elapsed: Duration,
+    ) -> bool {
+        self.tx_fetch_pool.report(endpoint, lease, elapsed).await
+    }
+
+    /// Drops the pool connection `lease` came from ([`Self::connect_from_tx_pool`]) after a
+    /// fetch on it failed.
+    #[cfg(feature = "zcash_client_sqlite")]
+    pub(crate) async fn forget_tx_pool_connection(&self, endpoint: &Endpoint, lease: &PoolLease) {
+        self.tx_fetch_pool.forget(endpoint, lease).await;
+    }
+
+    /// Drops the connection kept for `address` ([`Self::connect_for_address`]) after a request
+    /// on it failed.
+    #[cfg(feature = "zcash_client_sqlite")]
+    pub(crate) fn forget_address(&self, endpoint: &Endpoint, address: &str) {
+        self.address_connections.forget(endpoint, address);
+    }
+
     async fn connect(
         &self,
         networks: &OhttpNetworks,
@@ -310,19 +1104,35 @@ impl TorConn {
         if mode == TorMode::Shared {
             return self.connect_shared(networks, endpoint).await;
         }
+        // A block download worker takes the connection opened ahead for one, if it is there.
+        #[cfg(feature = "zcash_client_sqlite")]
+        if mode == TorMode::OwnCircuit
+            && let Some(connection) = self.bulk_warm.take(networks, endpoint)
+        {
+            return Ok(connection);
+        }
+        self.connect_within(networks, mode, endpoint, TOR_OHTTP_CONNECT_TIMEOUT)
+            .await
+    }
+
+    /// [`Self::connect`] for a mode other than [`TorMode::Shared`], with `ohttp_per_attempt` as
+    /// the per-attempt timeout when the endpoint is an OHTTP gateway.
+    async fn connect_within(
+        &self,
+        networks: &OhttpNetworks,
+        mode: TorMode,
+        endpoint: &Endpoint,
+        ohttp_per_attempt: Duration,
+    ) -> Result<TrackedConnection, SlipstreamError> {
         self.ensure_bootstrapped().await?;
         let is_ohttp_gateway = crate::ohttp::relay_for(networks, &endpoint.host).is_some();
-        let per_attempt = if is_ohttp_gateway {
-            TOR_OHTTP_CONNECT_TIMEOUT
-        } else {
-            TOR_CONNECT_TIMEOUT
-        };
+        let per_attempt = per_attempt_timeout(is_ohttp_gateway, ohttp_per_attempt);
 
         // Bounded circuit build + retry on a FRESH circuit (see TOR_CONNECT_* docs). A stuck
         // circuit is cut at the per-attempt timeout and the next attempt draws a new isolated
         // circuit, instead of blocking on arti's long internal timeout. The healthy case connects
         // on attempt 1 with no added latency.
-        grpc::with_ohttp_endpoint(
+        let connected = grpc::with_ohttp_endpoint(
             networks,
             endpoint,
             true,
@@ -344,7 +1154,13 @@ impl TorConn {
                 }
             }),
         )
-        .await
+        .await;
+        if connected.is_ok() {
+            self.start
+                .first_connection
+                .get_or_init(|| self.start.started.elapsed());
+        }
+        connected
     }
 
     /// Drop the cached shared (`SyncShared`) connection to `endpoint` after a call on it failed, so
@@ -729,6 +1545,7 @@ where
                 crate::transport_health::HealthScope::Route,
             ))
         });
+        grpc::net_stats::record(grpc::net_stats::NetEvent::TorConnectAttempt);
         match tokio::time::timeout(
             per_attempt,
             grpc::with_owner_health(health.clone(), connect(attempt)),
@@ -745,6 +1562,7 @@ where
                 return Err(e);
             }
             Ok(Err(e)) => {
+                grpc::net_stats::record(grpc::net_stats::NetEvent::TorConnectFailure);
                 tracing::warn!(attempt, err = %e, "tor connect failed — retrying on a fresh circuit");
                 last_err = Some(match e {
                     SlipstreamError::Transport(detail) => {
@@ -754,6 +1572,7 @@ where
                 });
             }
             Err(_elapsed) => {
+                grpc::net_stats::record(grpc::net_stats::NetEvent::TorConnectTimeout);
                 if let Some(health) = health {
                     health.deadline(crate::transport_health::HealthStage::Connection);
                 }
@@ -784,6 +1603,9 @@ where
 pub struct LazyConnection<C, F> {
     connect: F,
     client: Option<C>,
+    /// Whether `connect` opens a connection of its own each time it runs. `false` when it can
+    /// only hand out the one client its owner was given ([`Self::fixed`]).
+    reopens: bool,
 }
 
 impl<C, F, Fut> LazyConnection<C, F>
@@ -796,10 +1618,45 @@ where
         Self {
             connect,
             client: None,
+            reopens: true,
         }
     }
 
-    /// The client, connecting first if this is the first use or the last connect failed.
+    /// `first`, a connection that is open already, for as long as it serves; `reconnect` opens
+    /// another after a [`reset`](Self::reset). For a run that goes over a connection its
+    /// caller holds, such as the one a sync pass has used since it started, and that must not
+    /// retry a failed request over that same connection.
+    pub fn starting_with(first: C, reconnect: F) -> Self {
+        Self {
+            connect: reconnect,
+            client: Some(first),
+            reopens: true,
+        }
+    }
+
+    /// A connection for an owner that holds one client and cannot open another: `same` hands
+    /// that client out every time, so a [`reset`](Self::reset) gives nothing fresh.
+    pub fn fixed(same: F) -> Self {
+        Self {
+            connect: same,
+            client: None,
+            reopens: false,
+        }
+    }
+
+    /// Drops the connection, so that the next [`get`](Self::get) connects again: for a caller
+    /// whose request failed on it and who retries on a fresh one. Returns whether the next
+    /// connection is a fresh one. It is not for a [`fixed`](Self::fixed) connection, which is
+    /// left as it is: a retry would go over the connection that just failed.
+    pub fn reset(&mut self) -> bool {
+        if self.reopens {
+            self.client = None;
+        }
+        self.reopens
+    }
+
+    /// The client, connecting first if this is the first use, the last connect failed, or the
+    /// connection was [`reset`](Self::reset).
     pub async fn get(&mut self) -> Result<&mut C, SlipstreamError> {
         let client = match self.client.take() {
             Some(client) => client,
@@ -1036,6 +1893,558 @@ mod tests {
         assert_eq!(opens.get(), 5, "a forgotten connection is not reused");
     }
 
+    /// The history requests of one address share one connection; another address, another
+    /// configuration, or a forgotten connection gets its own.
+    #[cfg(feature = "zcash_client_sqlite")]
+    #[tokio::test]
+    async fn an_address_connection_is_reused_for_its_address_only() {
+        use crate::ohttp::tests::{example_networks, example_testnet_with_another_signer};
+        let connections = AddressConnections::default();
+        let endpoint = ohttp_endpoint();
+        let opens = std::cell::Cell::new(0);
+        let open = || {
+            opens.set(opens.get() + 1);
+            std::future::ready(Ok(TrackedConnection::plain(
+                TonicEndpoint::from_static("http://address-connection.invalid")
+                    .connect_lazy()
+                    .into(),
+            )))
+        };
+        let networks = example_networks();
+
+        let now = Instant::now();
+        for expected in [
+            ConnectionUse::Opened,
+            ConnectionUse::Reused,
+            ConnectionUse::Reused,
+        ] {
+            let (_, used) = connections
+                .get_or_open(&networks, &endpoint, "first", now, open)
+                .await
+                .expect("a connection");
+            assert_eq!(used, expected);
+        }
+        assert_eq!(opens.get(), 1, "one connection for the address's requests");
+
+        let (_, used) = connections
+            .get_or_open(&networks, &endpoint, "second", now, open)
+            .await
+            .expect("a connection");
+        assert_eq!(
+            used,
+            ConnectionUse::Opened,
+            "another address never shares it"
+        );
+        assert_eq!(opens.get(), 2);
+
+        let (_, used) = connections
+            .get_or_open(
+                &example_testnet_with_another_signer(),
+                &endpoint,
+                "first",
+                now,
+                open,
+            )
+            .await
+            .expect("a connection");
+        assert_eq!(
+            used,
+            ConnectionUse::Opened,
+            "nor does another configuration"
+        );
+        assert_eq!(opens.get(), 3);
+
+        connections.forget(&endpoint, "second");
+        let (_, used) = connections
+            .get_or_open(&networks, &endpoint, "second", now, open)
+            .await
+            .expect("a connection");
+        assert_eq!(
+            used,
+            ConnectionUse::Opened,
+            "a forgotten connection is not reused"
+        );
+        assert_eq!(opens.get(), 4);
+    }
+
+    /// A connection is reused until it is [`SHARED_CONN_MAX_AGE`] old, and replaced from then on.
+    #[cfg(feature = "zcash_client_sqlite")]
+    #[tokio::test]
+    async fn an_address_connection_is_replaced_at_its_age_limit() {
+        let connections = AddressConnections::default();
+        let endpoint = ohttp_endpoint();
+        let networks = crate::ohttp::tests::example_networks();
+        let opens = std::cell::Cell::new(0);
+        let open = || {
+            opens.set(opens.get() + 1);
+            std::future::ready(Ok(TrackedConnection::plain(
+                TonicEndpoint::from_static("http://address-connection.invalid")
+                    .connect_lazy()
+                    .into(),
+            )))
+        };
+        let opened = Instant::now();
+        let just_under = opened + SHARED_CONN_MAX_AGE - Duration::from_millis(1);
+        let at_limit = opened + SHARED_CONN_MAX_AGE;
+        for (now, expected) in [
+            (opened, ConnectionUse::Opened),
+            (just_under, ConnectionUse::Reused),
+            (at_limit, ConnectionUse::Opened),
+            (at_limit, ConnectionUse::Reused),
+        ] {
+            let (_, used) = connections
+                .get_or_open(&networks, &endpoint, "address", now, open)
+                .await
+                .expect("a connection");
+            assert_eq!(used, expected);
+        }
+        assert_eq!(opens.get(), 2);
+        assert_eq!(connections.open.lock().expect("the map").len(), 1);
+
+        // Opening for another address drops the ones past the limit.
+        connections
+            .get_or_open(
+                &networks,
+                &endpoint,
+                "other",
+                at_limit + SHARED_CONN_MAX_AGE,
+                open,
+            )
+            .await
+            .expect("a connection");
+        assert_eq!(connections.open.lock().expect("the map").len(), 1);
+    }
+
+    /// A lazy connection that opens nothing, for the tests of what is kept and handed out.
+    #[cfg(feature = "zcash_client_sqlite")]
+    fn idle_connection() -> TrackedConnection {
+        TrackedConnection::plain(
+            TonicEndpoint::from_static("http://warm.invalid")
+                .connect_lazy()
+                .into(),
+        )
+    }
+
+    /// The Tor client keeps its state and its cache under the host's directory and nowhere
+    /// else: a first client finds the directory cold and leaves a cache in it, and a second
+    /// client started from the same directory finds it warm and opens the same files.
+    #[tokio::test]
+    async fn the_tor_state_lives_in_the_host_directory_and_is_reused() {
+        crate::tls::install_default_crypto_provider();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (state, cache) = tor_state_dirs(dir.path());
+        assert_eq!(state, dir.path().join("arti-data"));
+        assert_eq!(cache, dir.path().join("arti-cache"));
+        let has_entries = |path: &Path| {
+            std::fs::read_dir(path)
+                .map(|mut entries| entries.next().is_some())
+                .ok()
+        };
+        assert_eq!(has_entries(&cache), None, "no cache directory yet");
+
+        let build = || {
+            TorClient::with_runtime(PreferredRuntime::current().expect("a runtime"))
+                .config(tor_client_config(dir.path(), true).expect("a configuration"))
+                .create_unbootstrapped()
+                .expect("a client")
+        };
+        let entries = |path: &Path| {
+            let mut names: Vec<_> = std::fs::read_dir(path)
+                .expect("the directory")
+                .map(|entry| entry.expect("an entry").file_name())
+                .collect();
+            names.sort();
+            names
+        };
+        drop(build());
+        assert_eq!(
+            has_entries(&cache),
+            Some(true),
+            "the first client left its cache under the host's directory"
+        );
+        let first = entries(&cache);
+        assert!(!first.is_empty());
+
+        drop(build());
+        assert_eq!(
+            entries(&cache),
+            first,
+            "the second client uses the same cache, and adds no other"
+        );
+        assert!(
+            entries(dir.path())
+                .iter()
+                .all(|name| name == "arti-data" || name == "arti-cache"),
+            "nothing is kept outside the two directories"
+        );
+    }
+
+    /// A start is warm only when the cache directory has an entry.
+    #[test]
+    fn a_start_is_warm_with_a_cache_entry_only() {
+        assert_eq!(
+            TorStateAtStart::from_cache(Some(true)),
+            TorStateAtStart::Warm
+        );
+        assert_eq!(
+            TorStateAtStart::from_cache(Some(false)),
+            TorStateAtStart::Cold
+        );
+        assert_eq!(TorStateAtStart::from_cache(None), TorStateAtStart::Cold);
+    }
+
+    /// A start records its bootstrap time and what it found, and its first connection once.
+    #[test]
+    fn a_tor_start_records_its_first_connection_once() {
+        let started = Instant::now() - Duration::from_secs(3);
+        let start = TorStart::new(TorStateAtStart::Cold, started);
+        let stats = start.stats();
+        assert_eq!(stats.state, TorStateAtStart::Cold);
+        assert!(stats.bootstrap >= Duration::from_secs(3));
+        assert_eq!(stats.first_connection, None);
+        assert_eq!((stats.prewarmed, stats.prewarm), (0, None));
+
+        let first = *start.first_connection.get_or_init(|| started.elapsed());
+        std::thread::sleep(Duration::from_millis(5));
+        let again = *start.first_connection.get_or_init(|| started.elapsed());
+        assert_eq!(first, again, "only the first connection counts");
+        assert_eq!(start.stats().first_connection, Some(first));
+    }
+
+    /// A cold start opens every pool connection and one for the block download; a warm one,
+    /// with all of them still open, opens nothing. The download connection is handed out once,
+    /// only for its endpoint and configuration, and the next start opens another.
+    #[cfg(feature = "zcash_client_sqlite")]
+    #[tokio::test]
+    async fn prewarming_opens_what_is_missing_once() {
+        use crate::ohttp::tests::{example_networks, example_testnet_with_another_signer};
+        let pool = TxFetchPool::default();
+        let bulk = BulkWarm::default();
+        let endpoint = ohttp_endpoint();
+        let networks = example_networks();
+        let opened = std::cell::Cell::new((0u32, 0u32));
+        let warm = |pool_size: Option<usize>| {
+            prewarm_connections(
+                &pool,
+                &bulk,
+                &networks,
+                &endpoint,
+                pool_size,
+                || {
+                    opened.set((opened.get().0 + 1, opened.get().1));
+                    std::future::ready(Ok(idle_connection()))
+                },
+                || {
+                    opened.set((opened.get().0, opened.get().1 + 1));
+                    std::future::ready(Ok(idle_connection()))
+                },
+            )
+        };
+
+        assert_eq!(warm(Some(4)).await, Prewarmed { pool: 4, bulk: 1 });
+        assert_eq!(opened.get(), (4, 1), "a cold start opens them all");
+        assert_eq!(warm(Some(4)).await, Prewarmed::default());
+        assert_eq!(opened.get(), (4, 1), "a warm start opens nothing");
+
+        // A fetch finds its pool connection open.
+        let lease = pool
+            .get_or_open(&networks, &endpoint, 4, 2, || {
+                std::future::ready(Err(SlipstreamError::Transport("not opened".into())))
+            })
+            .await
+            .expect("the connection opened ahead");
+        assert!(lease.reused);
+
+        // Another configuration, or another endpoint, is not handed the download connection.
+        assert!(
+            bulk.take(&example_testnet_with_another_signer(), &endpoint)
+                .is_none()
+        );
+        let other = Endpoint {
+            host: "other.invalid".into(),
+            ..endpoint.clone()
+        };
+        assert!(bulk.take(&networks, &other).is_none());
+        assert!(
+            bulk.take(&networks, &endpoint).is_some(),
+            "the first worker"
+        );
+        assert!(bulk.take(&networks, &endpoint).is_none(), "handed out once");
+
+        assert_eq!(warm(Some(4)).await, Prewarmed { pool: 0, bulk: 1 });
+        // Without a pool only the download connection is opened ahead.
+        let _ = bulk.take(&networks, &endpoint);
+        assert_eq!(warm(None).await, Prewarmed { pool: 0, bulk: 1 });
+    }
+
+    /// A connection that cannot be opened ahead is left for the request that needs it.
+    #[cfg(feature = "zcash_client_sqlite")]
+    #[tokio::test]
+    async fn a_failed_prewarm_opens_nothing() {
+        let pool = TxFetchPool::default();
+        let bulk = BulkWarm::default();
+        let endpoint = ohttp_endpoint();
+        let networks = crate::ohttp::tests::example_networks();
+        let failing = || {
+            std::future::ready(Err::<TrackedConnection, _>(SlipstreamError::Transport(
+                "no circuit in this test".into(),
+            )))
+        };
+        let warmed = prewarm_connections(
+            &pool,
+            &bulk,
+            &networks,
+            &endpoint,
+            Some(2),
+            failing,
+            failing,
+        )
+        .await;
+        assert_eq!(warmed, Prewarmed::default());
+        assert!(bulk.take(&networks, &endpoint).is_none());
+        let lease = pool
+            .get_or_open(&networks, &endpoint, 2, 0, || {
+                std::future::ready(Ok(idle_connection()))
+            })
+            .await
+            .expect("a connection");
+        assert!(!lease.reused, "the fetch opens its own");
+    }
+
+    /// A pool slot keeps its connection for the fetches that pick it; another slot, another
+    /// configuration, or a connection forgotten after a failure opens its own. Forgetting a
+    /// connection that was replaced already leaves the new one in place.
+    #[cfg(feature = "zcash_client_sqlite")]
+    #[tokio::test]
+    async fn a_pool_slot_is_reused_until_it_fails() {
+        use crate::ohttp::tests::{example_networks, example_testnet_with_another_signer};
+        let pool = TxFetchPool::default();
+        let endpoint = ohttp_endpoint();
+        let opens = std::cell::Cell::new(0);
+        let open = || {
+            opens.set(opens.get() + 1);
+            std::future::ready(Ok(TrackedConnection::plain(
+                TonicEndpoint::from_static("http://tx-pool.invalid")
+                    .connect_lazy()
+                    .into(),
+            )))
+        };
+        let networks = example_networks();
+
+        let first = pool
+            .get_or_open(&networks, &endpoint, 4, 1, open)
+            .await
+            .expect("a connection");
+        assert!(!first.reused);
+        // 5 % 4 picks the same slot.
+        for pick in [1, 5, 1] {
+            let again = pool
+                .get_or_open(&networks, &endpoint, 4, pick, open)
+                .await
+                .expect("a connection");
+            assert!(again.reused);
+            assert_eq!((again.slot, again.id), (first.slot, first.id));
+        }
+        assert_eq!(opens.get(), 1, "one connect for the slot's fetches");
+
+        let other = pool
+            .get_or_open(&networks, &endpoint, 4, 2, open)
+            .await
+            .expect("a connection");
+        assert!(!other.reused, "another slot has a connection of its own");
+        assert_ne!(other.id, first.id);
+        assert_eq!(opens.get(), 2);
+
+        pool.forget(&endpoint, &first).await;
+        let replaced = pool
+            .get_or_open(&networks, &endpoint, 4, 1, open)
+            .await
+            .expect("a connection");
+        assert!(!replaced.reused, "a failed connection is replaced");
+        assert_eq!(opens.get(), 3);
+        // A second fetch that failed on the old connection must not drop its replacement.
+        pool.forget(&endpoint, &first).await;
+        let kept = pool
+            .get_or_open(&networks, &endpoint, 4, 1, open)
+            .await
+            .expect("a connection");
+        assert!(kept.reused);
+        assert_eq!(kept.id, replaced.id);
+        // The other slot was not touched.
+        let untouched = pool
+            .get_or_open(&networks, &endpoint, 4, 2, open)
+            .await
+            .expect("a connection");
+        assert!(untouched.reused);
+
+        let reconfigured = pool
+            .get_or_open(
+                &example_testnet_with_another_signer(),
+                &endpoint,
+                4,
+                2,
+                open,
+            )
+            .await
+            .expect("a connection");
+        assert!(!reconfigured.reused, "another configuration opens its own");
+        assert_eq!(opens.get(), 4);
+    }
+
+    /// A pool connection whose fetches stay slow against the pool's usual latency is
+    /// replaced; one slow fetch is not enough, a fast one clears the record, and the
+    /// replacements are capped per minute.
+    #[cfg(feature = "zcash_client_sqlite")]
+    #[tokio::test]
+    async fn a_slow_pool_connection_is_replaced() {
+        let pool = TxFetchPool::default();
+        let endpoint = ohttp_endpoint();
+        let networks = crate::ohttp::tests::example_networks();
+        let open = || std::future::ready(Ok(idle_connection()));
+        let fast = Duration::from_millis(400);
+        let slow = Duration::from_secs(8);
+
+        let lease = pool
+            .get_or_open(&networks, &endpoint, 2, 0, open)
+            .await
+            .expect("a connection");
+        // Before the pool knows what is usual, nothing is slow.
+        assert!(!pool.report(&endpoint, &lease, slow).await);
+        for _ in 0..POOL_LATENCY_MIN_SAMPLES {
+            assert!(!pool.report(&endpoint, &lease, fast).await);
+        }
+        assert!(
+            !pool.report(&endpoint, &lease, slow).await,
+            "one slow fetch"
+        );
+        assert!(
+            !pool.report(&endpoint, &lease, fast).await,
+            "a fast one clears it"
+        );
+        assert!(!pool.report(&endpoint, &lease, slow).await);
+        assert!(
+            pool.report(&endpoint, &lease, slow).await,
+            "two slow fetches in a row"
+        );
+        let replaced = pool
+            .get_or_open(&networks, &endpoint, 2, 0, open)
+            .await
+            .expect("a connection");
+        assert!(!replaced.reused, "the slow connection was replaced");
+        assert!(
+            !pool.report(&endpoint, &lease, slow).await,
+            "a report for the connection that is gone changes nothing"
+        );
+        // 2 s is not slow whatever the median: under the floor.
+        for _ in 0..4 {
+            assert!(
+                !pool
+                    .report(&endpoint, &replaced, Duration::from_secs(2))
+                    .await
+            );
+        }
+
+        // The cap: no more than six replacements in a minute.
+        let mut health = PoolHealth::default();
+        let now = Instant::now();
+        for _ in 0..POOL_MAX_ROTATIONS_PER_MINUTE {
+            assert!(health.allow_rotation(now));
+        }
+        assert!(!health.allow_rotation(now + Duration::from_secs(30)));
+        assert!(health.allow_rotation(now + Duration::from_secs(61)));
+    }
+
+    /// A pool never holds more connections than its size, whatever the picks; a failed connect
+    /// leaves its slot empty and the error goes to the fetch.
+    #[cfg(feature = "zcash_client_sqlite")]
+    #[tokio::test]
+    async fn a_pool_opens_at_most_its_size() {
+        let pool = TxFetchPool::default();
+        let endpoint = ohttp_endpoint();
+        let networks = crate::ohttp::tests::example_networks();
+        let opens = std::cell::Cell::new(0);
+        let open = || {
+            opens.set(opens.get() + 1);
+            std::future::ready(Ok(TrackedConnection::plain(
+                TonicEndpoint::from_static("http://tx-pool.invalid")
+                    .connect_lazy()
+                    .into(),
+            )))
+        };
+        let mut slots = std::collections::HashSet::new();
+        for pick in 0..100 {
+            let lease = pool
+                .get_or_open(&networks, &endpoint, 4, pick * 7 + 3, open)
+                .await
+                .expect("a connection");
+            slots.insert(lease.slot);
+        }
+        assert_eq!(slots.len(), 4, "every slot is used");
+        assert_eq!(opens.get(), 4, "one connect per slot");
+
+        let failed = pool
+            .get_or_open(&networks, &endpoint, 2, 0, || {
+                std::future::ready(Err(SlipstreamError::Transport("no circuit".into())))
+            })
+            .await;
+        assert!(matches!(failed, Err(SlipstreamError::Transport(_))));
+        let lease = pool
+            .get_or_open(&networks, &endpoint, 2, 0, open)
+            .await
+            .expect("a connection");
+        assert!(!lease.reused, "the failed connect left the slot empty");
+    }
+
+    /// The connections kept are bounded: past the limit the oldest is dropped.
+    #[cfg(feature = "zcash_client_sqlite")]
+    #[tokio::test]
+    async fn address_connections_are_bounded() {
+        let connections = AddressConnections::default();
+        let endpoint = ohttp_endpoint();
+        let networks = crate::ohttp::tests::example_networks();
+        let open = || {
+            std::future::ready(Ok(TrackedConnection::plain(
+                TonicEndpoint::from_static("http://address-connection.invalid")
+                    .connect_lazy()
+                    .into(),
+            )))
+        };
+        let started = Instant::now();
+        let mut now = started;
+        for address in 0..=ADDRESS_CONNECTIONS_MAX {
+            now += Duration::from_millis(1);
+            connections
+                .get_or_open(&networks, &endpoint, &address.to_string(), now, open)
+                .await
+                .expect("a connection");
+        }
+        assert_eq!(
+            connections.open.lock().expect("the map").len(),
+            ADDRESS_CONNECTIONS_MAX
+        );
+        now += Duration::from_millis(1);
+        let (_, used) = connections
+            .get_or_open(&networks, &endpoint, "0", now, open)
+            .await
+            .expect("a connection");
+        assert_eq!(
+            used,
+            ConnectionUse::Opened,
+            "the oldest connection was dropped"
+        );
+        let (_, used) = connections
+            .get_or_open(
+                &networks,
+                &endpoint,
+                &ADDRESS_CONNECTIONS_MAX.to_string(),
+                now,
+                open,
+            )
+            .await
+            .expect("a connection");
+        assert_eq!(used, ConnectionUse::Reused, "the newest is kept");
+    }
+
     #[tokio::test]
     async fn tor_connect_rate_limit_does_not_spend_fresh_circuit_retries() {
         let attempts = std::cell::Cell::new(0);
@@ -1116,6 +2525,35 @@ mod tests {
         assert!(error.counts_as_unreachable());
         assert_eq!(attempts.get(), TOR_CONNECT_ATTEMPTS);
         assert_eq!(start.elapsed(), TOR_CONNECT_TIMEOUT * TOR_CONNECT_ATTEMPTS);
+    }
+
+    /// The connect of an isolated enhancement request (a transaction fetch or an address
+    /// history request) to an OHTTP gateway is cut after 10 s per attempt, not 30 s: a stuck
+    /// circuit is given up after three fresh ones, in the time one attempt took before. Other
+    /// gateway connects and other hosts keep their timeouts.
+    #[tokio::test(start_paused = true)]
+    async fn an_isolated_request_connect_fails_over_sooner() {
+        let isolated = crate::config::EngineConfig::TOR_ISOLATED_CONNECT_TIMEOUT;
+        assert_eq!(isolated, Duration::from_secs(10));
+        assert_eq!(per_attempt_timeout(true, isolated), isolated);
+        assert_eq!(
+            per_attempt_timeout(true, TOR_OHTTP_CONNECT_TIMEOUT),
+            TOR_OHTTP_CONNECT_TIMEOUT
+        );
+        assert_eq!(per_attempt_timeout(false, isolated), TOR_CONNECT_TIMEOUT);
+
+        let attempts = std::cell::Cell::new(0);
+        let start = tokio::time::Instant::now();
+        let error = retry_tor_connect::<(), _, _>(per_attempt_timeout(true, isolated), |_| {
+            attempts.set(attempts.get() + 1);
+            std::future::pending()
+        })
+        .await
+        .expect_err("all circuit attempts timed out");
+        assert!(error.is_transient(), "{error:?}");
+        assert_eq!(attempts.get(), TOR_CONNECT_ATTEMPTS);
+        assert_eq!(start.elapsed(), isolated * TOR_CONNECT_ATTEMPTS);
+        assert!(start.elapsed() <= TOR_OHTTP_CONNECT_TIMEOUT);
     }
 
     #[test]
@@ -1397,5 +2835,14 @@ mod tests {
         assert!(lazy.get().await.is_err(), "the failed connect surfaces");
         assert_eq!(*lazy.get().await.expect("the next use connects again"), 2);
         assert_eq!(calls.get(), 2);
+    }
+
+    #[test]
+    fn the_tor_client_is_built_with_congestion_control() {
+        // Guards the `flowctl-cc` feature of arti-client: without it the client does not list
+        // `FlowCtrl=2`, asks no exit for congestion control, and keeps the fixed windows.
+        assert!(tor_congestion_control_built());
+        let protocols = tor_proto::supported_client_protocols().to_string();
+        assert!(protocols.contains("FlowCtrl=1-2"), "{protocols}");
     }
 }
